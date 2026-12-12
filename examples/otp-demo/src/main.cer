@@ -5,32 +5,29 @@ export [main/0].
 actor CounterServer {
     state { count: u64 = 0 }
 
-    Add(delta: u64) -> u64 {
-        next: u64 = state.count + delta;
-        res: std_gen_server::CallReply<u64, u64> = std_gen_server:reply(next, next);
+    Add(delta: u64): u64 ->
+        next: u64 = state.count + delta,
+        res: gen_server::CallReply<u64, u64> = gen_server:reply(next, next),
         case res of
-            std_gen_server::CallReply::Reply({reply_val, new_state}) -> 
+            gen_server::CallReply::Reply({reply_val, new_state}) ->
                 state.count = new_state,
                 return reply_val
            ;
-            std_gen_server::CallReply::NoReply(new_state) -> 
+            gen_server::CallReply::NoReply(new_state) ->
                 state.count = new_state,
                 return state.count
            ;
-            std_gen_server::CallReply::Stop({_, reply_val, new_state}) -> 
+            gen_server::CallReply::Stop({_, reply_val, new_state}) ->
                 state.count = new_state,
                 return reply_val;
            
-        end
-    }
+        end.
 
-    Get() -> u64 {
-        return state.count;
-    }
+    Get(): u64 ->
+        state.count.
 
-    Crash() -> u64 {
-        return state.count / 0;
-    }
+    Crash(): u64 ->
+        state.count / 0.
 }
 
 actor DemoSupervisor {
@@ -38,59 +35,55 @@ actor DemoSupervisor {
         children: Vec<ChildRef<CounterServer>> = vec:new()
     }
 
-    StartWorker() -> u64 {
-        spec: std_supervisor::ChildSpec = std_supervisor:permanent_child("counter");
-        policy: String = std_supervisor:restart_name(spec.restart);
+    StartWorker(): u64 ->
+        spec: supervisor::ChildSpec = supervisor:permanent_child("counter"),
+        policy: String = supervisor:restart_name(spec.restart),
         child_ref: ChildRef<CounterServer> = supervise(
             CounterServer,
             policy,
             spec.max_restarts,
             spec.window_ms
-        );
-        vec:push(state.children, child_ref);
-        return len(state.children);
-    }
+        ),
+        vec:push(state.children, child_ref),
+        len(state.children).
 
-    CallAdd(delta: u64) -> Result<u64, String> {
-        child_ref: ChildRef<CounterServer> = state.children[0];
-        worker: ActorRef<CounterServer> = child(child_ref, CounterServer);
-        unwrapped: Result<u64, std_gen_server::CallError> = std_gen_server:call(worker, CounterServer::Add(delta));
-        return case unwrapped of
+    CallAdd(delta: u64): Result<u64, String> ->
+        child_ref: ChildRef<CounterServer> = state.children[0],
+        worker: ActorRef<CounterServer> = child(child_ref, CounterServer),
+        unwrapped: Result<u64, gen_server::CallError> = gen_server:call(worker, CounterServer::Add(delta)),
+        case unwrapped of
             Ok(v) -> Ok(v);
-            Err(std_gen_server::CallError::Timeout) -> Err("timeout");
-            Err(std_gen_server::CallError::Exit(reason)) -> Err(reason);
-            Err(std_gen_server::CallError::Cancelled) -> Err("cancelled")
-        end;
-    }
+            Err(gen_server::CallError::Timeout) -> Err("timeout");
+            Err(gen_server::CallError::Exit(reason)) -> Err(reason);
+            Err(gen_server::CallError::Cancelled) -> Err("cancelled")
+        end.
 
-    CrashAndRecover() -> u64 {
-        child_ref: ChildRef<CounterServer> = state.children[0];
-        worker: ActorRef<CounterServer> = child(child_ref, CounterServer);
-        watch: MonitorRef<CounterServer> = monitor(worker, CounterServer);
-        send(worker, CounterServer::Crash());
-        _exit: ActorExit = down(watch, CounterServer);
-        restarted: ActorRef<CounterServer> = child(child_ref, CounterServer);
-        return call(restarted, CounterServer::Get());
-    }
+    CrashAndRecover(): u64 ->
+        child_ref: ChildRef<CounterServer> = state.children[0],
+        worker: ActorRef<CounterServer> = child(child_ref, CounterServer),
+        watch: MonitorRef<CounterServer> = monitor(worker, CounterServer),
+        send(worker, CounterServer::Crash()),
+        _exit: ActorExit = down(watch, CounterServer),
+        restarted: ActorRef<CounterServer> = child(child_ref, CounterServer),
+        call(restarted, CounterServer::Get()).
 }
 
-main() -> Result<String, String> {
-    app0 = std_application:spec("otp_demo", "0.1.0");
-    app1 = std_application:with_env(app0, "mode", "prod");
-    mode = std_application:get_env(app1, "mode", "dev");
-    shutting_down = std_application:is_shutdown_requested();
-    flags = std_supervisor:default_flags();
-    strategy = std_supervisor:strategy_name(flags.strategy);
-    sup: ActorRef<DemoSupervisor> = spawn(DemoSupervisor);
-    _started = call(sup, DemoSupervisor::StartWorker());
-    added_res = call(sup, DemoSupervisor::CallAdd(42));
+main(): Result<String, String> ->
+    app0 = application:spec("otp_demo", "0.1.0"),
+    app1 = application:with_env(app0, "mode", "prod"),
+    mode = application:get_env(app1, "mode", "dev"),
+    shutting_down = application:is_shutdown_requested(),
+    flags = supervisor:default_flags(),
+    strategy = supervisor:strategy_name(flags.strategy),
+    sup: ActorRef<DemoSupervisor> = spawn(DemoSupervisor),
+    _started = call(sup, DemoSupervisor::StartWorker()),
+    added_res = call(sup, DemoSupervisor::CallAdd(42)),
     added_val = case added_res of
         Ok(v) -> v;
         Err(reason) -> return Err(reason);
-    end;
-    recovered_count = call(sup, DemoSupervisor::CrashAndRecover());
-    if shutting_down -> return Err("unexpected shutdown"); end
-    if added_val != 42 -> return Err("counter add mismatch"); end
-    if recovered_count != 0 -> return Err("restarted worker state should reset to 0"); end
-    return Ok("otp_ok:mode=${mode},strategy=${strategy}");
-}
+    end,
+    recovered_count = call(sup, DemoSupervisor::CrashAndRecover()),
+    if shutting_down -> return Err("unexpected shutdown"); end,
+    if added_val != 42 -> return Err("counter add mismatch"); end,
+    if recovered_count != 0 -> return Err("restarted worker state should reset to 0"); end,
+    Ok("otp_ok:mode=${mode},strategy=${strategy}").

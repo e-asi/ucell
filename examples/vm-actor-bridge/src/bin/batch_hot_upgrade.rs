@@ -4,30 +4,22 @@
 //! This is not a crash-recoverable or distributed atomic transaction.
 use std::sync::Arc;
 use std::time::{Duration,Instant};
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::actor::ActorPlan;
-use ucell_nested_vm::vm_actor_cooperative::CooperativeVmActor;
-use ucell_nested_vm::vm_actor_upgrade_batch::PausedCooperativeUpgradeBatch;
-use ucell_runtime::Vm;
-use ucell_schema::Value as WireValue;
-use ucellc_mir::sum_layout::Value;
-use ucellc_parser::parse;
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::actor::ActorPlan;
+use cel_nested_vm::vm_actor_cooperative::CooperativeVmActor;
+use cel_nested_vm::vm_actor_upgrade_batch::PausedCooperativeUpgradeBatch;
+use cel_runtime::Vm;
+use cel_schema::Value as WireValue;
+use celc_mir::sum_layout::Value;
+use celc_parser::parse;
 
 fn main(){
     let v1=parse(include_str!("../../program.cer"))
         .expect("Counter v1 syntax");
     let old=Arc::new(ActorPlan::compile(&v1,"Counter",1)
         .expect("Counter v1 contract"));
-    let v2=parse(r#"
-        actor Counter{
-            state{count:u64=0 previous:u64=99}
-            on Put(next:u64)->u64{
-                state.previous=state.count;
-                state.count=next;
-                return state.previous;
-            }
-        }
-    "#).expect("Counter v2 syntax");
+    let v2=parse(include_str!("../../program-v2.cer"))
+        .expect("Counter v2 syntax");
     let next=Arc::new(ActorPlan::compile(&v2,"Counter",2)
         .expect("Counter v2 contract"));
     let mut vm=Vm::new(2,1).expect("VM");

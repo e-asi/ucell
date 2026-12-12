@@ -1,5 +1,7 @@
 //! 标准输出（stdout）打印模块。
-module std_io.
+module io.
+import io_lib;
+import file;
 export_all.
 
 /// 向标准输出写入字符串（不换行）。
@@ -33,3 +35,40 @@ write_bool(b: bool): void -> print_bool(b).
 println_bool(b: bool): void ->
     print_bool(b),
     print("\n").
+
+/// 按格式串将参数写入当前输出，换行使用 `~n`。保留原值时对拥有型参数使用 clone。
+format<A>(pattern: String, args: A): void -> print(io_lib:format(pattern, args)).
+
+/// 原样写入 UTF-8 文本。
+put_chars(text: String): void -> write(text).
+
+/// 在当前输出写入一个换行符。
+nl(): void -> write("\n").
+
+/// 写入没有数据参数的格式串。
+format(pattern: String): void -> print(io_lib:format(pattern)).
+
+/// 输出提示后读取一行 UTF-8 文本，保留换行符。EOF 返回 Ok(None)。
+get_line(prompt: String): Result<Option<String>, String> ->
+    write(prompt),
+    std::io::get_line().
+
+/// 最多读取 count 个 Unicode 标量。文件结束前的短读保留实际文本。
+get_chars(prompt: String, count: u64): Result<Option<String>, String> ->
+    write(prompt),
+    std::io::get_chars(count).
+
+/// 可写输出设备。文件设备沿用 file:open/2 返回的句柄。
+enum Device { Stdout, Stderr, File(file::File) }
+
+/// 向指定设备写文本。文件和标准错误的写入失败以 Err 返回。
+put_chars(device: Device, text: String): Result<bool, String> ->
+    case device of
+        Device::Stdout -> write(text), Ok(true);
+        Device::Stderr -> std::io::write_stderr(text);
+        Device::File(f) -> _ = file:write(f, string:to_bytes(text))?, Ok(true)
+    end.
+
+/// 将格式化结果写入指定设备，多个参数可以具有不同类型。
+format<A>(device: Device, pattern: String, args: A): Result<bool, String> ->
+    put_chars(device, io_lib:format(pattern, args)).

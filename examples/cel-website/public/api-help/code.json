@@ -1,0 +1,168 @@
+{
+  "code:add_patha/1": {
+    "description": {
+      "zh": "将配置的代码根下的目录移至当前 VM 模块搜索路径的开头。",
+      "en": "Adds a directory at the front of this VM’s module search path."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    code:add_patha(\".\").",
+      "execution": "local",
+      "note": {
+        "zh": "在一个新的空目录中以 cel run main.cer 运行。",
+        "en": "Save as main.cer and run cel run main.cer in a fresh directory."
+      }
+    }
+  },
+  "code:add_pathz/1": {
+    "description": {
+      "zh": "将配置的代码根下的目录移至当前 VM 模块搜索路径的末尾。",
+      "en": "Adds a directory at the end of the module search path."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    code:add_pathz(\".\").",
+      "execution": "local",
+      "note": {
+        "zh": "在一个新的空目录中以 cel run main.cer 运行。",
+        "en": "Save as main.cer and run cel run main.cer in a fresh directory."
+      }
+    }
+  },
+  "code:del_path/1": {
+    "description": {
+      "zh": "从当前 VM 的模块搜索路径中移除指定目录。",
+      "en": "Removes a directory from the module search path."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    _ = code:add_pathz(\".\")?,\n    code:del_path(\".\").",
+      "execution": "local",
+      "note": {
+        "zh": "在一个新的空目录中以 cel run main.cer 运行。",
+        "en": "Save as main.cer and run cel run main.cer in a fresh directory."
+      }
+    }
+  },
+  "code:get_path/0": {
+    "description": {
+      "zh": "按查找顺序返回当前 VM 的模块搜索目录。",
+      "en": "Lists module search directories in lookup order."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    paths = code:get_path()?,\n    Ok(len(paths)).",
+      "execution": "online"
+    }
+  },
+  "code:which/1": {
+    "description": {
+      "zh": "查找模块来源，返回文件路径、内置标准库标识或包内来源标识。",
+      "en": "Reports the source or package location for a module."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    _ = code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    code:which(\"colors\").",
+      "execution": "online"
+    }
+  },
+  "code:is_loaded/1": {
+    "description": {
+      "zh": "检查模块是否已链接到当前入口或已由当前 VM 动态加载。",
+      "en": "Checks whether the module is linked or currently loaded."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    _ = code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    code:is_loaded(\"colors\").",
+      "execution": "online"
+    }
+  },
+  "code:all_loaded/0": {
+    "description": {
+      "zh": "列出当前入口已链接及动态加载的模块和依赖。",
+      "en": "Lists module names available in the current VM."
+    },
+    "example": {
+      "source": "main(): Result<bool,String> ->\n    _ = code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    names = code:all_loaded()?,\n    Ok(lists:member(\"colors\", names)).",
+      "execution": "online"
+    }
+  },
+  "code:ensure_loaded/1": {
+    "description": {
+      "zh": "确保命名模块已加载，尚未加载时查找源码并校验依赖。",
+      "en": "Loads a module on demand and returns its location."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    _ = code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    code:ensure_loaded(\"colors\").",
+      "execution": "online"
+    }
+  },
+  "code:load_file/1": {
+    "description": {
+      "zh": "重新读取模块和依赖，通过校验后发布新版本供后续动态调用。",
+      "en": "Resolves a module in the search path and loads its current file."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    code:load_file(\"colors\").",
+      "execution": "local",
+      "note": {
+        "zh": "将 module colors. export [double/1]. double(n: i64): i64 -> n * 2. 保存为同目录的 colors.cer，再运行 main.cer。",
+        "en": "Save module colors. export [double/1]. double(n: i64): i64 -> n * 2. as colors.cer beside main.cer before running."
+      }
+    }
+  },
+  "code:apply/3": {
+    "description": {
+      "zh": "按模块 atom、函数 atom 和 Term 参数向量动态调用公开函数，返回其 Term 结果。",
+      "en": "Calls an exported function using module and function atoms and a vector of Term arguments."
+    },
+    "example": {
+      "source": "main(): Result<Term, String> ->\n    _ = code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    code:apply('colors', 'double', lists:duplicate(1, term:int(21))).",
+      "execution": "online"
+    }
+  },
+  "code:function_exported/3": {
+    "description": {
+      "zh": "检查模块是否导出指定名称且参数个数为 arity 的函数。",
+      "en": "Checks an exported function name and its arity."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    _ = code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    code:function_exported(\"colors\", \"double\", 1).",
+      "execution": "online"
+    }
+  },
+  "code:exports/1": {
+    "description": {
+      "zh": "列出模块公开的函数标识，每个标识含函数名与参数个数。",
+      "en": "Lists the exports of a module."
+    },
+    "example": {
+      "source": "main(): Result<Vec<String>, String> ->\n    _ = code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    code:exports(\"colors\").",
+      "execution": "online"
+    }
+  },
+  "code:load_source/2": {
+    "description": {
+      "zh": "用给定的模块名编译内存中的源码，成功后将该版本发布到当前 VM。",
+      "en": "Compiles source text and publishes it as the named module in this VM."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\").",
+      "execution": "online"
+    }
+  },
+  "code:soft_purge/1": {
+    "description": {
+      "zh": "尝试清理模块的旧代码映像，仍有活动引用时返回 false。",
+      "en": "Tries to retire an old module image after callers release it."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    _ = code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    code:soft_purge(\"colors\").",
+      "execution": "online"
+    }
+  },
+  "code:eval/1": {
+    "description": {
+      "zh": "在限额内执行纯同步表达式并返回序列化结果文本，Actor 和异步程序不受此入口支持。",
+      "en": "Evaluates a synchronous expression or snippet and returns its serialized result."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    code:eval(\"lists:sum(lists:seq(1, 5))\").",
+      "execution": "online"
+    }
+  }
+}

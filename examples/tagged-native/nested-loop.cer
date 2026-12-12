@@ -4,9 +4,9 @@ module examples.nested_loop;
 // short-circuit conditions and explicit break/continue.
 // Internal native ABI only; not a stable cross-CodeImage wire format.
 
-iterate(limit:u64)->Option<Result<u64,bool>>{
-    step:u64=0;
-    latest:Option<Result<u64,bool>>=None();
+iterate(limit:u64): Option<Result<u64,bool>> ->
+    step:u64=0,
+    latest:Option<Result<u64,bool>>=None(),
     while step<limit andalso step<10{
         step+=1;
         if step==2 -> begin
@@ -16,10 +16,8 @@ iterate(limit:u64)->Option<Result<u64,bool>>{
         if step==6 -> begin
             break;
          end end
-    }
-    return latest;
-}
+    },
+    latest.
 
-main()->Option<Result<u64,bool>>{
-    return iterate(9);
-}
+main(): Option<Result<u64,bool>> ->
+    iterate(9).

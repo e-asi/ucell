@@ -4,7 +4,7 @@ const {spawn,spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..');
 const work=path.resolve(process.argv[2]||path.join(root,'target/service-lifecycle-smoke'));
 fs.mkdirSync(work,{recursive:true});
-const binary=path.join(root,'target/debug/ucell'+(process.platform==='win32'?'.exe':''));
+const binary=path.join(root,'target/debug/cel'+(process.platform==='win32'?'.exe':''));
 const children=[],sockets=[];
 const watchdog=setTimeout(()=>{
  console.error('service lifecycle checks timed out');process.exitCode=1;
@@ -77,7 +77,7 @@ async function scenario(lines,forced=false){
 }
 async function main(){
  const argsSource=path.join(work,'arguments.cer');
- fs.writeFileSync(argsSource,'async fn main()->Vec<String>{return await std::env::args();}');
+ fs.writeFileSync(argsSource,'async main(): Vec<String> -> await std::env::args().');
  const argumentsResult=spawnSync(binary,['run',argsSource,'--json','--','hello world','你好','--json',''],{cwd:root,encoding:'utf8',windowsHide:true,timeout:5000});
  assert.equal(argumentsResult.status,0,argumentsResult.stdout+argumentsResult.stderr);
  assert.deepEqual(JSON.parse(argumentsResult.stdout).result.value,['hello world','你好','--json','']);

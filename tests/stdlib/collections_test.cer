@@ -68,3 +68,72 @@ test_queue_erlang_api(): bool ->
         andalso (tail_v ?? -1) == 2
         andalso (queue:peek(clone(q4)) ?? -1) == 1
         andalso queue:member(1, q4).
+
+test_queue_drains_both_ends_without_changing_snapshot(): bool ->
+    items: Vec<String> = vec:new(),
+    vec:push(items, "a"),
+    vec:push(items, "b"),
+    vec:push(items, "c"),
+    vec:push(items, "d"),
+    snapshot = queue:from_list(items),
+    {q1, first} = queue:pop(clone(snapshot)),
+    {last, q2} = queue:out_r(q1),
+    q3 = queue:push(q2, "e"),
+    {q4, second} = queue:pop(q3),
+    {tail, q5} = queue:out_r(q4),
+    {q6, third} = queue:pop(q5),
+    {q7, empty_head} = queue:pop(q6),
+    {empty_tail, q8} = queue:out_r(q7),
+    original = queue:to_list(snapshot),
+    (first ?? "") == "a" andalso (last ?? "") == "d"
+        andalso (second ?? "") == "b" andalso (tail ?? "") == "e"
+        andalso (third ?? "") == "c" andalso queue:is_empty(q8)
+        andalso (empty_head ?? "missing") == "missing"
+        andalso (empty_tail ?? "missing") == "missing"
+        andalso len(original) == 4 andalso original[0] == "a" andalso original[1] == "b"
+        andalso original[2] == "c" andalso original[3] == "d".
+
+test_merge_sort_odd_length_and_duplicates(): bool ->
+    values: Vec<u64> = vec:new(),
+    i: u64 = 0,
+    while i < 65 {
+        vec:push(values, (64 - i) % 7);
+        i += 1;
+    },
+    sorted = lists:sort(clone(values)),
+    i = 1,
+    while i < len(sorted) {
+        if sorted[i - 1] > sorted[i] -> begin return false; end end
+        i += 1;
+    },
+    len(sorted) == 65 andalso len(lists:usort(values)) == 7 andalso sorted[0] == 0 andalso sorted[64] == 6.
+
+struct KeysortPayload { tag: String, val: i64 }
+
+test_lists_keysort_non_comparable_payload(): bool ->
+    xs: Vec<{u64, KeysortPayload}> = vec:new(),
+    vec:push(xs, {3, KeysortPayload { tag: "c", val: 30 }}),
+    vec:push(xs, {1, KeysortPayload { tag: "a", val: 10 }}),
+    vec:push(xs, {2, KeysortPayload { tag: "b", val: 20 }}),
+    ys: Vec<{KeysortPayload, u64}> = vec:new(),
+    vec:push(ys, {KeysortPayload { tag: "y", val: 200 }, 20}),
+    vec:push(ys, {KeysortPayload { tag: "x", val: 100 }, 10}),
+    ok1 = case lists:keysort(1, clone(xs)) of
+        Ok(sorted) ->
+            {k0, p0} = clone(sorted[0]),
+            {k2, p2} = clone(sorted[2]),
+            k0 == 1 andalso p0.val == 10 andalso k2 == 3 andalso p2.val == 30;
+        Err(_) -> false
+    end,
+    ok2 = case lists:keysort(2, ys) of
+        Ok(sorted) ->
+            {p0, k0} = clone(sorted[0]),
+            {p1, k1} = clone(sorted[1]),
+            k0 == 10 andalso p0.val == 100 andalso k1 == 20 andalso p1.val == 200;
+        Err(_) -> false
+    end,
+    ok3 = case lists:keysort(3, xs) of
+        Ok(_) -> false;
+        Err(_) -> true
+    end,
+    ok1 andalso ok2 andalso ok3.

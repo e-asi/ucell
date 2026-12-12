@@ -1,0 +1,287 @@
+{
+  "date": "2026-12-06",
+  "commit": "62fab2e034e1d0f402575c0cf281d25ab519896c",
+  "os": "Microsoft Windows NT 10.0.22631.0",
+  "cpu": "AMD Ryzen 9 7950X 16-Core Processor",
+  "affinity_mask": "0x10000",
+  "normal_otp_schedulers": 1,
+  "otp": "29",
+  "erts": "17.0",
+  "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "bin_sha256": "01556f2ec2bbab6da1ab6c2a8dae4c4a889195aa72770806edb7e4dfc6a0aeff",
+  "profile": "release",
+  "observability": "CEL_BACKEND_OBSERVABILITY=1",
+  "extra_cel_tuning_env": [],
+  "mode": "PerOperation",
+  "rounds": 3,
+  "warmup_batches_per_process": 4,
+  "measured_batches_per_process": 8,
+  "aggregation": "median of the three per-trial wall_ns / (size * measured_batches) values; process startup excluded",
+  "fuel_by_size": {
+    "256": 400000000,
+    "2000": 2000000000
+  },
+  "raw_files": [
+    "size-256.ndjson",
+    "size-2000.ndjson"
+  ],
+  "summary": [
+    {
+      "size": 256,
+      "case": "queue",
+      "operation": "delete",
+      "cel_ns_per_item_median": 1.904296875,
+      "otp_ns_per_item_median": 74.12109375,
+      "cel_div_otp": 0.025691699604743084
+    },
+    {
+      "size": 256,
+      "case": "queue",
+      "operation": "insert",
+      "cel_ns_per_item_median": 1.7578125,
+      "otp_ns_per_item_median": 13.818359375,
+      "cel_div_otp": 0.127208480565371
+    },
+    {
+      "size": 256,
+      "case": "queue",
+      "operation": "read",
+      "cel_ns_per_item_median": 1.708984375,
+      "otp_ns_per_item_median": 14.794921875,
+      "cel_div_otp": 0.11551155115511551
+    },
+    {
+      "size": 256,
+      "case": "queue",
+      "operation": "traverse",
+      "cel_ns_per_item_median": 0.830078125,
+      "otp_ns_per_item_median": 4.78515625,
+      "cel_div_otp": 0.17346938775510204
+    },
+    {
+      "size": 256,
+      "case": "table",
+      "operation": "delete",
+      "cel_ns_per_item_median": 34.716796875,
+      "otp_ns_per_item_median": 69.7265625,
+      "cel_div_otp": 0.49789915966386555
+    },
+    {
+      "size": 256,
+      "case": "table",
+      "operation": "insert",
+      "cel_ns_per_item_median": 78.466796875,
+      "otp_ns_per_item_median": 95.556640625,
+      "cel_div_otp": 0.8211548288196219
+    },
+    {
+      "size": 256,
+      "case": "table",
+      "operation": "read",
+      "cel_ns_per_item_median": 37.255859375,
+      "otp_ns_per_item_median": 45.703125,
+      "cel_div_otp": 0.8151709401709402
+    },
+    {
+      "size": 256,
+      "case": "table",
+      "operation": "traverse",
+      "cel_ns_per_item_median": 31.93359375,
+      "otp_ns_per_item_median": 61.03515625,
+      "cel_div_otp": 0.5232
+    },
+    {
+      "size": 256,
+      "case": "table",
+      "operation": "update",
+      "cel_ns_per_item_median": 22.705078125,
+      "otp_ns_per_item_median": 83.154296875,
+      "cel_div_otp": 0.273047563123899
+    },
+    {
+      "size": 256,
+      "case": "vector",
+      "operation": "delete",
+      "cel_ns_per_item_median": 1.26953125,
+      "otp_ns_per_item_median": 466.845703125,
+      "cel_div_otp": 0.0027193808179060766
+    },
+    {
+      "size": 256,
+      "case": "vector",
+      "operation": "insert",
+      "cel_ns_per_item_median": 1.708984375,
+      "otp_ns_per_item_median": 90.0390625,
+      "cel_div_otp": 0.01898047722342733
+    },
+    {
+      "size": 256,
+      "case": "vector",
+      "operation": "read",
+      "cel_ns_per_item_median": 0.87890625,
+      "otp_ns_per_item_median": 10.888671875,
+      "cel_div_otp": 0.08071748878923767
+    },
+    {
+      "size": 256,
+      "case": "vector",
+      "operation": "traverse",
+      "cel_ns_per_item_median": 0.927734375,
+      "otp_ns_per_item_median": 5.37109375,
+      "cel_div_otp": 0.17272727272727273
+    },
+    {
+      "size": 256,
+      "case": "vector",
+      "operation": "update",
+      "cel_ns_per_item_median": 1.318359375,
+      "otp_ns_per_item_median": 67.626953125,
+      "cel_div_otp": 0.019494584837545126
+    },
+    {
+      "size": 2000,
+      "case": "ordset",
+      "operation": "delete",
+      "cel_ns_per_item_median": 75.76875,
+      "otp_ns_per_item_median": 3.38125,
+      "cel_div_otp": 22.408502772643253
+    },
+    {
+      "size": 2000,
+      "case": "ordset",
+      "operation": "insert",
+      "cel_ns_per_item_median": 3.2375,
+      "otp_ns_per_item_median": 5727.925,
+      "cel_div_otp": 0.0005652134062509547
+    },
+    {
+      "size": 2000,
+      "case": "ordset",
+      "operation": "read",
+      "cel_ns_per_item_median": 17.36875,
+      "otp_ns_per_item_median": 2951.4875,
+      "cel_div_otp": 0.005884744556770102
+    },
+    {
+      "size": 2000,
+      "case": "ordset",
+      "operation": "traverse",
+      "cel_ns_per_item_median": 0.5875,
+      "otp_ns_per_item_median": 1.2625,
+      "cel_div_otp": 0.46534653465346537
+    },
+    {
+      "size": 2000,
+      "case": "queue",
+      "operation": "delete",
+      "cel_ns_per_item_median": 1.5625,
+      "otp_ns_per_item_median": 40.775,
+      "cel_div_otp": 0.03832004904966278
+    },
+    {
+      "size": 2000,
+      "case": "queue",
+      "operation": "insert",
+      "cel_ns_per_item_median": 1.29375,
+      "otp_ns_per_item_median": 20.2375,
+      "cel_div_otp": 0.06392835083384805
+    },
+    {
+      "size": 2000,
+      "case": "queue",
+      "operation": "read",
+      "cel_ns_per_item_median": 1.51875,
+      "otp_ns_per_item_median": 6.6625,
+      "cel_div_otp": 0.2279549718574109
+    },
+    {
+      "size": 2000,
+      "case": "queue",
+      "operation": "traverse",
+      "cel_ns_per_item_median": 0.59375,
+      "otp_ns_per_item_median": 7.30625,
+      "cel_div_otp": 0.08126603934987169
+    },
+    {
+      "size": 2000,
+      "case": "table",
+      "operation": "delete",
+      "cel_ns_per_item_median": 34.3625,
+      "otp_ns_per_item_median": 62.4375,
+      "cel_div_otp": 0.5503503503503503
+    },
+    {
+      "size": 2000,
+      "case": "table",
+      "operation": "insert",
+      "cel_ns_per_item_median": 71.16875,
+      "otp_ns_per_item_median": 114.33125,
+      "cel_div_otp": 0.6224785437052425
+    },
+    {
+      "size": 2000,
+      "case": "table",
+      "operation": "read",
+      "cel_ns_per_item_median": 39.31875,
+      "otp_ns_per_item_median": 46.79375,
+      "cel_div_otp": 0.8402564445038065
+    },
+    {
+      "size": 2000,
+      "case": "table",
+      "operation": "traverse",
+      "cel_ns_per_item_median": 36.7875,
+      "otp_ns_per_item_median": 44.6375,
+      "cel_div_otp": 0.8241388966676001
+    },
+    {
+      "size": 2000,
+      "case": "table",
+      "operation": "update",
+      "cel_ns_per_item_median": 25.01875,
+      "otp_ns_per_item_median": 64.96875,
+      "cel_div_otp": 0.3850889850889851
+    },
+    {
+      "size": 2000,
+      "case": "vector",
+      "operation": "delete",
+      "cel_ns_per_item_median": 0.8625,
+      "otp_ns_per_item_median": 363.83125,
+      "cel_div_otp": 0.002370604504148558
+    },
+    {
+      "size": 2000,
+      "case": "vector",
+      "operation": "insert",
+      "cel_ns_per_item_median": 0.89375,
+      "otp_ns_per_item_median": 42.59375,
+      "cel_div_otp": 0.020983125458547323
+    },
+    {
+      "size": 2000,
+      "case": "vector",
+      "operation": "read",
+      "cel_ns_per_item_median": 0.58125,
+      "otp_ns_per_item_median": 13.28125,
+      "cel_div_otp": 0.04376470588235294
+    },
+    {
+      "size": 2000,
+      "case": "vector",
+      "operation": "traverse",
+      "cel_ns_per_item_median": 0.58125,
+      "otp_ns_per_item_median": 4.825,
+      "cel_div_otp": 0.12046632124352333
+    },
+    {
+      "size": 2000,
+      "case": "vector",
+      "operation": "update",
+      "cel_ns_per_item_median": 0.85625,
+      "otp_ns_per_item_median": 33.38125,
+      "cel_div_otp": 0.025650627223366407
+    }
+  ]
+}

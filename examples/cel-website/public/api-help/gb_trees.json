@@ -1,0 +1,94 @@
+{
+  "struct Tree<K, V>": {
+    "description": {
+      "zh": "同一个键最多对应一个值。",
+      "en": "An ordered dictionary holding at most one value per key."
+    }
+  },
+  "struct Iterator<K, V>": {
+    "description": {
+      "zh": "按键升序消费的快照。",
+      "en": "An iterator that consumes a snapshot in ascending key order."
+    }
+  },
+  "gb_trees:empty/0": {
+    "description": {
+      "zh": "创建空字典。",
+      "en": "Create an empty ordered dictionary."
+    },
+    "example": {
+      "source": "main(): gb_trees::Tree<i64, String> ->\n    gb_trees:empty().\n",
+      "execution": "online"
+    }
+  },
+  "gb_trees:is_empty/1": {
+    "description": {
+      "zh": "查询是否为空。",
+      "en": "Test whether the dictionary contains zero keys."
+    },
+    "example": {
+      "source": "main() -> bool {\n    empty: gb_trees::Tree<i64, String> = gb_trees:empty();\n    items = gb_trees:enter(2, \"tea\", empty);\n    return gb_trees:is_empty(items);\n}\n",
+      "execution": "online"
+    }
+  },
+  "gb_trees:size/1": {
+    "description": {
+      "zh": "返回键的数量。",
+      "en": "Count the keys in the dictionary."
+    },
+    "example": {
+      "source": "main() -> u64 {\n    empty: gb_trees::Tree<i64, String> = gb_trees:empty();\n    items = gb_trees:enter(2, \"tea\", empty);\n    return gb_trees:size(items);\n}\n",
+      "execution": "online"
+    }
+  },
+  "gb_trees:lookup/2": {
+    "description": {
+      "zh": "查找键，缺失返回 None。",
+      "en": "Look up the value for a key. A missing key returns None."
+    },
+    "example": {
+      "source": "main() -> Option<String> {\n    empty: gb_trees::Tree<i64, String> = gb_trees:empty();\n    items = gb_trees:enter(2, \"tea\", empty);\n    return gb_trees:lookup(2, items);\n}\n",
+      "execution": "online"
+    }
+  },
+  "gb_trees:enter/3": {
+    "description": {
+      "zh": "插入新键或覆盖已有键，返回更新后的字典。",
+      "en": "Insert a key/value pair or replace the value of an existing key."
+    },
+    "example": {
+      "source": "main() -> gb_trees::Tree<i64, String> {\n    empty: gb_trees::Tree<i64, String> = gb_trees:empty();\n    items = gb_trees:enter(2, \"tea\", empty);\n    return gb_trees:enter(3, \"pear\", items);\n}\n",
+      "execution": "online"
+    }
+  },
+  "gb_trees:delete/2": {
+    "description": {
+      "zh": "删除已有键，缺键时返回 Err。",
+      "en": "Delete an existing key. A missing key returns Err."
+    },
+    "example": {
+      "source": "main() -> Result<gb_trees::Tree<i64, String>, String> {\n    empty: gb_trees::Tree<i64, String> = gb_trees:empty();\n    items = gb_trees:enter(2, \"tea\", empty);\n    return gb_trees:delete(2, items);\n}\n",
+      "execution": "online"
+    }
+  },
+  "gb_trees:iterator/1": {
+    "description": {
+      "zh": "从最小键开始遍历当前快照。",
+      "en": "Begin iterating the snapshot at its smallest key."
+    },
+    "example": {
+      "source": "main() -> gb_trees::Iterator<i64, String> {\n    empty: gb_trees::Tree<i64, String> = gb_trees:empty();\n    items = gb_trees:enter(2, \"tea\", empty);\n    return gb_trees:iterator(items);\n}\n",
+      "execution": "online"
+    }
+  },
+  "gb_trees:next/1": {
+    "description": {
+      "zh": "返回下一项和更新后的游标，耗尽时返回 None。",
+      "en": "Return the next entry and updated cursor, or None when the snapshot is exhausted."
+    },
+    "example": {
+      "source": "main() -> Option<{i64, String, gb_trees::Iterator<i64, String>}> {\n    empty: gb_trees::Tree<i64, String> = gb_trees:empty();\n    items = gb_trees:enter(2, \"tea\", empty);\n    return gb_trees:next(gb_trees:iterator(items));\n}\n",
+      "execution": "online"
+    }
+  }
+}

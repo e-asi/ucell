@@ -8,15 +8,15 @@
 
 ```powershell
 # 把 examples/http-service/service.conf 里的 tls = false 改成 true
-cargo build -p ucell -p ucellc --locked --offline
-target/debug/ucell.exe run examples/http-service/main.cer --allow-io --timeout-ms 300000
+cargo build -p cel -p celc --locked --offline
+target/debug/cel.exe run examples/http-service/main.cer --allow-io --timeout-ms 300000
 ```
 
 另开一个终端：
 
 ```powershell
-target/debug/ucell.exe run examples/https-client/main.cer --allow-io
-# ucell http service
+target/debug/cel.exe run examples/https-client/main.cer --allow-io
+# cel http service
 # {"ok":true}
 # certificate mismatch rejected
 ```
@@ -25,7 +25,7 @@ target/debug/ucell.exe run examples/https-client/main.cer --allow-io
 
 | 请求 | 断言 |
 | --- | --- |
-| `GET /`（`server_name = localhost`） | 200，正文等于 `ucell http service\n` |
+| `GET /`（`server_name = localhost`） | 200，正文等于 `cel http service\n` |
 | `GET /health` | 200，正文等于 `{"ok":true}\n` |
 | `GET /`（`server_name = not-the-owner.test`） | **`tls_connect` 本身必须失败**，否则证明前两个请求没做校验 |
 
@@ -43,10 +43,11 @@ node examples/https-client/smoke.cjs target/https-client-check
 
 把 CA 换成编译进来的公共根集合即可，其余代码完全一样：
 
-```
-socket: u64 = await std::net::tls_connect("104.20.23.154:443", "example.com")?;
+```cer
+connect_example(): Result<u64, String> ->
+    std::net::tls_connect("104.20.23.154:443", "example.com").
 ```
 
 `server_name` 用于证书校验和 SNI，所以可以"连 IP、校验域名"。本机实测这条路径对 `example.com` 返回 200（不在自动脚本里，因为依赖外网）。
 
-接口与边界见 [TLS：服务端与客户端](../../docs/architecture/services/TLS服务端.md)。
+接口与边界见 [TLS：服务端与客户端](../../docs/services/network.md)。

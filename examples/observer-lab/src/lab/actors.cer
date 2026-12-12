@@ -1,0 +1,112 @@
+module lab.actors;
+import lab.format;
+import lab.network;
+
+actor IdleActor {
+    Ping(): u64 -> 1.
+}
+
+actor IdlePool {
+    state { members: Vec<ActorRef<IdleActor>> = vec_new() }
+
+    Resize(count: u64): u64 ->
+        while len(state.members) < count { vec_push(state.members, spawn(IdleActor)); },
+        while len(state.members) > count {
+            case vec_pop(state.members) of
+                Some(worker) -> stop(worker, IdleActor);
+                None -> begin end
+            end
+        },
+        len(state.members).
+}
+
+actor SampleWorker {
+    state {
+        name: String = ""
+        total: u64 = 0
+        handled: u64 = 0
+    }
+
+    Init(name: String): Result<bool, String> ->
+        state.name = clone(name),
+        assert(register(self(SampleWorker), SampleWorker, name)),
+        std::process_dict::put(<<"scenario">>, <<"observer-lab">>)?,
+        std::process_dict::put(<<"encoding">>, <<0, 255, 128, 1>>)?,
+        Ok(true).
+
+    Id(): Result<u64, String> -> std::table::self_id().
+
+    Work(amount: u64) ->
+        state.total += amount,
+        state.handled += 1.
+
+    Hold(milliseconds: u64, pending: u64) ->
+        worker = self(SampleWorker),
+        i: u64 = 0,
+        while i < pending {
+            send(worker, SampleWorker::Work(1));
+            i += 1;
+        },
+        std::time::sleep_ms(milliseconds).
+
+    Crash(divisor: u64): u64 -> 42 / divisor.
+}
+
+actor Watcher {
+    Watch(worker: ActorRef<SampleWorker>) ->
+        trap_exit(Watcher, true),
+        link(worker, SampleWorker),
+        monitor(worker, SampleWorker).
+}
+
+actor DemoSupervisor {
+    state {
+        workers: Vec<ChildRef<SampleWorker>> = vec_new()
+    }
+
+    Init(name: String, count: u64, nested: bool): Result<bool, String> ->
+        assert(register(self(DemoSupervisor), DemoSupervisor, clone(name))),
+        supervision(DemoSupervisor, "one_for_one", 24, 10000),
+        supervision_backoff(DemoSupervisor, 400, 1600, 0, 3000),
+        if nested -> begin
+            spec = supervise_start(DemoSupervisor::Init("${name}.nested", 3, false), "permanent", 12, 10000, 3000);
+            child_ready(spec, DemoSupervisor, 4000)?;
+        end end,
+        i: u64 = 0,
+        while i < count {
+            slot = number(i);
+            spec = supervise_start(SampleWorker::Init("${name}.worker.${slot}"), "permanent", 12, 10000, 3000);
+            child_ready(spec, SampleWorker, 4000)?;
+            vec_push(state.workers, spec);
+            i += 1;
+        },
+        Ok(true).
+
+    Worker(): ActorRef<SampleWorker> ->
+        child(state.workers[0], SampleWorker).
+
+    CrashWorker(): Result<String, String> ->
+        spec = state.workers[0],
+        old = child(spec, SampleWorker),
+        before = number(call(old, SampleWorker::Id())?),
+        exit_watch = monitor(old, SampleWorker),
+        send(old, SampleWorker::Crash(0)),
+        down(exit_watch, SampleWorker),
+        case child_ready(spec, SampleWorker, 5000)? of
+            Some(fresh) -> begin
+                after_id = number(call(fresh, SampleWorker::Id())?);
+                return Ok("Actor ${before} -> ${after_id}");
+            end;
+            None -> return Err("worker did not restart");
+        end.
+}
+
+actor LoadDriver {
+    Run(supervisor: ActorRef<DemoSupervisor>, network: ActorRef<SampleNetwork>) ->
+        while not std::process::shutdown_requested() {
+            worker = call(supervisor, DemoSupervisor::Worker());
+            send(worker, SampleWorker::Work(1));
+            call(network, SampleNetwork::Pulse());
+            std::time::sleep_ms(900);
+        }.
+}

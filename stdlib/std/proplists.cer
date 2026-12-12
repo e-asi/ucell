@@ -1,5 +1,5 @@
 //! 仿 Erlang `proplists` 的属性列表（`Vec<{K, V}>`）查询与维护模块。
-module std_proplists.
+module proplists.
 export_all.
 
 /// 返回首个匹配键的值，不存在返回 `default_val`，对应 Erlang `proplists:get_value/3`。
@@ -59,7 +59,10 @@ get_keys<K, V>(list: Vec<{K, V}>): Vec<K> ->
         m = len(out);
         j: u64 = 0;
         while j < m {
-            if out[j] == k -> found = true end
+            if out[j] == k -> begin
+                found = true;
+                break;
+            end end
             j += 1;
         }
         if not found -> vec:push(out, k) end
@@ -87,5 +90,18 @@ delete<K, V>(key: K, list: Vec<{K, V}>): Vec<{K, V}> ->
         {k, v} = clone(list[i]);
         if k != key -> vec:push(out, {k, v}) end
         i += 1;
+    },
+    out.
+
+/// 返回第一个匹配键的值，缺键返回 None。
+get_value<K, V>(key: K, xs: Vec<{K, V}>): Option<V> ->
+    case lookup(key, xs) of Some({_, v}) -> Some(v); None -> None end.
+
+/// 转换为 Map，重复键沿用属性表中第一次出现的值。
+to_map<K, V>(xs: Vec<{K, V}>): Map<K, V> ->
+    out: Map<K, V> = map:new(),
+    for entry in xs {
+        {key, value} = entry;
+        if not map:has(out, clone(key)) -> map:put(out, key, value) end
     },
     out.

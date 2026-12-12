@@ -1,0 +1,152 @@
+{
+  "math:abs/1": {
+    "description": {
+      "zh": "返回整数的绝对值。",
+      "en": "Return the absolute value of an integer."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    math:abs(-18).\n",
+      "execution": "online"
+    }
+  },
+  "math:abs_f32/1": {
+    "description": {
+      "zh": "返回 `f32` 浮点数的绝对值。",
+      "en": "Return the absolute value of a 32-bit float."
+    },
+    "example": {
+      "source": "main(): f32 ->\n    math:abs_f32(-3.5).\n",
+      "execution": "online"
+    }
+  },
+  "math:abs_f64/1": {
+    "description": {
+      "zh": "返回 `f64` 浮点数的绝对值。",
+      "en": "Return the absolute value of a 64-bit float."
+    },
+    "example": {
+      "source": "main(): f64 ->\n    math:abs_f64(-3.5).\n",
+      "execution": "online"
+    }
+  },
+  "math:min/2": {
+    "description": {
+      "zh": "返回两个同类型数值中的较小值（支持整数与浮点）。",
+      "en": "Return the smaller of two numbers of the same type."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    math:min(8, 13).\n",
+      "execution": "online"
+    }
+  },
+  "math:max/2": {
+    "description": {
+      "zh": "返回两个同类型数值中的较大值（支持整数与浮点）。",
+      "en": "Return the larger of two numbers of the same type."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    math:max(8, 13).\n",
+      "execution": "online"
+    }
+  },
+  "math:clamp/3": {
+    "description": {
+      "zh": "将 `x` 限制在闭区间 `[lo, hi]` 内。",
+      "en": "Limit x to the inclusive interval from lo to hi."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    math:clamp(108, 0, 100).\n",
+      "execution": "online"
+    }
+  },
+  "math:sign/1": {
+    "description": {
+      "zh": "返回整数符号：正数返回 `1`，负数返回 `-1`，零返回 `0`。",
+      "en": "Return -1, 0, or 1 according to the sign of the integer."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    math:sign(-18).\n",
+      "execution": "online"
+    }
+  },
+  "math:is_even/1": {
+    "description": {
+      "zh": "判断整数是否为偶数。",
+      "en": "Test whether the integer is divisible by two."
+    },
+    "example": {
+      "source": "main(): bool ->\n    math:is_even(17).\n",
+      "execution": "online"
+    }
+  },
+  "math:is_odd/1": {
+    "description": {
+      "zh": "判断整数是否为奇数。",
+      "en": "Test whether the integer has a nonzero remainder when divided by two."
+    },
+    "example": {
+      "source": "main(): bool ->\n    math:is_odd(17).\n",
+      "execution": "online"
+    }
+  },
+  "math:pow/2": {
+    "description": {
+      "zh": "使用快速幂计算 `base` 的 `exp` 次方。",
+      "en": "Raise the base to a nonnegative integer power by repeated squaring."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    math:pow(2, 10).\n",
+      "execution": "online"
+    }
+  },
+  "math:gcd/2": {
+    "description": {
+      "zh": "计算非负最大公约数。结果超出原整数类型范围时报告算术溢出。",
+      "en": "Return the nonnegative greatest common divisor. Report overflow if the result cannot fit the input type."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    math:gcd(18, 24).\n",
+      "execution": "online"
+    }
+  },
+  "math:lcm/2": {
+    "description": {
+      "zh": "计算两个整数的最小公倍数（任一参数为 0 时返回 0）。",
+      "en": "Return the least common multiple. If either argument is zero, return zero."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    math:lcm(18, 24).\n",
+      "execution": "online"
+    }
+  },
+  "math:sin/1": {
+    "description": {
+      "zh": "以弧度计算正弦值。 输入超出定义域时报告算术错误。",
+      "en": "Compute the sine of the angle in radians."
+    },
+    "example": {
+      "source": "main(): f64 ->\n    math:sin(0.5).\n",
+      "execution": "online"
+    }
+  },
+  "math:sqrt/1": {
+    "description": {
+      "zh": "返回非负实数的平方根。 输入超出定义域时报告算术错误。",
+      "en": "Compute the square root of a nonnegative real number. A negative input causes an arithmetic error."
+    },
+    "example": {
+      "source": "main(): f64 ->\n    math:sqrt(81.0).\n",
+      "execution": "online"
+    }
+  },
+  "math:log/1": {
+    "description": {
+      "zh": "返回正实数的自然对数。 输入超出定义域时报告算术错误。",
+      "en": "Compute the natural logarithm of a positive real number. Inputs outside the domain cause an arithmetic error."
+    },
+    "example": {
+      "source": "main(): f64 ->\n    math:log(2.0).\n",
+      "execution": "online"
+    }
+  }
+}

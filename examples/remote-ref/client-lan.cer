@@ -2,38 +2,35 @@
 struct Payload { title:String,words:Vec<String>,counts:Map<String,u64>,data:Binary }
 actor Counter {
     state { total:u64=0 }
-    Add(value:u64)->u64 { state.total+=value;return state.total; }
-    Echo(value:String)->String { return value; }
-    Merge(values:Vec<String>)->Vec<String> {
-        vec_push(values,"remote");
-        return values;
-    }
-    Total()->u64 { return state.total; }
-    Mirror(value:Payload)->Payload { return value; }
+    Add(value:u64): u64 -> state.total+=value, state.total.
+    Echo(value:String): String -> value.
+    Merge(values:Vec<String>): Vec<String> ->
+        vec_push(values,"remote"),
+        values.
+    Total(): u64 -> state.total.
+    Mirror(value:Payload): Payload -> value.
 }
-targets(lookup:Result<RemoteRef<Counter>,String>)->Vec<RemoteRef<Counter>> {
-    found:Vec<RemoteRef<Counter>>=vec_new();
-    case lookup of Ok(target) -> vec_push(found,target); Err(reason) -> print(reason) end
-    return found;
-}
-main()->Result<Option<Vec<String>>,String> {
-    local=node_name();
-    print(local);
-    lookup=remote(Counter,"beta@host-b","counter");
-    found=targets(lookup);
-    if len(found)==0  ->  return Err("remote lookup failed");  end
-    counter:RemoteRef<Counter>=found[0];
-    added=remote_request(counter,Counter::Add(7));
-    total=receive(added,Counter::Add,1000);
-    tags:Vec<String>=vec_new();
-    vec_push(tags,"typed");
-    counts:Map<String,u64>=#{"hello"=>1};
-    payload=Payload{title:"owned",words:tags,counts:counts,data:<<0,1,255>>};
-    mirrored=remote_request(counter,Counter::Mirror(payload));
-    roundtrip=receive(mirrored,Counter::Mirror,1000);
-    words:Vec<String>=vec_new();
-    vec_push(words,"hello");
-    vec_push(words,"actor");
-    reference=remote_request(counter,Counter::Merge(words));
-    return receive(reference,Counter::Merge,1000);
-}
+targets(lookup:Result<RemoteRef<Counter>,String>): Vec<RemoteRef<Counter>> ->
+    found:Vec<RemoteRef<Counter>>=vec_new(),
+    case lookup of Ok(target) -> vec_push(found,target); Err(reason) -> print(reason) end,
+    found.
+main(): Result<Option<Vec<String>>,String> ->
+    local=node_name(),
+    print(local),
+    lookup=remote(Counter,"beta@host-b","counter"),
+    found=targets(lookup),
+    if len(found)==0  ->  return Err("remote lookup failed");  end,
+    counter:RemoteRef<Counter>=found[0],
+    added=remote_request(counter,Counter::Add(7)),
+    total=receive(added,Counter::Add,1000),
+    tags:Vec<String>=vec_new(),
+    vec_push(tags,"typed"),
+    counts:Map<String,u64>=#{"hello"=>1},
+    payload=Payload{title:"owned",words:tags,counts:counts,data:<<0,1,255>>},
+    mirrored=remote_request(counter,Counter::Mirror(payload)),
+    roundtrip=receive(mirrored,Counter::Mirror,1000),
+    words:Vec<String>=vec_new(),
+    vec_push(words,"hello"),
+    vec_push(words,"actor"),
+    reference=remote_request(counter,Counter::Merge(words)),
+    receive(reference,Counter::Merge,1000).

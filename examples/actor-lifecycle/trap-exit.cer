@@ -1,32 +1,29 @@
 actor Worker {
-    Crash(divisor:u64)->u64 { return 1/divisor; }
+    Crash(divisor:u64): u64 -> 1/divisor.
 }
 actor Observer {
-    Abnormal()->ActorExitSignal {
-        previous:bool=trap_exit(Observer,true);
-        worker:ActorRef<Worker>=spawn(Worker);
-        link(worker,Worker);
-        send(worker,Worker::Crash(0));
-        signal:ActorExitSignal=receive_exit(Observer);
-        enabled:bool=trap_exit(Observer,previous);
-        return signal;
-    }
-    Normal()->ActorExitSignal {
-        previous:bool=trap_exit(Observer,true);
-        worker:ActorRef<Worker>=spawn(Worker);
-        link(worker,Worker);
-        stop(worker,Worker);
-        signal:ActorExitSignal=receive_exit(Observer);
-        enabled:bool=trap_exit(Observer,previous);
-        return signal;
-    }
-    Reason()->ActorExit {
-        previous:bool=trap_exit(Observer,true);
-        worker:ActorRef<Worker>=spawn(Worker);
-        link(worker,Worker);
-        exit(worker,Worker,"explicit worker exit");
-        signal:ActorExitSignal=receive_exit(Observer);
-        enabled:bool=trap_exit(Observer,previous);
-        return signal.reason;
-    }
+    Abnormal(): ActorExitSignal ->
+        previous:bool=trap_exit(Observer,true),
+        worker:ActorRef<Worker>=spawn(Worker),
+        link(worker,Worker),
+        send(worker,Worker::Crash(0)),
+        signal:ActorExitSignal=receive_exit(Observer),
+        enabled:bool=trap_exit(Observer,previous),
+        signal.
+    Normal(): ActorExitSignal ->
+        previous:bool=trap_exit(Observer,true),
+        worker:ActorRef<Worker>=spawn(Worker),
+        link(worker,Worker),
+        stop(worker,Worker),
+        signal:ActorExitSignal=receive_exit(Observer),
+        enabled:bool=trap_exit(Observer,previous),
+        signal.
+    Reason(): ActorExit ->
+        previous:bool=trap_exit(Observer,true),
+        worker:ActorRef<Worker>=spawn(Worker),
+        link(worker,Worker),
+        exit(worker,Worker,"explicit worker exit"),
+        signal:ActorExitSignal=receive_exit(Observer),
+        enabled:bool=trap_exit(Observer,previous),
+        signal.reason.
 }

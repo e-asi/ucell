@@ -1,13 +1,13 @@
 use std::{hint::black_box, time::Instant};
 
-#[cfg(not(ucell_vm))]
+#[cfg(not(cel_vm))]
 mod rust_kernels;
 
-#[cfg(ucell_vm)]
+#[cfg(cel_vm)]
 #[global_allocator]
-static ALLOCATOR: ucell_allocator::RuntimeAllocator = ucell_allocator::RuntimeAllocator;
+static ALLOCATOR: cel_allocator::RuntimeAllocator = cel_allocator::RuntimeAllocator;
 
-#[cfg(ucell_vm)]
+#[cfg(cel_vm)]
 fn parse_env_flag(name: &str, value: Option<&std::ffi::OsStr>) -> bool {
     let Some(raw) = value else { return false };
     let text = raw
@@ -20,7 +20,7 @@ fn parse_env_flag(name: &str, value: Option<&std::ffi::OsStr>) -> bool {
     }
 }
 
-#[cfg(ucell_vm)]
+#[cfg(cel_vm)]
 fn peak_rss_bytes() -> u64 {
     #[cfg(windows)]
     {
@@ -79,10 +79,10 @@ fn measure(
     };
     let [n, seed, batch, warmup, samples] =
         [n, seed, batch, warmup, samples].map(|arg| arg.parse::<u64>().unwrap());
-    #[cfg(ucell_vm)]
+    #[cfg(cel_vm)]
     let report_rss = parse_env_flag(
-        "UCELL_REPORT_RSS",
-        std::env::var_os("UCELL_REPORT_RSS").as_deref(),
+        "CEL_REPORT_RSS",
+        std::env::var_os("CEL_REPORT_RSS").as_deref(),
     );
     for trial in 0..warmup + samples {
         let (mut digest, mut fuel, mut peak) = (0, 0, 0);
@@ -112,7 +112,7 @@ fn measure(
                 base_backend
             };
             let metered = if jit_hits > 0 { "no" } else { "yes" };
-            #[cfg(ucell_vm)]
+            #[cfg(cel_vm)]
             if report_rss {
                 let rss = peak_rss_bytes();
                 println!("{trial},{elapsed},{digest},{fuel},{peak},{actual},{metered},{rss}");
@@ -127,7 +127,7 @@ fn measure(
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    #[cfg(not(ucell_vm))]
+    #[cfg(not(cel_vm))]
     {
         if args[0] == "micro" {
             let kernel = rust_kernels::kernel(&args[1]);
@@ -138,19 +138,28 @@ fn main() {
             println!("{}", rust_kernels::process_case(&args[0]));
         }
     }
-    #[cfg(ucell_vm)]
+    #[cfg(cel_vm)]
     {
-        use ucell_nested_vm::eval::{Engine, Options, Program};
-        use ucellc_mir::sum_layout::Value;
-        let source = ucellc_parser::parse(include_str!("kernels.cer")).unwrap();
+        use cel_nested_vm::eval::{Engine, Options, Program};
+        use celc_mir::sum_layout::Value;
+        let binary_case = args.get(1).is_some_and(|name| matches!(
+            name.as_str(), "binary_match" | "binary_construct" | "binary_append_byte" | "binary_append_chunk"
+        ));
+        let mut source_text = String::from(include_str!("kernels.cer"));
+        if binary_case && args[0] != "emit-library-llvm" {
+            source_text.push_str(include_str!("binary_kernels.cer"));
+        } else {
+            source_text.push_str(include_str!("scalar_kernels.cer"));
+        }
+        let source = celc_parser::parse(&source_text).unwrap();
         if let [command, output] = args.as_slice() {
             if command == "emit-library-llvm" {
-                let ir = ucellc_llvm::nested_llvm::emit_library_ir(&source).unwrap();
+                let ir = celc_llvm::nested_llvm::emit_library_ir(&source).unwrap();
                 std::fs::write(output, ir).unwrap();
                 return;
             }
         }
-        let program = Program::new(ucellc_mir::nested::lower(&source).unwrap()).unwrap();
+        let program = Program::new(celc_mir::nested::lower(&source).unwrap()).unwrap();
         let name = &args[1];
         let engine = match args[0].as_str() {
             "micro-mir" => Engine::Mir,
@@ -164,15 +173,12 @@ fn main() {
         if matches!(args[0].as_str(), "micro-bytecode" | "micro-bytecode-stack") {
             assert!(program.supports_bytecode(name), "{name} fell back to MIR");
         }
-        let use_jit = parse_env_flag("UCELL_JIT", std::env::var_os("UCELL_JIT").as_deref());
+        let use_jit = parse_env_flag("CEL_JIT", std::env::var_os("CEL_JIT").as_deref());
         if !use_jit && engine == Engine::CraneliftJit {
             program.prepare_jit(name).expect("prepare measured JIT entry");
         }
         measure(&args, |n, seed| {
-            let options = Options {
-                fuel: 200_000_000_000,
-                ..Options::default()
-            };
+            let options = Options::default();
             let result = if use_jit {
                 program.run_jit(name, &[Value::U64(n), Value::U64(seed)], options)
             } else {

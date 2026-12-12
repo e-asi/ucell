@@ -1,7 +1,6 @@
 // The one-past-end index must trap before loading an element.
-read(values:[i64],index:u64)->i64 { values[index] }
-main()->i64 {
-    values=[1,2];
-    result=read(values[..],2);
-    return 99;
-}
+read(values:[i64],index:u64): i64 -> values[index].
+main(): i64 ->
+    values=[1,2],
+    result=read(values[..],2),
+    99.

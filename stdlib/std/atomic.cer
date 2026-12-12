@@ -15,7 +15,7 @@
 //!
 //! 每个函数都返回 `Result<成功类型, String>`。句柄与操作后缀选择的类型须一致。整数加减会检查溢出或下溢，失败的调用返回 `Err`，不会写入结果。`shared_add` 的成功结果是新值，`fetch_add_*` 的成功结果是旧值。[系统原语完整签名](../runtime-api/system-primitives.md#原子量)
 //!
-//! 一次调用经过 Actor 执行段边界，宿主在读锁下查找句柄，随后直接操作 Rust 原子量并将结果交回当前帧。已关闭的句柄执行读写会得到 `Err`，重复关闭返回 `Ok(false)`。只有一个 Actor 更新的局部计数器可以直接对私有标量进行加法，省去每次宿主调用。[宿主分派](../../src/ucell-nested-vm/src/concurrent.rs) · [原子操作实现](../../src/ucell-nested-vm/src/concurrent/atomic.rs)
+//! 一次调用经过 Actor 执行段边界，宿主在读锁下查找句柄，随后直接操作 Rust 原子量并将结果交回当前帧。已关闭的句柄执行读写会得到 `Err`，重复关闭返回 `Ok(false)`。只有一个 Actor 更新的局部计数器可以直接对私有标量进行加法，省去每次宿主调用。[宿主分派](../../src/cel-nested-vm/src/concurrent.rs) · [原子操作实现](../../src/cel-nested-vm/src/concurrent/atomic.rs)
 //!
 //! ## 并发顺序与生命周期
 //!
@@ -26,23 +26,23 @@
 //! ```cer
 //! actor Worker {
 //!     on Claim(flag: u64) -> Result<bool, String> {
-//!         return std_atomic:compare_exchange_bool(flag, false, true);
+//!         return atomic:compare_exchange_bool(flag, false, true);
 //!     }
 //! }
 //!
 //! fn main() -> Result<bool, String> {
-//!     flag = std_atomic:new_bool(false)?;
+//!     flag = atomic:new_bool(false)?;
 //!     worker = spawn(Worker);
 //!     first = call(worker, Worker::Claim(flag))?;
 //!     second = call(worker, Worker::Claim(flag))?;
 //!     stop(worker, Worker);
-//!     std_atomic:close(flag)?;
+//!     atomic:close(flag)?;
 //!     return Ok(first andalso not second);
 //! }
 //! ```
 //! 同一运行域的 Actor 可通过 u64 句柄访问同一份值。创建者关闭或退出时回收，载荷不进入 Shared 的追踪式 GC。
 //! 每次操作通过 Actor 宿主访问一个标量。exchange、fetch_add 和 fetch_sub 返回旧值，比较交换返回是否成功。
-module std_atomic.
+module atomic.
 export_all.
 
 /// 创建初值为 initial 的 bool 原子量，返回本运行域的句柄。

@@ -1,13 +1,13 @@
 //! Scheduler/timer integration example. Source only in this development batch.
 use std::sync::Arc;
 use std::time::Duration;
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::{async_actor::Plan,scheduled_actor::{Service,Config}};
-use ucell_runtime::Vm;
-use ucellc_mir::sum_layout::Value;
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::{async_actor::Plan,scheduled_actor::{Service,Config}};
+use cel_runtime::Vm;
+use celc_mir::sum_layout::Value;
 
 fn main(){
- let ast=ucellc_parser::parse(include_str!("../../../async-timer/main.cer")).expect("timer source");
+ let ast=celc_parser::parse(include_str!("../../../async-timer/main.cer")).expect("timer source");
  let plan=Arc::new(Plan::compile(&ast,"Clock",1).expect("timer Actor plan"));
  let mut vm=Vm::new(2,4).unwrap();
  let service=Service::attach(&vm,Config::default()).expect("scheduler/clock owner");

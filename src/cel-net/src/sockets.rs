@@ -1,0 +1,1369 @@
+//! VM-scoped persistent sockets, owned by one nonblocking poll thread.
+//! Handles are never reused; a cancelled/partial stream operation closes its
+//! stream, so a caller cannot unknowingly repeat consumed bytes or writes.
+use std::{collections::{HashMap,HashSet,VecDeque},io::{self,Read,Write},net::SocketAddr,sync::{Arc,Mutex,MutexGuard,atomic::{AtomicBool,AtomicU64,Ordering}},time::{Duration,Instant}};
+use mio::{Poll,Events,Interest,Token,Waker,net::{TcpListener,TcpStream}};
+use cel_tls::{ServerConfig,TlsStream};
+use crate::exchange::{self,Exchanges,WakeHandle};
+fn lock_direct<T>(m:&Mutex<T>)->MutexGuard<'_,T>{m.lock().unwrap_or_else(|e|e.into_inner())}
+const WAKE:Token=Token(0);
+const TURN_BYTES:usize=64*1024;
+const TURN_CALLS:usize=32;
+/// A TLS connection that cannot finish its handshake in this window is closed.
+/// Without a bound, half-open handshakes would hold slots forever.
+const HANDSHAKE_TIMEOUT:Duration=Duration::from_secs(10);
+/// A pending Connect is re-checked on this cadence instead of waiting for a
+/// writability edge: on Windows that edge can be delivered before the socket is
+/// registered, which would leave the connect waiting forever.
+const CONNECT_RETRY:Duration=Duration::from_millis(2);
+/// Maximum payload or read limit for a persistent socket operation, in bytes.
+pub const MAX_BYTES:usize=u32::MAX as usize;
+/// Bound the number of Packet4 messages in a single socket operation.
+pub const MAX_FRAMES:usize=128;
+/// Default bound for queued concurrent writes waiting behind an active socket write.
+pub const DEFAULT_MAX_QUEUED_WRITES:usize=64;
+static NEXT_HANDLE:AtomicU64=AtomicU64::new(1);
+fn invalid(message:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,message)}
+fn closed()->io::Error{io::Error::new(io::ErrorKind::Interrupted,"socket closed or operation cancelled")}
+/// One persistent socket operation. Handles must belong to the receiving reactor.
+#[derive(Debug)]
+pub enum Request {
+    /// Bind a TCP listener. Port zero requests an OS-assigned port.
+    Listen(SocketAddr),
+    /// Bind a TLS listener using the provided PEM certificate chain and private key.
+    TlsListen(SocketAddr, String, String),
+    /// Connect and complete TLS using the server name and an optional PEM CA.
+    TlsConnect(SocketAddr, String, Option<String>),
+    /// Connect to a numeric TCP endpoint.
+    Connect(SocketAddr),
+    /// Accept a connection on a listener handle.
+    Accept(u64),
+    /// Read up to the given byte count. A clean EOF returns empty bytes.
+    Read(u64, usize),
+    /// Read exactly the given byte count. A premature EOF is an error.
+    ReadExact(u64, usize),
+    /// Read one big-endian four-byte length frame, limited to the given payload size.
+    ReadFrame(u64, usize),
+    /// Read up to a bounded number of ready Packet4 messages, with no batching delay.
+    ReadFrames(u64, usize, usize),
+    /// Read one big-endian two-byte length frame, limited to the given payload size.
+    ReadFrame2(u64, usize),
+    /// Read a line up to the byte limit, stripping the terminating LF.
+    ReadLine(u64, usize),
+    /// Read up to the byte limit, including the specified 1–8 byte delimiter.
+    ReadUntil(u64, usize, Vec<u8>),
+    /// Write all supplied bytes.
+    Write(u64, Vec<u8>),
+    /// Write multiple byte chunks via OS vectored I/O (`writev` / `WSASend`) without flattening.
+    WriteVectored(u64, Vec<Vec<u8>>),
+    /// Write a payload preceded by its big-endian four-byte length.
+    WriteFrame(u64, Vec<u8>),
+    /// Scatter/gather a bounded batch of Packet4 messages, in order.
+    WriteFrames(u64, Vec<Arc<Vec<u8>>>),
+    /// Resume a partially completed direct Packet4 write bound to its original request.
+    WritePartial(u64, PartialWrite),
+    /// Write up to 65535 payload bytes preceded by their big-endian two-byte length.
+    WriteFrame2(u64, Vec<u8>),
+    /// Write a payload without LF and append one LF.
+    WriteLine(u64, Vec<u8>),
+    /// Close a listener or connection and complete its pending work with errors.
+    Close(u64),
+    /// Query the local address of a listener or connection.
+    LocalAddr(u64),
+    /// Query the remote address of a connection.
+    PeerAddr(u64),
+    /// Query TCP_NODELAY on a connected TCP or TLS transport.
+    NoDelay(u64),
+    /// Change TCP_NODELAY on a connected TCP or TLS transport.
+    SetNoDelay(u64, bool),
+}
+
+/// Successful result for a submitted socket operation.
+#[derive(Debug)]
+pub enum Value {
+    /// New listener or connection handle, scoped to the reactor.
+    Handle(u64),
+    /// Raw or exact read result.
+    Bytes(Vec<u8>),
+    /// Complete frame, line, or delimiter read. `None` denotes clean EOF.
+    Frame(Option<Vec<u8>>),
+    /// A nonempty batch of complete messages, or clean EOF.
+    Frames(Option<Vec<Vec<u8>>>),
+    /// Payload bytes written, excluding any length prefix or appended LF.
+    Count(u64),
+    /// Whether the close request found an existing handle.
+    Closed(bool),
+    /// Current TCP_NODELAY value, or true after a successful update.
+    OptionValue(bool),
+    /// Local or remote numeric endpoint, including port.
+    Address(String),
+}
+
+/// Completion to correlate with the ID supplied when submitting an operation.
+pub struct Completion {
+    /// Caller-supplied operation ID.
+    pub id: u64,
+    /// Socket result or the I/O error that ended the operation.
+    pub result: io::Result<Value>,
+}
+enum Mode{Raw,Exact,Frame{header:[u8;4],width:usize,used:usize,length:Option<usize>},Frames(usize),Line,Until(Vec<u8>)}
+enum Work{Connect,Accept,Read{limit:usize,mode:Mode,bytes:Vec<u8>},Write{bytes:Vec<u8>,offset:usize,reported:usize},WriteVectored{chunks:Vec<Vec<u8>>,chunk_idx:usize,offset:usize,reported:usize},WriteFrames{frames:Vec<Arc<Vec<u8>>>,headers:Vec<[u8;4]>,part_idx:usize,offset:usize,reported:usize}}
+struct Pending{id:u64,deadline:Option<Instant>,work:Work}
+enum Progress{Complete(Value),Blocked,More}
+struct StreamBuf{data:Arc<Vec<u8>>,pos:usize,end:usize}
+impl Default for StreamBuf{
+ fn default()->Self{Self{data:Arc::new(Vec::new()),pos:0,end:0}}
+}
+impl StreamBuf{
+ #[inline] fn len(&self)->usize{self.end-self.pos}
+ #[inline] fn is_empty(&self)->bool{self.pos==self.end}
+ #[inline] fn as_slice(&self)->&[u8]{&self.data[self.pos..self.end]}
+ #[inline] fn consume(&mut self,n:usize){
+  self.pos+=n;
+  if self.pos==self.end{self.pos=0;self.end=0;}
+  else if self.pos>=32768&&self.pos*2>=self.end&&Arc::strong_count(&self.data)==1{
+   let rem=self.end-self.pos;
+   Arc::make_mut(&mut self.data).copy_within(self.pos..self.end,0);
+   self.pos=0;self.end=rem;
+  }
+ }
+ #[inline] fn pop_front(&mut self)->Option<u8>{
+  if self.is_empty(){return None;}
+  let b=self.data[self.pos];self.consume(1);Some(b)
+ }
+ fn push_front_slice(&mut self,prefix:&[u8]){
+  if prefix.is_empty(){return;}
+  if self.pos>=prefix.len()&&Arc::strong_count(&self.data)==1{
+   self.pos-=prefix.len();
+   Arc::make_mut(&mut self.data)[self.pos..self.pos+prefix.len()].copy_from_slice(prefix);
+  }else{
+   let rem=self.len();
+   let mut next=Vec::with_capacity((prefix.len()+rem).max(self.data.len()));
+   next.extend_from_slice(prefix);
+   next.extend_from_slice(self.as_slice());
+   self.end=next.len();
+   if next.len()<self.data.len(){next.resize(self.data.len(),0);}
+   self.data=Arc::new(next);self.pos=0;
+  }
+ }
+ fn read_from<R:Read>(&mut self,stream:&mut R,chunk:usize)->io::Result<usize>{
+  if Arc::strong_count(&self.data)>1{
+   // Detached snapshots still reference the previous backing buffer; allocate
+   // a fresh 64 KiB buffer carrying only any unconsumed tail bytes.
+   let rem=self.end-self.pos;
+   let mut next=vec![0u8;(rem+chunk).max(65536)];
+   if rem>0{next[..rem].copy_from_slice(&self.data[self.pos..self.end]);}
+   self.data=Arc::new(next);
+   self.pos=0;
+   self.end=rem;
+  }
+  let data=Arc::make_mut(&mut self.data);
+  if self.pos==self.end{self.pos=0;self.end=0;}
+  else if self.pos>0&&data.len()-self.end<16384{
+   let rem=self.end-self.pos;
+   data.copy_within(self.pos..self.end,0);
+   self.pos=0;self.end=rem;
+  }
+  if data.len()<65536{data.resize(65536,0);}
+  if data.len()-self.end<4096{
+   let needed=self.end+chunk.min(65536);
+   data.resize(needed,0);
+  }
+  let avail=(data.len()-self.end).min(chunk);
+  let n=stream.read(&mut data[self.end..self.end+avail])?;
+  self.end+=n;
+  Ok(n)
+ }
+}
+struct DirectTcpState{
+ stream:Option<TcpStream>,
+ buffer:StreamBuf,
+ write_buf:Vec<u8>,
+ reactor_read_busy:bool,
+ reactor_write_busy:bool,
+ partial_write_pending:bool,
+ write_poisoned:bool,
+}
+/// Remaining wire bytes from a partially completed direct Packet4 write.
+/// Bound strictly to the originating request: if dropped before being handed
+/// off to the Reactor, it poisons and closes the socket so no subsequent
+/// request can ever observe a torn frame boundary or wrong byte count.
+pub struct PartialWrite{
+ direct:Arc<DirectTcp>,
+ bytes:Vec<u8>,
+ offset:usize,
+ reported:usize,
+ handed_off:bool,
+}
+impl std::fmt::Debug for PartialWrite{
+ fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+  f.debug_struct("PartialWrite").field("remaining",&self.bytes.len().saturating_sub(self.offset)).field("reported",&self.reported).field("handed_off",&self.handed_off).finish()
+ }
+}
+impl PartialWrite{
+ fn belongs_to(&self,direct:&Arc<DirectTcp>)->bool{Arc::ptr_eq(&self.direct,direct)}
+ fn into_parts(mut self)->(Vec<u8>,usize,usize){
+  self.handed_off=true;
+  (std::mem::take(&mut self.bytes),self.offset,self.reported)
+ }
+}
+impl Drop for PartialWrite{
+ fn drop(&mut self){
+  if !self.handed_off{
+   self.direct.poison_and_close_write();
+  }
+ }
+}
+/// Outcome of a non-blocking direct Packet4 write attempt.
+pub enum DirectWrite{
+ /// All frames were written to the socket; value is total payload bytes.
+ Complete(u64),
+ /// Zero bytes were written (busy, WouldBlock on first byte, not owner, or over limit).
+ /// Caller may safely fall back to normal `Request::WriteFrames`.
+ Retry,
+ /// Some bytes (> 0) were already emitted on the wire before blocking/erroring.
+ /// Caller MUST submit `Request::WritePartial` or drop `PartialWrite` (closing the socket).
+ Partial(PartialWrite),
+}
+/// Non-blocking direct I/O handle owned by a single controlling Actor.
+/// Shares the exact underlying `TcpStream` and `StreamBuf` with `Reactor`.
+pub struct DirectTcp{
+ owner_actor_id:AtomicU64,
+ direct_enabled:AtomicBool,
+ closed:AtomicBool,
+ inner:Mutex<DirectTcpState>,
+}
+impl DirectTcp{
+ fn new(stream:TcpStream,direct_enabled:bool)->Arc<Self>{
+  Arc::new(Self{
+   owner_actor_id:AtomicU64::new(0),
+   direct_enabled:AtomicBool::new(direct_enabled),
+   closed:AtomicBool::new(false),
+   inner:Mutex::new(DirectTcpState{
+    stream:Some(stream),
+    buffer:StreamBuf::default(),
+    write_buf:Vec::new(),
+    reactor_read_busy:false,
+    reactor_write_busy:false,
+    partial_write_pending:false,
+    write_poisoned:false,
+   }),
+  })
+ }
+ fn poison_and_close_write(&self){
+  self.closed.store(true,Ordering::Release);
+  self.direct_enabled.store(false,Ordering::Release);
+  let mut state=lock_direct(&self.inner);
+  state.partial_write_pending=false;
+  state.write_poisoned=true;
+  if let Some(stream)=state.stream.take(){
+   let _=stream.shutdown(std::net::Shutdown::Both);
+   drop(stream);
+  }
+ }
+ pub fn set_owner(&self,actor_id:u64){
+  self.owner_actor_id.store(actor_id,Ordering::Release);
+ }
+ pub fn set_direct_enabled(&self,enabled:bool){
+  self.direct_enabled.store(enabled,Ordering::Release);
+ }
+ /// Synchronize with any in-flight worker fast-path call on this socket.
+ pub fn fence(&self){
+  let _guard=lock_direct(&self.inner);
+ }
+ /// Attempt a non-blocking raw TCP read on the controller's worker thread.
+ /// Returns `Some(bytes)` (empty on clean EOF) if completed immediately;
+ /// `None` if it would block, errored, or is not eligible (fall back to Reactor).
+ pub fn try_read_raw(&self,actor_id:u64,limit:usize,brief_retry_us:u64)->Option<Vec<u8>>{
+  if limit==0||limit>MAX_BYTES||actor_id==0{return None;}
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire){return None;}
+  let Ok(mut state)=self.inner.try_lock() else{return None;};
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire)
+   ||state.reactor_read_busy{return None;}
+  let DirectTcpState{stream:Some(stream),buffer,..}=&mut *state else{return None;};
+  if !buffer.is_empty(){
+   let count=limit.min(buffer.len()).min(TURN_BYTES);
+   let out=buffer.as_slice()[..count].to_vec();
+   buffer.consume(count);
+   return Some(out);
+  }
+  let read_cap=limit.min(8192);
+  let try_once=|stream:&mut TcpStream,buffer:&mut StreamBuf|->Option<Option<Vec<u8>>>{
+   loop{
+    match buffer.read_from(stream,read_cap){
+     Ok(0)=>return Some(Some(Vec::new())),
+     Ok(_)=>{
+      let count=limit.min(buffer.len()).min(TURN_BYTES);
+      let out=buffer.as_slice()[..count].to_vec();
+      buffer.consume(count);
+      return Some(Some(out));
+     }
+     Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+     Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Some(None),
+     Err(_)=>return None,
+    }
+   }
+  };
+  match try_once(stream,buffer){
+   Some(Some(out))=>Some(out),
+   Some(None) if brief_retry_us>0=>{
+    let until=Instant::now()+Duration::from_micros(brief_retry_us);
+    let mut spins=0u32;
+    loop{
+     std::hint::spin_loop();
+     spins=spins.wrapping_add(1);
+     if spins&15==0
+      && (!self.direct_enabled.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire)||Instant::now()>=until){return None;}
+     match try_once(stream,buffer){
+      Some(Some(out))=>return Some(out),
+      Some(None)=>continue,
+      None=>return None,
+     }
+    }
+   }
+   _=>None,
+  }
+ }
+ /// Attempt a non-blocking raw TCP write on the controller's worker thread,
+ /// returning `DirectWrite::Complete`, `Partial`, or `Retry`.
+ pub fn try_write_raw_partial(self:&Arc<Self>,actor_id:u64,bytes:&[u8],max_bytes:usize)->DirectWrite{
+  let cap=max_bytes.min(MAX_BYTES);
+  if actor_id==0||bytes.len()>cap||bytes.len()>TURN_BYTES{return DirectWrite::Retry;}
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire){return DirectWrite::Retry;}
+  let Ok(mut state)=self.inner.try_lock() else{return DirectWrite::Retry;};
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire)
+   ||state.reactor_write_busy
+   ||state.partial_write_pending
+   ||state.write_poisoned{return DirectWrite::Retry;}
+  let DirectTcpState{stream:Some(stream),partial_write_pending,..}=&mut *state else{return DirectWrite::Retry;};
+  if bytes.is_empty(){return DirectWrite::Complete(0);}
+  let mut written=0usize;
+  for _ in 0..8{
+   if written==bytes.len(){return DirectWrite::Complete(bytes.len() as u64);}
+   match stream.write(&bytes[written..]){
+    Ok(0)=>break,
+    Ok(n)=>written+=n,
+    Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+    Err(_)=>break,
+   }
+  }
+  if written==bytes.len(){
+   DirectWrite::Complete(bytes.len() as u64)
+  }else if written==0{
+   DirectWrite::Retry
+  }else{
+   *partial_write_pending=true;
+   DirectWrite::Partial(PartialWrite{
+    direct:Arc::clone(self),
+    bytes:bytes[written..].to_vec(),
+    offset:0,
+    reported:bytes.len(),
+    handed_off:false,
+   })
+  }
+ }
+  /// Attempt a zero-copy non-blocking Packet4 batch read returning a shared
+  /// reference to the stream buffer and `(start, len)` payload ranges.
+ #[allow(clippy::type_complexity)]
+ pub fn try_read_frames_slab(&self,actor_id:u64,limit:usize,max_frames:usize,brief_retry_us:u64)->Option<Option<(Arc<Vec<u8>>,Vec<(u32,u32)>)>>{
+  if actor_id==0||limit==0||limit>MAX_BYTES||!(1..=MAX_FRAMES).contains(&max_frames){return None;}
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire){return None;}
+  let Ok(mut state)=self.inner.try_lock() else{return None;};
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire)
+   ||state.reactor_read_busy{return None;}
+  let DirectTcpState{stream:Some(stream),buffer,..}=&mut *state else{return None;};
+  match read_frames_slab(stream,buffer,limit,max_frames){
+   Ok(Some(res))=>Some(res),
+   Ok(None) if brief_retry_us>0=>{
+    let until=Instant::now()+Duration::from_micros(brief_retry_us);
+    let mut spins=0u32;
+    loop{
+     std::hint::spin_loop();
+     spins=spins.wrapping_add(1);
+     if spins&15==0
+      && (!self.direct_enabled.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire)||Instant::now()>=until){return None;}
+     match read_frames_slab(stream,buffer,limit,max_frames){
+      Ok(Some(res))=>return Some(res),
+      Ok(None)=>continue,
+      Err(_)=>return None,
+     }
+    }
+   },
+   _=>None,
+  }
+ }
+ /// Attempt a non-blocking Packet4 batch read on the controller's worker thread.
+ /// Returns `Some(frames)` if completed immediately; `None` if it would block,
+ /// errored, or is not eligible (caller must fall back to the async Reactor).
+ pub fn try_read_frames(&self,actor_id:u64,limit:usize,max_frames:usize,brief_retry_us:u64)->Option<Option<Vec<Vec<u8>>>>{
+  if actor_id==0||limit==0||limit>MAX_BYTES||!(1..=MAX_FRAMES).contains(&max_frames){return None;}
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire){return None;}
+  let Ok(mut state)=self.inner.try_lock() else{return None;};
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire)
+   ||state.reactor_read_busy{return None;}
+  let DirectTcpState{stream:Some(stream),buffer,..}=&mut *state else{return None;};
+  match read_frames(stream,buffer,limit,max_frames){
+   Ok(Progress::Complete(Value::Frames(frames)))=>Some(frames),
+   Ok(Progress::Blocked) if brief_retry_us>0=>{
+    let until=Instant::now()+Duration::from_micros(brief_retry_us);
+    let mut spins=0u32;
+    loop{
+     std::hint::spin_loop();
+     spins=spins.wrapping_add(1);
+     if spins&15==0
+      && (!self.direct_enabled.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire)||Instant::now()>=until){return None;}
+     match read_frames(stream,buffer,limit,max_frames){
+      Ok(Progress::Complete(Value::Frames(frames)))=>return Some(frames),
+      Ok(Progress::Blocked)=>continue,
+      _=>return None,
+     }
+    }
+   },
+   _=>None,
+  }
+ }
+ /// Attempt a non-blocking Packet4 batch write on the controller's worker thread,
+ /// returning an explicit `DirectWrite` that binds any partial write to its caller.
+ pub fn try_write_frames_partial(self:&Arc<Self>,actor_id:u64,frames:&[&[u8]],max_bytes:usize)->DirectWrite{
+  if actor_id==0||frames.len()>MAX_FRAMES{return DirectWrite::Retry;}
+  let cap=max_bytes.min(MAX_BYTES);
+  let mut reported=0usize;
+  for frame in frames{
+   let Some(next)=reported.checked_add(frame.len()) else{return DirectWrite::Retry;};
+   reported=next;
+   if reported>cap{return DirectWrite::Retry;}
+  }
+  let wire_len=reported+frames.len()*4;
+  if wire_len>TURN_BYTES{return DirectWrite::Retry;}
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire){return DirectWrite::Retry;}
+  let Ok(mut state)=self.inner.try_lock() else{return DirectWrite::Retry;};
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire)
+   ||state.reactor_write_busy
+   ||state.partial_write_pending
+   ||state.write_poisoned{return DirectWrite::Retry;}
+  let DirectTcpState{stream:Some(stream),write_buf,partial_write_pending,..}=&mut *state else{return DirectWrite::Retry;};
+  write_buf.clear();
+  if write_buf.capacity()<wire_len{write_buf.reserve(wire_len);}
+  for frame in frames{
+   write_buf.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+   write_buf.extend_from_slice(frame);
+  }
+  let mut written=0usize;
+  for _ in 0..8{
+   if written==wire_len{return DirectWrite::Complete(reported as u64);}
+   match stream.write(&write_buf[written..]){
+    Ok(0)=>break,
+    Ok(n)=>written+=n,
+    Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+    Err(_)=>break,
+   }
+  }
+  if written==wire_len{
+   DirectWrite::Complete(reported as u64)
+  }else if written==0{
+   DirectWrite::Retry
+  }else{
+   *partial_write_pending=true;
+   DirectWrite::Partial(PartialWrite{
+    direct:Arc::clone(self),
+    bytes:write_buf[written..].to_vec(),
+    offset:0,
+    reported,
+    handed_off:false,
+   })
+  }
+ }
+ /// Convenience non-blocking Packet4 batch write for direct callers that do not
+ /// hand off partial writes. Any partial write poisons and closes the socket.
+ pub fn try_write_frames(self:&Arc<Self>,actor_id:u64,frames:&[&[u8]])->Option<u64>{
+  match self.try_write_frames_partial(actor_id,frames,MAX_BYTES){
+   DirectWrite::Complete(n)=>Some(n),
+   DirectWrite::Retry=>None,
+   DirectWrite::Partial(_partial)=>None,
+  }
+ }
+}
+pub struct SocketInfo {pub descriptor:u64,pub protocol:&'static str,pub kind:&'static str,pub local:Option<SocketAddr>,pub peer:Option<SocketAddr>,pub reads:usize,pub writing:bool,pub buffered:usize,pub handshake:bool}
+enum Socket{Listener(TcpListener),Stream(Arc<DirectTcp>),Tls(Box<TlsStream<TcpStream>>)}
+/// Shared count of live TCP, TLS and application-protocol handles in a VM.
+#[derive(Clone)]
+pub struct SocketSlots { used:Arc<std::sync::atomic::AtomicUsize>, limit:usize }
+/// Holds one handle slot until its resource is retired.
+pub struct SocketSlot(SocketSlots);
+impl SocketSlots {
+ /// Construct a handle budget shared by the socket reactor and protocol drivers.
+ pub fn new(limit:usize)->Self{Self{used:Default::default(),limit}}
+ /// Reserve one slot before publishing a new resource.
+ pub fn acquire(&self)->io::Result<SocketSlot>{
+  self.used.try_update(Ordering::AcqRel,Ordering::Relaxed,|n|(n<self.limit).then(||n+1))
+    .map(|_|SocketSlot(self.clone())).map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"socket capacity reached"))
+ }
+}
+impl Drop for SocketSlot{fn drop(&mut self){self.0.used.fetch_sub(1,Ordering::AcqRel);}}
+struct Resource{_slot:SocketSlot,token:Token,socket:Socket,tls:Option<Arc<ServerConfig>>,handshake:Option<Instant>,accepts:VecDeque<Pending>,read:Option<Pending>,write:Option<Pending>,write_queue:VecDeque<Pending>,buffer:StreamBuf}
+impl Resource{fn pending(&self)->impl Iterator<Item=&Pending>{self.accepts.iter().chain(self.read.iter()).chain(self.write.iter()).chain(self.write_queue.iter())}}
+/// Owns persistent TCP/TLS resources, operation deadlines and their Mio poll loop.
+///
+/// Drive it from one owner thread. Other threads can wake that owner through
+/// the [wake handle](Self::waker). Each connection admits one pending read and
+/// one pending write. Listeners can queue several accepts.
+pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:usize,max_queued_writes:usize,handshake:Duration,next:usize,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,dirty_streak:u8,completed:Vec<Completion>,
+ exchanges:Exchanges,exchange_completions:Vec<exchange::Completion>}
+impl Reactor{
+ /// Create a reactor with the given socket and in-flight capacities.
+ pub fn new(capacity:usize,inflight:usize)->io::Result<Self>{
+  if capacity==0||inflight==0{return Err(invalid("invalid persistent socket capacities"));}
+  let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
+  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight,max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,completed:vec![],
+   exchanges:Exchanges::new(inflight)?,exchange_completions:vec![]})
+ }
+ /// Configure the per-socket queued write backpressure limit (0 disables queueing).
+ pub fn with_max_queued_writes(mut self,limit:usize)->Self{self.max_queued_writes=limit;self}
+ /// Shortens the handshake window; used by tests that must not wait ten seconds.
+ #[cfg(test)]
+ pub(crate) fn with_handshake_timeout(mut self,window:Duration)->Self{self.handshake=window;self}
+ /// Share the socket capacity with another transport in this VM.
+ pub fn slots(&self)->SocketSlots{self.slots.clone()}
+ /// Return a handle that can wake a blocked poll from another thread.
+ pub fn waker(&self)->WakeHandle{WakeHandle(Arc::clone(&self.waker))}
+ /// Admit a one-shot TCP exchange on the same poll as the persistent sockets.
+ /// Its ID is scoped to exchanges, and its socket is closed at completion.
+ pub fn submit_exchange(&mut self,id:u64,address:SocketAddr,request:Vec<u8>,limit:usize,deadline:Instant)->io::Result<()>{
+  if self.exchanges.active_count()+self.exchange_completions.len()>=self.inflight{
+   return Err(io::Error::new(io::ErrorKind::WouldBlock,"TCP exchange capacity reached"));
+  }
+  if self.exchange_completions.iter().any(|completion|completion.id==id){return Err(invalid("duplicate TCP exchange ID"));}
+  self.exchanges.submit(self.poll.registry(),id,address,request,limit,deadline)
+ }
+ /// Cancel an exchange before its result is taken, discarding any completion.
+ pub fn cancel_exchange(&mut self,id:u64)->bool{
+  if let Some(index)=self.exchange_completions.iter().position(|completion|completion.id==id){
+   self.exchange_completions.remove(index);
+   return true;
+  }
+  self.exchanges.cancel(self.poll.registry(),id)
+ }
+ /// Take the exchange completions produced by prior calls to [Self::poll].
+ pub fn take_exchange_completions(&mut self)->Vec<exchange::Completion>{
+  std::mem::take(&mut self.exchange_completions)
+ }
+ /// Count currently retained listener and connection resources.
+ pub fn resources(&self)->usize{self.resources.len()}
+ /// Check whether a handle still refers to a resource in this reactor.
+ pub fn contains(&self,handle:u64)->bool{self.resources.contains_key(&handle)}
+ /// Check for an existing resource with no pending accept, read or write.
+ pub fn is_idle(&self,handle:u64)->bool{self.resources.get(&handle).is_some_and(|resource|resource.accepts.is_empty()&&resource.read.is_none()&&resource.write.is_none()&&resource.write_queue.is_empty())}
+ /// Hint whether the next `poll(timeout)` call may block waiting for OS events.
+ pub fn is_poll_blocking_hint(&self)->bool{self.completed.is_empty()&&self.dirty.is_empty()}
+ /// Return the shared direct-I/O handle for an established plain TCP stream.
+ pub fn direct_tcp(&self,handle:u64)->Option<Arc<DirectTcp>>{
+  match &self.resources.get(&handle)?.socket{
+   Socket::Stream(direct)=>Some(Arc::clone(direct)),
+   _=>None,
+  }
+ }
+ /// Interrupt only work still waiting on the socket. Already completed
+ /// packets keep their completion, and an active write is never truncated.
+ pub fn interrupt_for_shutdown(&mut self,id:u64)->bool{
+  let Some(handle)=self.ids.get(&id).copied()else{return false;};
+  let Some(resource)=self.resources.get(&handle)else{return false;};
+  if resource.accepts.iter().any(|pending|pending.id==id)||resource.read.as_ref().is_some_and(|pending|pending.id==id)&&resource.write.is_none()&&resource.write_queue.is_empty(){self.cancel(id)}else{false}
+ }
+ fn insert(&mut self,mut socket:Socket,tls:Option<Arc<ServerConfig>>)->io::Result<u64>{
+  let slot=self.slots.acquire()?;
+  let handle=NEXT_HANDLE.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|io::Error::other("socket handle exhausted"))?;
+  let token=Token(self.next);self.next=self.next.checked_add(2).ok_or_else(||io::Error::other("socket token exhausted"))?;
+  match &mut socket{
+   Socket::Listener(socket)=>self.poll.registry().register(socket,token,Interest::READABLE)?,
+   Socket::Stream(direct)=>{
+    let mut state=lock_direct(&direct.inner);
+    let Some(stream)=state.stream.as_mut() else{return Err(closed());};
+    let _=stream.set_nodelay(true);
+    self.poll.registry().register(stream,token,Interest::READABLE.add(Interest::WRITABLE))?;
+   },
+   Socket::Tls(session)=>{let _=session.tcp().set_nodelay(true);self.poll.registry().register(session.tcp(),token,Interest::READABLE.add(Interest::WRITABLE))?;},
+  }
+  let handshake=matches!(socket,Socket::Tls(_)).then(||Instant::now()+self.handshake);
+  self.tokens.insert(token,handle);self.resources.insert(handle,Resource{_slot:slot,token,socket,tls,handshake,accepts:VecDeque::new(),read:None,write:None,write_queue:VecDeque::new(),buffer:StreamBuf::default()});Ok(handle)
+ }
+ fn done(&mut self,id:u64,result:io::Result<Value>){self.active_reads.remove(&id);self.ids.remove(&id);self.completed.push(Completion{id,result});}
+ fn queue(&mut self,handle:u64){if self.resources.contains_key(&handle)&&self.queued.insert(handle){self.dirty.push_back(handle);}}
+ /// Read one live socket on its owning I/O thread.
+ pub fn observer_socket(&self,id:u64)->Option<SocketInfo>{
+  let r=self.resources.get(&id)?;
+  let (protocol,kind)=match &r.socket{Socket::Listener(_) =>(if r.tls.is_some(){"TLS"}else{"TCP"},"listener"),Socket::Stream(_)=>("TCP","stream"),Socket::Tls(_)=>("TLS","stream")};
+  #[cfg(windows)]
+  fn descriptor(s:&impl std::os::windows::io::AsRawSocket)->u64{s.as_raw_socket()}
+  #[cfg(unix)]
+  fn descriptor(s:&impl std::os::fd::AsRawFd)->u64{s.as_raw_fd() as u64}
+  let (descriptor,buffered)=match &r.socket{
+   Socket::Listener(s)=>(descriptor(s),r.buffer.len()),
+   Socket::Stream(d)=>{let state=lock_direct(&d.inner);(state.stream.as_ref().map(descriptor).unwrap_or(0),state.buffer.len())},
+   Socket::Tls(s)=>(descriptor(s.transport()),r.buffer.len()),
+  };
+  Some(SocketInfo{descriptor,protocol,kind,local:self.address(id,false).ok(),peer:self.address(id,true).ok(),reads:r.accepts.len()+usize::from(r.read.is_some()),writing:r.write.is_some()||!r.write_queue.is_empty(),buffered,handshake:r.handshake.is_some()})
+ }
+ fn address(&self,handle:u64,peer:bool)->io::Result<SocketAddr>{
+  match &self.resources.get(&handle).ok_or_else(||invalid("unknown or stale socket handle"))?.socket{
+   Socket::Listener(socket)if !peer=>socket.local_addr(),
+   Socket::Stream(direct)=>{
+    let state=lock_direct(&direct.inner);
+    let Some(stream)=state.stream.as_ref() else{return Err(closed());};
+    if peer{stream.peer_addr()}else{stream.local_addr()}
+   },
+   Socket::Tls(session)=>if peer{session.transport().peer_addr()}else{session.transport().local_addr()},
+   _=>Err(invalid("listener has no peer address")),
+  }
+ }
+ /// Admit a request with an absolute deadline and an ID unique among pending
+ /// and unpublished completed operations. Poll for its eventual result.
+ pub fn submit(&mut self,id:u64,request:Request,deadline:Instant)->io::Result<()>{
+  self.submit_inner(id,request,Some(deadline))
+ }
+ /// Only a service's shutdown-aware listener may wait without a deadline.
+ /// Capacity, cancellation and TLS handshake deadlines still apply.
+ pub fn accept_unbounded(&mut self,id:u64,listener:u64)->io::Result<()>{self.submit_inner(id,Request::Accept(listener),None)}
+ fn submit_inner(&mut self,id:u64,request:Request,deadline:Option<Instant>)->io::Result<()>{
+  let active=deadline.is_none()&&!matches!(request,Request::Accept(_));
+  let at_capacity=if active{self.active_reads.len()>=self.inflight}else{
+   self.ids.len()-self.active_reads.len()+self.completed.len()>=self.inflight
+  };
+  if self.ids.contains_key(&id)||self.completed.iter().any(|done|done.id==id)||at_capacity{return Err(io::Error::new(io::ErrorKind::WouldBlock,"socket operation capacity or identity conflict"));}
+  if deadline.is_some_and(|at|at<=Instant::now()){return Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed"));}
+  match request{
+   Request::Listen(address)=>{let handle=self.insert(Socket::Listener(TcpListener::bind(address)?),None)?;self.done(id,Ok(Value::Handle(handle)));},
+   Request::TlsListen(address,certificate,key)=>{
+    let config=cel_tls::server_config(certificate.as_bytes(),key.as_bytes()).map_err(io::Error::other)?;
+    let handle=self.insert(Socket::Listener(TcpListener::bind(address)?),Some(config))?;self.done(id,Ok(Value::Handle(handle)));
+   },
+   Request::Close(handle)=>{let existed=self.close(handle);self.done(id,Ok(Value::Closed(existed)));},
+   Request::NoDelay(handle) | Request::SetNoDelay(handle, _) => {
+    let resource=self.resources.get(&handle).ok_or_else(||invalid("unknown or stale socket handle"))?;
+    let value=match &resource.socket {
+     Socket::Stream(direct)=>{
+      let state=lock_direct(&direct.inner);
+      let Some(stream)=state.stream.as_ref() else{return Err(closed());};
+      if let Request::SetNoDelay(_,enabled)=request { stream.set_nodelay(enabled)?; true }
+      else { stream.nodelay()? }
+     },
+     Socket::Tls(session)=>{
+      if let Request::SetNoDelay(_,enabled)=request { session.transport().set_nodelay(enabled)?; true }
+      else { session.transport().nodelay()? }
+     },
+     Socket::Listener(_)=>return Err(invalid("TCP_NODELAY requires a connection")),
+    };
+    self.done(id,Ok(Value::OptionValue(value)));
+   },
+   Request::LocalAddr(handle)|Request::PeerAddr(handle)=>{let peer=matches!(request,Request::PeerAddr(_));let address=self.address(handle,peer)?;self.done(id,Ok(Value::Address(address.to_string())));},
+   request=>{
+    let frame_width=match &request{Request::WriteFrame2(..)=>2,Request::WriteFrame(..)=>4,_=>0};
+    let line_write=matches!(&request,Request::WriteLine(..));
+    if let Request::ReadUntil(_,_,delimiter)=&request{if delimiter.is_empty()||delimiter.len()>8{return Err(invalid("read delimiter must be 1..8 bytes"));}}
+    let(handle,work)=match request{
+     Request::TlsConnect(address,server_name,ca)=>{
+      let config=match ca.as_deref(){Some(pem)=>cel_tls::client_config_with_ca(pem.as_bytes()),None=>cel_tls::client_config_public()}.map_err(io::Error::other)?;
+      let session=cel_tls::connect(&config,&server_name,TcpStream::connect(address)?).map_err(io::Error::other)?;
+      (self.insert(Socket::Tls(Box::new(session)),None)?,Work::Connect)
+     },
+     Request::Connect(address)=>{let handle=self.insert(Socket::Stream(DirectTcp::new(TcpStream::connect(address)?,false)),None)?;(handle,Work::Connect)},
+     Request::Accept(handle)=>(handle,Work::Accept),
+     Request::ReadFrames(handle,limit,count)=>{
+      if limit==0||limit>MAX_BYTES||!(1..=MAX_FRAMES).contains(&count){return Err(invalid("invalid Packet4 read batch limits"));}
+      (handle,Work::Read{limit,mode:Mode::Frames(count),bytes:Vec::new()})
+     },
+     Request::Read(handle,limit)|Request::ReadExact(handle,limit)|Request::ReadFrame(handle,limit)|Request::ReadFrame2(handle,limit)|Request::ReadLine(handle,limit)|Request::ReadUntil(handle,limit,_)=>{
+      if limit==0||limit>MAX_BYTES{return Err(invalid("read size exceeds maximum socket byte limit"));}
+      let mode=match request{
+       Request::ReadExact(..)=>Mode::Exact,
+       Request::ReadFrame(..)|Request::ReadFrame2(..)=>Mode::Frame{
+        header:[0;4],width:if matches!(request,Request::ReadFrame2(..)){2}else{4},used:0,length:None},
+       Request::ReadLine(..)=>Mode::Line,Request::ReadUntil(_,_,delimiter)=>Mode::Until(delimiter),_=>Mode::Raw,
+      };
+      (handle,Work::Read{limit,mode,bytes:Vec::new()})
+     },
+     Request::Write(handle,bytes)|Request::WriteFrame(handle,bytes)|Request::WriteFrame2(handle,bytes)|Request::WriteLine(handle,bytes)=>{
+      if bytes.len()>MAX_BYTES{return Err(invalid("write exceeds maximum socket byte limit"));}let reported=bytes.len();
+      let bytes=if frame_width!=0{
+       if frame_width==2&&reported>usize::from(u16::MAX){return Err(invalid("2-byte frame exceeds 65535 bytes"));}
+       let header=(reported as u32).to_be_bytes();
+       let mut framed=Vec::with_capacity(frame_width+reported);
+       framed.extend_from_slice(&header[4-frame_width..]);
+       framed.extend(bytes);
+       framed
+      }
+       else if line_write{if bytes.contains(&b'\n'){return Err(invalid("line payload contains LF"));}let mut framed=bytes;framed.push(b'\n');framed}
+       else{bytes};
+      (handle,Work::Write{bytes,offset:0,reported})
+     },
+     Request::WriteVectored(handle,chunks)=>{
+      let mut total=0usize;
+      for c in &chunks{
+       total=total.checked_add(c.len()).ok_or_else(||invalid("vectored write overflows"))?;
+       if total>MAX_BYTES{return Err(invalid("write exceeds maximum socket byte limit"));}
+      }
+      (handle,Work::WriteVectored{chunks,chunk_idx:0,offset:0,reported:total})
+     },
+     Request::WriteFrames(handle,frames)=>{
+      if frames.len()>MAX_FRAMES{return Err(invalid("too many Packet4 messages"));}
+      let mut reported=0usize;
+      for frame in &frames{
+       reported=reported.checked_add(frame.len()).ok_or_else(||invalid("Packet4 batch size overflows"))?;
+       if reported>MAX_BYTES{return Err(invalid("Packet4 batch exceeds maximum socket byte limit"));}
+      }
+      let wire_len=reported+frames.len()*4;
+      if wire_len<=TURN_BYTES{
+       let mut bytes=Vec::with_capacity(wire_len);
+       for frame in &frames{
+        bytes.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(frame.as_slice());
+       }
+       (handle,Work::Write{bytes,offset:0,reported})
+      }else{
+       let mut headers=Vec::with_capacity(frames.len());
+       for frame in &frames{headers.push((frame.len() as u32).to_be_bytes());}
+       (handle,Work::WriteFrames{frames,headers,part_idx:0,offset:0,reported})
+      }
+     },
+     Request::WritePartial(handle,partial)=>{
+      let resource=self.resources.get_mut(&handle).ok_or_else(||invalid("unknown or stale socket handle"))?;
+      let Socket::Stream(direct)=&resource.socket else{return Err(invalid("wrong socket kind for partial write"));};
+      if resource.write.is_some()||!resource.write_queue.is_empty()||!partial.belongs_to(direct){return Err(invalid("socket write direction already busy or mismatched partial write"));}
+      let (bytes,offset,reported)={
+       let mut state=lock_direct(&direct.inner);
+       if !state.partial_write_pending||state.write_poisoned||state.stream.is_none(){return Err(closed());}
+       let parts=partial.into_parts();
+       state.partial_write_pending=false;
+       state.reactor_write_busy=true;
+       parts
+      };
+      resource.write=Some(Pending{id,deadline,work:Work::Write{bytes,offset,reported}});
+      self.ids.insert(id,handle);if active{self.active_reads.insert(id);}self.queue(handle);
+      return Ok(());
+     },_=>unreachable!(),
+    };
+    let resource=self.resources.get_mut(&handle).ok_or_else(||invalid("unknown or stale socket handle"))?;
+    let pending=Pending{id,deadline,work};
+    match(&resource.socket,&pending.work){
+     (Socket::Listener(_),Work::Accept)=>resource.accepts.push_back(pending),
+     (Socket::Stream(direct),Work::Connect)if resource.write.is_none()&&resource.write_queue.is_empty()=>{
+      let mut state=lock_direct(&direct.inner);
+      if state.write_poisoned||state.stream.is_none(){return Err(closed());}
+      if state.partial_write_pending{return Err(invalid("wrong socket kind or operation direction already busy"));}
+      state.reactor_write_busy=true;
+      drop(state);
+      resource.write=Some(pending);
+     },
+     (Socket::Stream(direct),Work::Write{..}|Work::WriteVectored{..}|Work::WriteFrames{..})if !resource.write.as_ref().is_some_and(|p|matches!(p.work,Work::Connect))=>{
+      let mut state=lock_direct(&direct.inner);
+      if state.write_poisoned||state.stream.is_none(){return Err(closed());}
+      if state.partial_write_pending{return Err(invalid("wrong socket kind or operation direction already busy"));}
+      if resource.write.is_none(){
+       state.reactor_write_busy=true;
+       drop(state);
+       resource.write=Some(pending);
+      }else if resource.write_queue.len()<self.max_queued_writes{
+       state.reactor_write_busy=true;
+       drop(state);
+       resource.write_queue.push_back(pending);
+      }else{
+       return Err(io::Error::new(io::ErrorKind::WouldBlock,"socket write queue is full"));
+      }
+     },
+     (Socket::Tls(_),Work::Connect)if resource.write.is_none()&&resource.write_queue.is_empty()=>resource.write=Some(pending),
+     (Socket::Tls(_),Work::Write{..}|Work::WriteVectored{..}|Work::WriteFrames{..})if !resource.write.as_ref().is_some_and(|p|matches!(p.work,Work::Connect))=>{
+      if resource.write.is_none(){
+       resource.write=Some(pending);
+      }else if resource.write_queue.len()<self.max_queued_writes{
+       resource.write_queue.push_back(pending);
+      }else{
+       return Err(io::Error::new(io::ErrorKind::WouldBlock,"socket write queue is full"));
+      }
+     },
+     (Socket::Stream(direct),Work::Read{..})if resource.read.is_none()&&!resource.write.as_ref().is_some_and(|pending|matches!(pending.work,Work::Connect))=>{
+      let mut state=lock_direct(&direct.inner);
+      if state.stream.is_none(){return Err(closed());}
+      state.reactor_read_busy=true;
+      drop(state);
+      resource.read=Some(pending);
+     },
+     (Socket::Tls(_),Work::Read{..})if resource.read.is_none()&&!resource.write.as_ref().is_some_and(|pending|matches!(pending.work,Work::Connect))=>resource.read=Some(pending),
+     _=>return Err(invalid("wrong socket kind or operation direction already busy")),
+    }
+    self.ids.insert(id,handle);if active{self.active_reads.insert(id);}self.queue(handle);
+   },
+  }Ok(())
+ }
+ /// Arm a controller-owned read until its packet arrives or the subscription is paused.
+ pub fn active_read(&mut self,id:u64,request:Request)->io::Result<()> {
+  if !matches!(request,Request::Read(..)|Request::ReadFrame(..)|Request::ReadFrame2(..)|Request::ReadLine(..)){
+   return Err(invalid("unsupported active packet mode"));
+  }
+  self.submit_inner(id,request,None)
+ }
+ /// Return the unconsumed packet prefix to the stream when switching to passive reads.
+ pub fn pause_read(&mut self,id:u64)->bool {
+  let Some(&handle)=self.ids.get(&id) else{return false};
+  let Some(resource)=self.resources.get_mut(&handle) else{return false};
+  if resource.read.as_ref().is_none_or(|p| p.id != id) { return false; }
+  let pending=resource.read.take().unwrap();
+  let Work::Read{mode,bytes,..}=pending.work else{unreachable!()};
+  match &resource.socket{
+   Socket::Stream(direct)=>{
+    let mut state=lock_direct(&direct.inner);
+    state.reactor_read_busy=false;
+    state.buffer.push_front_slice(&bytes);
+    if let Mode::Frame{header,width,used,..}=mode {
+     state.buffer.push_front_slice(&header[4-width..4-width+used]);
+    }
+   },
+   _=>{
+    resource.buffer.push_front_slice(&bytes);
+    if let Mode::Frame{header,width,used,..}=mode {
+     resource.buffer.push_front_slice(&header[4-width..4-width+used]);
+    }
+   }
+  }
+  self.ids.remove(&id);self.active_reads.remove(&id);
+  true
+ }
+ /// Verify a socket is a connected stream with no outstanding read.
+ pub fn can_start_read(&self,handle:u64)->bool{
+  self.resources.get(&handle).is_some_and(|r|!matches!(r.socket,Socket::Listener(_)) && r.read.is_none()
+    && !r.write.as_ref().is_some_and(|p|matches!(p.work,Work::Connect)))
+ }
+ /// Remove a resource and fail its pending operations. Returns false for a stale handle.
+ pub fn close(&mut self,handle:u64)->bool{
+  let Some(mut resource)=self.resources.remove(&handle)else{return false};self.tokens.remove(&resource.token);self.queued.remove(&handle);
+  Self::close_socket(self.poll.registry(),&mut resource.socket);
+  for pending in resource.accepts.into_iter().chain(resource.read).chain(resource.write).chain(resource.write_queue){self.done(pending.id,Err(closed()));}true
+ }
+ fn close_socket(registry:&mio::Registry,socket:&mut Socket){
+  match socket{
+   Socket::Listener(socket)=>{let _=registry.deregister(socket);},
+   Socket::Stream(direct)=>{
+    direct.closed.store(true,Ordering::Release);
+    direct.direct_enabled.store(false,Ordering::Release);
+    let mut state=lock_direct(&direct.inner);
+    state.reactor_read_busy=false;
+    state.reactor_write_busy=false;
+    state.partial_write_pending=false;
+    if let Some(mut stream)=state.stream.take(){
+     let _=registry.deregister(&mut stream);
+     let _=stream.shutdown(std::net::Shutdown::Both);
+     drop(stream);
+    }
+   },
+   Socket::Tls(session)=>{let _=registry.deregister(session.tcp());},
+  }
+ }
+ /// Explicit cancellation has no completion for its own ID; other pending
+ /// directions of the retired stream receive a closed result.
+ pub fn cancel(&mut self,id:u64)->bool{
+  if let Some(index)=self.completed.iter().position(|completion|completion.id==id){
+   let completion=self.completed.remove(index);
+   if let Ok(Value::Handle(handle))=completion.result{self.close(handle);}
+   return true;
+  }
+  let Some(handle)=self.ids.remove(&id)else{return false;};self.active_reads.remove(&id);
+  let Some(mut resource)=self.resources.remove(&handle)else{return false;};
+  let mut removed=false;let mut stream=false;
+  if let Some(index)=resource.accepts.iter().position(|pending|pending.id==id){resource.accepts.remove(index);removed=true;}
+  if let Some(index)=resource.write_queue.iter().position(|pending|pending.id==id){resource.write_queue.remove(index);removed=true;}
+  if resource.read.as_ref().is_some_and(|pending|pending.id==id){resource.read=None;removed=true;stream=true;}
+  if resource.write.as_ref().is_some_and(|pending|pending.id==id){resource.write=None;removed=true;stream=true;}
+  self.resources.insert(handle,resource);
+  if !removed{return false;}
+  // A cancelled read or write leaves the stream in an unknown position, so the
+  // stream is closed instead of being handed back for a repeat.
+  if stream{self.close(handle);}
+  true
+ }
+ /// Drive readiness and deadlines for one bounded turn, returning the available
+ /// completions. Waits at most `timeout` when there is no immediate work.
+ pub fn poll(&mut self,timeout:Duration)->io::Result<Vec<Completion>>{
+  let now=Instant::now();
+  // Retire stalled handshakes before anything else so a half-open connection
+  // cannot hold a slot, an fd or a peer's patience indefinitely.
+  let stalled=self.resources.iter().filter(|(_,resource)|resource.handshake.is_some_and(|at|at<=now)).map(|(handle,_)|*handle).collect::<Vec<_>>();
+  for handle in stalled{self.close(handle);}
+  let expired=self.resources.values().flat_map(Resource::pending).filter(|pending|pending.deadline.is_some_and(|at|at<=now)).map(|pending|pending.id).collect::<Vec<_>>();
+  for id in expired{if self.cancel(id){self.done(id,Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed")));}}
+  let connecting=self.resources.values().any(|resource|resource.write.as_ref().is_some_and(|pending|matches!(pending.work,Work::Connect)));
+  let until=self.resources.values().flat_map(Resource::pending).filter_map(|pending|pending.deadline)
+   .chain(self.resources.values().filter_map(|resource|resource.handshake))
+   .map(|at|at.saturating_duration_since(now)).min().unwrap_or(timeout);
+  let until=if connecting{until.min(CONNECT_RETRY)}else{until};
+  let skip_poll=self.completed.is_empty()&&!self.dirty.is_empty()&&!connecting&&self.exchanges.active_count()==0&&self.dirty_streak<16;
+  if skip_poll{
+   self.dirty_streak+=1;
+  }else{
+   self.dirty_streak=0;
+   let timeout=if self.completed.is_empty()&&self.dirty.is_empty(){self.exchanges.wait_timeout(now,timeout.min(until))}else{Duration::ZERO};
+   match self.poll.poll(&mut self.events,Some(timeout)){Ok(())=>{},Err(error)if error.kind()==io::ErrorKind::Interrupted=>self.events.clear(),Err(error)=>return Err(error)}
+   self.exchanges.drive(self.poll.registry(),&self.events,&mut self.exchange_completions);
+   let ready=self.events.iter().filter_map(|event|self.tokens.get(&event.token()).copied()).collect::<Vec<_>>();for handle in ready{self.queue(handle);}
+  }
+  // A connect that has not reported yet is retried on the next turn; blocking
+  // on an edge that may never arrive would strand the caller.
+  if connecting{
+   let pending=self.resources.iter().filter(|(_,resource)|resource.write.as_ref().is_some_and(|pending|matches!(pending.work,Work::Connect))).map(|(handle,_)|*handle).collect::<Vec<_>>();
+   for handle in pending{self.queue(handle);}
+  }
+  for _ in 0..self.dirty.len().min(128){let Some(handle)=self.dirty.pop_front()else{break};self.queued.remove(&handle);self.service(handle);}
+  Ok(std::mem::take(&mut self.completed))
+ }
+ fn service(&mut self,handle:u64){
+  if let Some(resource)=self.resources.get_mut(&handle){
+   if let Socket::Stream(direct)=&mut resource.socket{
+    if !resource.write.as_ref().is_some_and(|pending|matches!(pending.work,Work::Connect)){
+     let mut done_buf:[Option<(u64,io::Result<Value>)>;2]=[None,None];
+     let(again,fatal)={
+      let mut state=lock_direct(&direct.inner);
+      let mut res=if let DirectTcpState{stream:Some(stream),buffer,..}=&mut *state{
+       service_io_fast(&mut done_buf,&mut resource.write,&mut resource.read,buffer,stream)
+      }else{
+       if let Some(pending)=resource.write.take(){done_buf[0]=Some((pending.id,Err(closed())));}
+       if let Some(pending)=resource.read.take(){done_buf[1]=Some((pending.id,Err(closed())));}
+       (false,true)
+      };
+      if !res.1&&resource.write.is_none(){
+       if let Some(next)=resource.write_queue.pop_front(){
+        resource.write=Some(next);
+        res.0=true;
+       }
+      }
+      state.reactor_write_busy=resource.write.is_some();
+      state.reactor_read_busy=resource.read.is_some();
+      res
+     };
+     for entry in done_buf.into_iter().flatten(){self.done(entry.0,entry.1);}
+     if fatal{self.close(handle);}else if again{self.queue(handle);}
+     return;
+    }
+   }
+  }
+  let Some(mut resource)=self.resources.remove(&handle)else{return};let mut again=false;let mut fatal=false;let mut handshake_done=false;
+  match &mut resource.socket{
+   Socket::Listener(listener)=>{
+    let mut blocked=false;let tls=resource.tls.clone();
+    for _ in 0..TURN_CALLS{
+     let Some(pending)=resource.accepts.pop_front()else{break};
+     if pending.deadline.is_some_and(|at|at<=Instant::now()){self.done(pending.id,Err(io::Error::new(io::ErrorKind::TimedOut,"accept deadline elapsed")));continue;}
+     if self.slots.used.load(Ordering::Acquire)>=self.slots.limit{self.done(pending.id,Err(io::Error::new(io::ErrorKind::WouldBlock,"socket capacity reached")));continue;}
+     match listener.accept(){
+      Ok((socket,_))=>{let result=accept_socket(self,socket,tls.as_ref());self.done(pending.id,result);},
+      Err(error)if error.kind()==io::ErrorKind::WouldBlock=>{resource.accepts.push_front(pending);blocked=true;break;},
+      Err(error)if error.kind()==io::ErrorKind::Interrupted=>{resource.accepts.push_front(pending);},
+      Err(error)=>self.done(pending.id,Err(error)),
+     }
+    }
+    again=!blocked&&!resource.accepts.is_empty();
+   },
+   Socket::Stream(direct)=>{
+    let mut state=lock_direct(&direct.inner);
+    if resource.write.as_ref().is_some_and(|pending|matches!(pending.work,Work::Connect)){
+     if let Some(pending)=resource.write.take(){
+      let progress=if pending.deadline.is_some_and(|at|at<=Instant::now()){Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed"))}
+      else if let Some(stream)=state.stream.as_mut(){connect_progress(stream)}
+      else{Err(closed())};
+      match progress{
+       Ok(Progress::Complete(_))=>{direct.direct_enabled.store(true,Ordering::Release);self.done(pending.id,Ok(Value::Handle(handle)));},
+       Ok(progress)=>{again|=matches!(progress,Progress::More);resource.write=Some(pending);},
+       Err(error)=>{self.done(pending.id,Err(error));fatal=true;},
+      }
+     }
+    }
+    if !fatal{
+     if let DirectTcpState{stream:Some(stream),buffer,..}=&mut *state{
+      let(more,failed)=service_io(self,handle,&mut resource.write,&mut resource.read,buffer,stream);
+      again|=more;fatal|=failed;
+      if !fatal&&resource.write.is_none(){
+       if let Some(next)=resource.write_queue.pop_front(){
+        resource.write=Some(next);
+        again=true;
+       }
+      }
+     }else{
+      if let Some(pending)=resource.write.take(){self.done(pending.id,Err(closed()));}
+      if let Some(pending)=resource.read.take(){self.done(pending.id,Err(closed()));}
+      fatal=true;
+     }
+    }
+    state.reactor_write_busy=resource.write.is_some();
+    state.reactor_read_busy=resource.read.is_some();
+   },
+   Socket::Tls(session)=>{
+    // A client socket is still dialling while its write slot holds Connect:
+    // the TLS session exists but nothing has been exchanged yet.
+    if resource.write.as_ref().is_some_and(|pending|matches!(pending.work,Work::Connect)){
+     if let Some(pending)=resource.write.take(){
+      let progress=if pending.deadline.is_some_and(|at|at<=Instant::now()){Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed"))}else{
+       match connect_progress(session.tcp()){
+        // TCP is up, but "connected" would be a lie until the handshake is
+        // done, so the handshake is driven to completion here. A certificate
+        // or protocol failure therefore surfaces on connect, not on the first
+        // write, and an idle client cannot be killed by the handshake window.
+        Ok(Progress::Complete(_))=>match session.flush(){
+         Ok(())=>if session.is_handshaking(){Ok(Progress::Blocked)}else{Ok(Progress::Complete(Value::Count(0)))},
+         Err(error)if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::NotConnected)=>Ok(Progress::Blocked),
+         Err(error)=>Err(error),
+        },
+        other=>other,
+       }
+      };
+      match progress{
+       Ok(Progress::Complete(_))=>self.done(pending.id,Ok(Value::Handle(handle))),
+       Ok(progress)=>{again|=matches!(progress,Progress::More);resource.write=Some(pending);},
+       Err(error)=>{self.done(pending.id,Err(error));fatal=true;},
+      }
+     }
+    }
+    if !fatal{
+     let(more,failed)=service_io(self,handle,&mut resource.write,&mut resource.read,&mut resource.buffer,session);
+     again|=more;fatal|=failed;
+     if !fatal&&resource.write.is_none(){
+      if let Some(next)=resource.write_queue.pop_front(){
+       resource.write=Some(next);
+       again=true;
+      }
+     }
+    }
+    handshake_done= !session.is_handshaking();
+   },
+  }
+  // Once the handshake finished the window no longer applies: an idle
+  // connection is the caller's business, not ours.
+  if handshake_done{resource.handshake=None;}
+  self.resources.insert(handle,resource);
+  if fatal{self.close(handle);}else if again{self.queue(handle);}
+ }
+}
+fn connect_progress(stream:&mut TcpStream)->io::Result<Progress>{
+ match stream.take_error(){
+  Ok(Some(error))=>Err(error),Err(error)=>Err(error),
+  Ok(None)=>match stream.peer_addr(){Ok(_)=>{let _=stream.set_nodelay(true);Ok(Progress::Complete(Value::Count(0)))},Err(error)if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::NotConnected)=>Ok(Progress::Blocked),Err(error)=>Err(error)},
+ }
+}
+fn accept_socket(reactor:&mut Reactor,socket:TcpStream,tls:Option<&Arc<ServerConfig>>)->io::Result<Value>{
+ match tls{
+  Some(config)=>cel_tls::accept(config,socket).map_err(io::Error::other).and_then(|session|reactor.insert(Socket::Tls(Box::new(session)),None)).map(Value::Handle),
+  None=>reactor.insert(Socket::Stream(DirectTcp::new(socket,true)),None).map(Value::Handle),
+ }
+}
+fn service_io_fast<I:Read+Write>(done:&mut [Option<(u64,io::Result<Value>)>;2],write_slot:&mut Option<Pending>,read_slot:&mut Option<Pending>,buffer:&mut StreamBuf,io:&mut I)->(bool,bool){
+ let mut again=false;let mut fatal=false;
+ if write_slot.as_ref().is_some_and(|pending|matches!(pending.work,Work::Write{..}|Work::WriteVectored{..}|Work::WriteFrames{..})){
+  let mut pending=write_slot.take().unwrap();
+  let progress=if pending.deadline.is_some_and(|at|at<=Instant::now()){Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed"))}else{match &mut pending.work{
+   Work::Write{bytes,offset,reported}=>if *offset==bytes.len(){
+    match io.flush(){Ok(())=>Ok(Progress::Complete(Value::Count(*reported as u64))),Err(error)if error.kind()==io::ErrorKind::WouldBlock=>Ok(Progress::Blocked),Err(error)if error.kind()==io::ErrorKind::Interrupted=>Ok(Progress::More),Err(error)=>Err(error)}
+   }else{write(io,bytes,offset,*reported)},
+   Work::WriteVectored{chunks,chunk_idx,offset,reported}=>if *chunk_idx>=chunks.len(){
+    match io.flush(){Ok(())=>Ok(Progress::Complete(Value::Count(*reported as u64))),Err(error)if error.kind()==io::ErrorKind::WouldBlock=>Ok(Progress::Blocked),Err(error)if error.kind()==io::ErrorKind::Interrupted=>Ok(Progress::More),Err(error)=>Err(error)}
+   }else{write_vectored(io,chunks,chunk_idx,offset,*reported)},
+   Work::WriteFrames{frames,headers,part_idx,offset,reported}=>if *part_idx>=frames.len()*2{
+    match io.flush(){Ok(())=>Ok(Progress::Complete(Value::Count(*reported as u64))),Err(error)if error.kind()==io::ErrorKind::WouldBlock=>Ok(Progress::Blocked),Err(error)if error.kind()==io::ErrorKind::Interrupted=>Ok(Progress::More),Err(error)=>Err(error)}
+   }else{write_frames(io,frames,headers,part_idx,offset,*reported)},
+   _=>Err(invalid("unsupported write work on this socket")),
+  }};
+  match progress{
+   Ok(Progress::Complete(value))=>done[0]=Some((pending.id,Ok(value))),
+   Ok(progress)=>{again|=matches!(progress,Progress::More);*write_slot=Some(pending);},
+   Err(error)=>{done[0]=Some((pending.id,Err(error)));fatal=true;},
+  }
+ }
+ if !fatal{if let Some(mut pending)=read_slot.take(){
+  let Work::Read{limit,mode,bytes}=&mut pending.work else{unreachable!()};
+  let progress=if pending.deadline.is_some_and(|at|at<=Instant::now()){Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed"))}else{read(io,buffer,*limit,mode,bytes)};
+  match progress{Ok(Progress::Complete(value))=>done[1]=Some((pending.id,Ok(value))),Ok(progress)=>{again|=matches!(progress,Progress::More);*read_slot=Some(pending);},Err(error)=>{done[1]=Some((pending.id,Err(error)));fatal=true;}}
+ }}
+ (again,fatal)
+}
+fn service_io<I:Read+Write>(reactor:&mut Reactor,_handle:u64,write_slot:&mut Option<Pending>,read_slot:&mut Option<Pending>,buffer:&mut StreamBuf,io:&mut I)->(bool,bool){
+ let mut again=false;let mut fatal=false;
+ // Connect is driven by the caller's own readiness check, never by the
+ // read/write pump; taking it here would fail with "unsupported write work".
+ if write_slot.as_ref().is_some_and(|pending|matches!(pending.work,Work::Write{..}|Work::WriteVectored{..}|Work::WriteFrames{..})){
+  let mut pending=write_slot.take().unwrap();
+  let progress=if pending.deadline.is_some_and(|at|at<=Instant::now()){Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed"))}else{match &mut pending.work{
+   Work::Write{bytes,offset,reported}=>if *offset==bytes.len(){
+    // The session accepted every plaintext byte; only the wire may lag, and a
+    // blocked flush must stay pending instead of being reported as delivered.
+    match io.flush(){Ok(())=>Ok(Progress::Complete(Value::Count(*reported as u64))),Err(error)if error.kind()==io::ErrorKind::WouldBlock=>Ok(Progress::Blocked),Err(error)if error.kind()==io::ErrorKind::Interrupted=>Ok(Progress::More),Err(error)=>Err(error)}
+   }else{write(io,bytes,offset,*reported)},
+   Work::WriteVectored{chunks,chunk_idx,offset,reported}=>if *chunk_idx>=chunks.len(){
+    match io.flush(){Ok(())=>Ok(Progress::Complete(Value::Count(*reported as u64))),Err(error)if error.kind()==io::ErrorKind::WouldBlock=>Ok(Progress::Blocked),Err(error)if error.kind()==io::ErrorKind::Interrupted=>Ok(Progress::More),Err(error)=>Err(error)}
+   }else{write_vectored(io,chunks,chunk_idx,offset,*reported)},
+   Work::WriteFrames{frames,headers,part_idx,offset,reported}=>if *part_idx>=frames.len()*2{
+    match io.flush(){Ok(())=>Ok(Progress::Complete(Value::Count(*reported as u64))),Err(error)if error.kind()==io::ErrorKind::WouldBlock=>Ok(Progress::Blocked),Err(error)if error.kind()==io::ErrorKind::Interrupted=>Ok(Progress::More),Err(error)=>Err(error)}
+   }else{write_frames(io,frames,headers,part_idx,offset,*reported)},
+   _=>Err(invalid("unsupported write work on this socket")),
+  }};
+  match progress{
+   Ok(Progress::Complete(value))=>reactor.done(pending.id,Ok(value)),
+   Ok(progress)=>{again|=matches!(progress,Progress::More);*write_slot=Some(pending);},
+   Err(error)=>{reactor.done(pending.id,Err(error));fatal=true;},
+  }
+ }
+ if !fatal{if let Some(mut pending)=read_slot.take(){
+  let Work::Read{limit,mode,bytes}=&mut pending.work else{unreachable!()};
+  let progress=if pending.deadline.is_some_and(|at|at<=Instant::now()){Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed"))}else{read(io,buffer,*limit,mode,bytes)};
+  match progress{Ok(Progress::Complete(value))=>reactor.done(pending.id,Ok(value)),Ok(progress)=>{again|=matches!(progress,Progress::More);*read_slot=Some(pending);},Err(error)=>{reactor.done(pending.id,Err(error));fatal=true;}}
+ }}
+ (again,fatal)
+}
+fn write<W:Write>(stream:&mut W,bytes:&[u8],offset:&mut usize,reported:usize)->io::Result<Progress>{
+ let start=*offset;
+ for _ in 0..TURN_CALLS{
+  if *offset==bytes.len(){
+   return match stream.flush(){
+    Ok(())=>Ok(Progress::Complete(Value::Count(reported as u64))),
+    Err(error) if error.kind()==io::ErrorKind::WouldBlock=>Ok(Progress::Blocked),
+    Err(error) if error.kind()==io::ErrorKind::Interrupted=>Ok(Progress::More),
+    Err(error)=>Err(error),
+   };
+  }
+  if *offset-start>=TURN_BYTES{return Ok(Progress::More);}
+  let end=bytes.len().min(start+TURN_BYTES);
+  match stream.write(&bytes[*offset..end]){Ok(0)=>return Err(io::Error::new(io::ErrorKind::WriteZero,"socket write returned zero")),Ok(count)=>*offset+=count,Err(error)if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::NotConnected)=>return Ok(Progress::Blocked),Err(error)if error.kind()==io::ErrorKind::Interrupted=>{},Err(error)=>return Err(error)}
+ }Ok(Progress::More)
+}
+fn write_vectored<W:Write>(stream:&mut W,chunks:&[Vec<u8>],chunk_idx:&mut usize,offset:&mut usize,reported:usize)->io::Result<Progress>{
+ let mut written_this_turn=0usize;
+ for _ in 0..TURN_CALLS{
+  while *chunk_idx<chunks.len()&&*offset>=chunks[*chunk_idx].len(){
+   *chunk_idx+=1;*offset=0;
+  }
+  if *chunk_idx>=chunks.len(){
+   return match stream.flush(){
+    Ok(())=>Ok(Progress::Complete(Value::Count(reported as u64))),
+    Err(error) if error.kind()==io::ErrorKind::WouldBlock=>Ok(Progress::Blocked),
+    Err(error) if error.kind()==io::ErrorKind::Interrupted=>Ok(Progress::More),
+    Err(error)=>Err(error),
+   };
+  }
+  if written_this_turn>=TURN_BYTES{return Ok(Progress::More);}
+  let mut slices=[io::IoSlice::new(&[]);64];
+  let mut count=0;
+  let mut budget=TURN_BYTES-written_this_turn;
+  for (i,chunk) in chunks[*chunk_idx..].iter().enumerate().take(64){
+   let start=if i==0{*offset}else{0};
+   if start>=chunk.len(){continue;}
+   let take=(chunk.len()-start).min(budget);
+   if take==0{break;}
+   slices[count]=io::IoSlice::new(&chunk[start..start+take]);count+=1;
+   budget-=take;
+   if budget==0{break;}
+  }
+  match stream.write_vectored(&slices[..count]){
+   Ok(0)=>return Err(io::Error::new(io::ErrorKind::WriteZero,"socket write returned zero")),
+   Ok(mut count)=>{
+    written_this_turn+=count;
+    while count>0&&*chunk_idx<chunks.len(){
+     let rem=chunks[*chunk_idx].len()-*offset;
+     if count>=rem{count-=rem;*chunk_idx+=1;*offset=0;}
+     else{*offset+=count;count=0;}
+    }
+   },
+   Err(error)if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::NotConnected)=>return Ok(Progress::Blocked),
+   Err(error)if error.kind()==io::ErrorKind::Interrupted=>{},
+   Err(error)=>return Err(error),
+  }
+ }Ok(Progress::More)
+}
+fn write_frames<W:Write>(stream:&mut W,frames:&[Arc<Vec<u8>>],headers:&[[u8;4]],part_idx:&mut usize,offset:&mut usize,reported:usize)->io::Result<Progress>{
+ let total_parts=frames.len()*2;
+ let part_slice=|idx:usize|->&[u8]{if idx.is_multiple_of(2){&headers[idx/2]}else{frames[idx/2].as_slice()}};
+ let mut written_this_turn=0usize;
+ for _ in 0..TURN_CALLS{
+  while *part_idx<total_parts&&*offset>=part_slice(*part_idx).len(){
+   *part_idx+=1;*offset=0;
+  }
+  if *part_idx>=total_parts{
+   return match stream.flush(){
+    Ok(())=>Ok(Progress::Complete(Value::Count(reported as u64))),
+    Err(error) if error.kind()==io::ErrorKind::WouldBlock=>Ok(Progress::Blocked),
+    Err(error) if error.kind()==io::ErrorKind::Interrupted=>Ok(Progress::More),
+    Err(error)=>Err(error),
+   };
+  }
+  if written_this_turn>=TURN_BYTES{return Ok(Progress::More);}
+  let mut slices=[io::IoSlice::new(&[]);64];
+  let mut count=0;
+  let mut budget=TURN_BYTES-written_this_turn;
+  for (i,idx) in (*part_idx..total_parts).enumerate().take(64){
+   let chunk=part_slice(idx);
+   let start=if i==0{*offset}else{0};
+   if start>=chunk.len(){continue;}
+   let take=(chunk.len()-start).min(budget);
+   if take==0{break;}
+   slices[count]=io::IoSlice::new(&chunk[start..start+take]);count+=1;
+   budget-=take;
+   if budget==0{break;}
+  }
+  match stream.write_vectored(&slices[..count]){
+   Ok(0)=>return Err(io::Error::new(io::ErrorKind::WriteZero,"socket write returned zero")),
+   Ok(mut count)=>{
+    written_this_turn+=count;
+    while count>0&&*part_idx<total_parts{
+     let rem=part_slice(*part_idx).len()-*offset;
+     if count>=rem{count-=rem;*part_idx+=1;*offset=0;}
+     else{*offset+=count;count=0;}
+    }
+   },
+   Err(error)if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::NotConnected)=>return Ok(Progress::Blocked),
+   Err(error)if error.kind()==io::ErrorKind::Interrupted=>{},
+   Err(error)=>return Err(error),
+  }
+ }Ok(Progress::More)
+}
+fn read<R:Read>(stream:&mut R,buffer:&mut StreamBuf,limit:usize,mode:&mut Mode,bytes:&mut Vec<u8>)->io::Result<Progress>{
+ if let Mode::Frames(count)=mode{return read_frames(stream,buffer,limit,*count);}
+ let mut processed=0usize;
+ loop{
+  match &*mode{
+   Mode::Raw|Mode::Exact if bytes.len()==limit=>return Ok(Progress::Complete(Value::Bytes(std::mem::take(bytes)))),
+   Mode::Frame{length:Some(length),..}if bytes.len()==*length=>return Ok(Progress::Complete(Value::Frame(Some(std::mem::take(bytes))))),_=>{},
+  }
+  if processed>=TURN_BYTES{return Ok(Progress::More);}
+  if buffer.is_empty(){match buffer.read_from(stream,8192){
+   Ok(0)=>{
+    let clean=bytes.is_empty()&&matches!(mode,Mode::Raw|Mode::Line|Mode::Until(_)|Mode::Frame{used:0,..});
+    if !clean{return Err(io::Error::new(io::ErrorKind::UnexpectedEof,"EOF inside a framed or exact read"));}
+    return Ok(Progress::Complete(if matches!(mode,Mode::Raw){Value::Bytes(vec![])}else{Value::Frame(None)}));
+   },
+   Ok(_)=>{},
+   Err(error)if error.kind()==io::ErrorKind::WouldBlock=>return Ok(Progress::Blocked),
+   Err(error)if error.kind()==io::ErrorKind::Interrupted=>continue,
+   Err(error)=>return Err(error),
+  }}
+  match &mut *mode{
+   Mode::Frame{header,width,used,length}if length.is_none()=>{
+    let count=(*width-*used).min(buffer.len()).min(TURN_BYTES-processed);
+    let offset=4-*width+*used;
+    header[offset..offset+count].copy_from_slice(&buffer.as_slice()[..count]);
+    buffer.consume(count);
+    *used+=count;processed+=count;
+    if *used==*width{let size=u32::from_be_bytes(*header)as usize;if size>limit{return Err(io::Error::new(io::ErrorKind::InvalidData,"frame length exceeds max_bytes"));}*length=Some(size);}
+   },
+   Mode::Until(delimiter)=>{
+    let count=buffer.len().min(TURN_BYTES-processed);let mut taken=0;
+    while taken<count{
+     let byte=buffer.pop_front().unwrap();bytes.push(byte);taken+=1;
+     if bytes.len()>limit{return Err(io::Error::new(io::ErrorKind::InvalidData,"delimiter read exceeds max_bytes"));}
+     if bytes.ends_with(&delimiter[..]){return Ok(Progress::Complete(Value::Frame(Some(std::mem::take(bytes)))));}
+    }
+    processed+=taken;
+   },
+   Mode::Line=>{
+    let slice=buffer.as_slice();
+    let newline=slice.iter().position(|byte|*byte==b'\n');let count=newline.unwrap_or(slice.len()).min(TURN_BYTES-processed);
+    if bytes.len()+count>limit{return Err(io::Error::new(io::ErrorKind::InvalidData,"line exceeds max_bytes"));}
+    bytes.extend_from_slice(&slice[..count]);buffer.consume(count);processed+=count;
+    if newline==Some(count){buffer.consume(1);return Ok(Progress::Complete(Value::Frame(Some(std::mem::take(bytes)))));}
+   },
+   mode=>{
+    let desired=match mode{Mode::Frame{length:Some(length),..}=>*length,_=>limit};
+    let count=(desired-bytes.len()).min(buffer.len()).min(TURN_BYTES-processed);
+    bytes.extend_from_slice(&buffer.as_slice()[..count]);buffer.consume(count);processed+=count;
+    if matches!(mode,Mode::Raw){return Ok(Progress::Complete(Value::Bytes(std::mem::take(bytes))));}
+   },
+  }
+ }
+}
+impl Drop for Reactor{
+ fn drop(&mut self){
+  let registry=self.poll.registry();
+  for resource in self.resources.values_mut(){Self::close_socket(registry,&mut resource.socket);}
+ }
+}
+#[allow(clippy::type_complexity)]
+fn read_frames_slab<R:Read>(stream:&mut R,buffer:&mut StreamBuf,limit:usize,max_frames:usize)->io::Result<Option<Option<(Arc<Vec<u8>>,Vec<(u32,u32)>)>>>{
+ let mut read_bytes=0;
+ loop{
+  let base=buffer.pos;
+  let slice=buffer.as_slice();
+  let mut count=0usize;
+  let mut total=0usize;
+  let mut offset=0usize;
+  while count<max_frames&&slice.len()-offset>=4{
+   let size=u32::from_be_bytes([slice[offset],slice[offset+1],slice[offset+2],slice[offset+3]]) as usize;
+   if size>limit&&count==0{return Err(io::Error::new(io::ErrorKind::InvalidData,"frame length exceeds max_bytes"));}
+   if size>limit-total||size>slice.len()-offset-4{break;}
+   offset+=4+size;
+   total+=size;
+   count+=1;
+  }
+  if count>0{
+   let mut ranges=Vec::with_capacity(count);
+   let mut pos=0usize;
+   for _ in 0..count{
+    let size=u32::from_be_bytes([slice[pos],slice[pos+1],slice[pos+2],slice[pos+3]]) as usize;
+    ranges.push(((base+pos+4) as u32,size as u32));
+    pos+=4+size;
+   }
+   let backing=Arc::clone(&buffer.data);
+   buffer.consume(pos);
+   return Ok(Some(Some((backing,ranges))));
+  }
+  if read_bytes>=TURN_BYTES{return Ok(None);}
+  match buffer.read_from(stream,65536){
+   Ok(0) if buffer.is_empty()=>return Ok(Some(None)),
+   Ok(0)=>return Err(io::Error::new(io::ErrorKind::UnexpectedEof,"EOF inside a Packet4 message")),
+   Ok(n)=>{read_bytes+=n;},
+   Err(error) if error.kind()==io::ErrorKind::WouldBlock=>return Ok(None),
+   Err(error) if error.kind()==io::ErrorKind::Interrupted=>{},
+   Err(error)=>return Err(error),
+  }
+ }
+}
+fn read_frames<R:Read>(stream:&mut R,buffer:&mut StreamBuf,limit:usize,max_frames:usize)->io::Result<Progress>{
+ let mut read_bytes=0;
+ loop{
+  let mut frames=Vec::new();
+  let mut total=0;
+  while frames.len()<max_frames&&buffer.len()>=4{
+   let slice=buffer.as_slice();
+   let size=u32::from_be_bytes([slice[0],slice[1],slice[2],slice[3]]) as usize;
+   if size>limit&&frames.is_empty(){return Err(io::Error::new(io::ErrorKind::InvalidData,"frame length exceeds max_bytes"));}
+   if size>limit-total||size>slice.len()-4{break;}
+   frames.push(slice[4..4+size].to_vec());
+   buffer.consume(4+size);
+   total+=size;
+  }
+  // Once a message is ready, leave an incomplete next frame in the stream
+  // buffer. A batch never waits for its remaining slots to fill.
+  if !frames.is_empty(){return Ok(Progress::Complete(Value::Frames(Some(frames))));}
+  if read_bytes>=TURN_BYTES{return Ok(Progress::More);}
+  match buffer.read_from(stream,65536){
+   Ok(0) if buffer.is_empty()=>return Ok(Progress::Complete(Value::Frames(None))),
+   Ok(0)=>return Err(io::Error::new(io::ErrorKind::UnexpectedEof,"EOF inside a Packet4 message")),
+   Ok(count)=>{read_bytes+=count;},
+   Err(error) if error.kind()==io::ErrorKind::WouldBlock=>return Ok(Progress::Blocked),
+   Err(error) if error.kind()==io::ErrorKind::Interrupted=>{},
+   Err(error)=>return Err(error),
+  }
+ }
+}
+#[cfg(test)]
+#[path="sockets_tests.rs"] mod tests;

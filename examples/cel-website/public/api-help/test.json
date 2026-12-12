@@ -1,0 +1,72 @@
+{
+  "test:assert_true/2": {
+    "description": {
+      "zh": "断言条件为 `true`，失败时返回 `Err(msg)`。",
+      "en": "Checks that the condition is true, returning Err(msg) if the assertion fails."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    test:assert_true(3 < 5, \"expected ascending order\").",
+      "execution": "online"
+    }
+  },
+  "test:assert_false/2": {
+    "description": {
+      "zh": "断言条件为 `false`，失败时返回 `Err(msg)`。",
+      "en": "Checks that the condition is false, returning Err(msg) if the assertion fails."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    test:assert_false(3 > 5, \"expected ascending order\").",
+      "execution": "online"
+    }
+  },
+  "test:assert_eq_i64/3": {
+    "description": {
+      "zh": "断言两个 `i64` 值相等，失败时返回 `Err(msg)`。",
+      "en": "Checks two i64 values for equality and returns Err(msg) on a mismatch."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    test:assert_eq_i64(2 + 3, 5, \"sum\").",
+      "execution": "online"
+    }
+  },
+  "test:assert_eq_u64/3": {
+    "description": {
+      "zh": "断言两个 `u64` 值相等，失败时返回 `Err(msg)`。",
+      "en": "Checks two u64 values for equality and returns Err(msg) on a mismatch."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    test:assert_eq_u64(string:length(\"hello\"), 5, \"byte count\").",
+      "execution": "online"
+    }
+  },
+  "test:assert_eq_bool/3": {
+    "description": {
+      "zh": "断言两个 `bool` 值相等，失败时返回 `Err(msg)`。",
+      "en": "Checks two bool values for equality and returns Err(msg) on a mismatch."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    test:assert_eq_bool(math:is_even(4), true, \"even number\").",
+      "execution": "online"
+    }
+  },
+  "test:assert_eq_str/3": {
+    "description": {
+      "zh": "断言两个 `String` 值相等，失败时返回 `Err(msg)`。",
+      "en": "Checks two str values for equality and returns Err(msg) on a mismatch."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    test:assert_eq_str(string:upper_ascii(\"cel\"), \"CEL\", \"uppercase\").",
+      "execution": "online"
+    }
+  },
+  "test:assert_eq/3": {
+    "description": {
+      "zh": "比较两个同型值。失败消息包含实际值和期望值的结构化表示。",
+      "en": "Compares two values of the same type and includes both in the failure message."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    test:assert_eq(2 + 3, 5, \"sum\").",
+      "execution": "online"
+    }
+  }
+}

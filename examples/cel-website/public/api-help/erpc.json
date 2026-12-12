@@ -1,0 +1,58 @@
+{
+  "erpc:start/2": {
+    "description": {
+      "zh": "在本节点注册 RPC 服务。已有同名服务时返回 Err，保留原服务的配置。",
+      "en": "Registers an RPC endpoint with a list of allowed module, function and arity triples. An existing registration is preserved."
+    },
+    "example": {
+      "source": "main(): Result<Term,String> ->\n    exports: Vec<{atom,atom,u64}> = lists:duplicate(1, {'colors','double',1}),\n    server = erpc:start(exports, lists:duplicate(0, 'colors'))?,\n    _ = code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    here = distributed:self_node(),\n    reply = erpc:call(here, 'colors', 'double', lists:duplicate(1, term:int(21)), 500)?,\n    stop(server, erpc::Endpoint),\n    Ok(reply).",
+      "execution": "local",
+      "note": {
+        "zh": "在本机打开三个终端。① 启动 cel-noded。② 新建 peer.cer，内容为 actor Peer { Ping(): i64 -> 7. }，运行 cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev 并保持运行。③ 将本示例保存为 main.cer，运行 cel run main.cer --node demo@localhost --connect peer@localhost --local-dev。",
+        "en": "Use three terminals on the same machine. (1) Start cel-noded. (2) Save actor Peer { Ping(): i64 -> 7. } as peer.cer and leave cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev running. (3) Save this example as main.cer and run cel run main.cer --node demo@localhost --connect peer@localhost --local-dev."
+      }
+    }
+  },
+  "erpc:call/5": {
+    "description": {
+      "zh": "在已连接节点调用允许的函数。返回传输错误、远端错误或超时，超时后取消本地等待。\n返回的自定义 atom 需要使用原始字节入口 call_bytes/5 后显式解码。",
+      "en": "Invokes an allowed function on a connected node. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "main(): Result<Term,String> ->\n    exports: Vec<{atom,atom,u64}> = lists:duplicate(1, {'colors','double',1}),\n    server = erpc:start(exports, lists:duplicate(0, 'colors'))?,\n    _ = code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    here = distributed:self_node(),\n    reply = erpc:call(here, 'colors', 'double', lists:duplicate(1, term:int(21)), 500)?,\n    stop(server, erpc::Endpoint),\n    Ok(reply).",
+      "execution": "local",
+      "note": {
+        "zh": "在本机打开三个终端。① 启动 cel-noded。② 新建 peer.cer，内容为 actor Peer { Ping(): i64 -> 7. }，运行 cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev 并保持运行。③ 将本示例保存为 main.cer，运行 cel run main.cer --node demo@localhost --connect peer@localhost --local-dev。",
+        "en": "Use three terminals on the same machine. (1) Start cel-noded. (2) Save actor Peer { Ping(): i64 -> 7. } as peer.cer and leave cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev running. (3) Save this example as main.cer and run cel run main.cer --node demo@localhost --connect peer@localhost --local-dev."
+      }
+    }
+  },
+  "erpc:multicall/5": {
+    "description": {
+      "zh": "在并行投递后按节点输入顺序收集回复，所有节点共享同一等待期限。",
+      "en": "Dispatches calls in parallel and collects one result per input node in input order, with a shared deadline."
+    },
+    "example": {
+      "source": "main(): Result<u64,String> ->\n    exports: Vec<{atom,atom,u64}> = lists:duplicate(1, {'colors','double',1}),\n    server = erpc:start(exports, lists:duplicate(0, 'colors'))?,\n    _ = code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    here = distributed:self_node(),\n    answers = erpc:multicall(lists:duplicate(1, here), 'colors', 'double', lists:duplicate(1, term:int(21)), 500)?,\n    stop(server, erpc::Endpoint),\n    Ok(len(answers)).",
+      "execution": "local",
+      "note": {
+        "zh": "在本机打开三个终端。① 启动 cel-noded。② 新建 peer.cer，内容为 actor Peer { Ping(): i64 -> 7. }，运行 cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev 并保持运行。③ 将本示例保存为 main.cer，运行 cel run main.cer --node demo@localhost --connect peer@localhost --local-dev。",
+        "en": "Use three terminals on the same machine. (1) Start cel-noded. (2) Save actor Peer { Ping(): i64 -> 7. } as peer.cer and leave cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev running. (3) Save this example as main.cer and run cel run main.cer --node demo@localhost --connect peer@localhost --local-dev."
+      }
+    }
+  },
+  "erpc:call_bytes/5": {
+    "description": {
+      "zh": "透传 UCT 编码的参数与返回值，调用方可用自己的 atom 白名单解码。",
+      "en": "Sends and receives UCT-encoded data so the caller can decode the reply with an explicit atom allowlist."
+    },
+    "example": {
+      "source": "main(): Result<Term,String> ->\n    exports: Vec<{atom,atom,u64}> = lists:duplicate(1, {'colors','double',1}),\n    server = erpc:start(exports, lists:duplicate(0, 'colors'))?,\n    _ = code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    here = distributed:self_node(),\n    encoded = term:term_to_binary(term:int(21))?,\n    reply = erpc:call_bytes(here, 'colors', 'double', lists:duplicate(1, encoded), 500)?,\n    stop(server, erpc::Endpoint),\n    term:binary_to_term(reply).",
+      "execution": "local",
+      "note": {
+        "zh": "在本机打开三个终端。① 启动 cel-noded。② 新建 peer.cer，内容为 actor Peer { Ping(): i64 -> 7. }，运行 cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev 并保持运行。③ 将本示例保存为 main.cer，运行 cel run main.cer --node demo@localhost --connect peer@localhost --local-dev。",
+        "en": "Use three terminals on the same machine. (1) Start cel-noded. (2) Save actor Peer { Ping(): i64 -> 7. } as peer.cer and leave cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev running. (3) Save this example as main.cer and run cel run main.cer --node demo@localhost --connect peer@localhost --local-dev."
+      }
+    }
+  }
+}

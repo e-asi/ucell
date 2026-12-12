@@ -1,11 +1,11 @@
 // Frozen reference service checks: bounded functional I/O, never benchmarks.
 const fs=require('fs'),path=require('path'),net=require('net'),tls=require('tls'),assert=require('assert'),{spawn,spawnSync}=require('child_process');
-const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/frozen-http-check')),binary=path.resolve(process.env.UCELL_TEST_BINARY||path.join(root,'target/debug/ucell.exe'));
+const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/frozen-http-check')),binary=path.resolve(process.env.CEL_TEST_BINARY||path.join(root,'target/debug/cel.exe'));
 fs.mkdirSync(work,{recursive:true});const pause=ms=>new Promise(r=>setTimeout(r,ms));const active=new Set();
 const relative=p=>path.relative(root,p).split(path.sep).join('/');
 async function port(){const s=net.createServer();await new Promise((r,j)=>{s.once('error',j);s.listen(0,'127.0.0.1',r);});const p=s.address().port;await new Promise(r=>s.close(r));return p;}
 function config(name,p,requestMs,secure=false){const file=path.join(work,name+'.conf');fs.writeFileSync(file,`[server]\nhost=127.0.0.1\nport=${p}\ntls=${secure}\ncert=examples/http-service/tls/cert.pem\nkey=examples/http-service/tls/key.pem\n[service]\nworkers=2\nrequest_ms=${requestMs}\nwrite_ms=1000\n`);return file;}
-function start(name,file,native,extra=[],source='examples/http-service/main.cer'){const item={stdout:'',stderr:'',closed:false};const args=['run',source,'--allow-io','--json','--service','--control-handler','Server::Run','--control-handler','Worker::Run','--request-timeout-ms','2000','--fuel','20000',...extra];if(native)args.push('--native-segments',path.join(work,name+'-native'));args.push('--',relative(file));
+function start(name,file,native,extra=[],source='examples/http-service/main.cer'){const item={stdout:'',stderr:'',closed:false};const args=['run',source,'--allow-io','--json','--service','--control-handler','Server::Run','--control-handler','Worker::Run','--request-timeout-ms','2000',...extra];if(native)args.push('--native-segments',path.join(work,name+'-native'));args.push('--',relative(file));
  const child=spawn(binary,args,{cwd:root,windowsHide:true,stdio:['ignore','pipe','pipe']});item.child=child;active.add(item);child.stdout.on('data',b=>item.stdout+=b);child.stderr.on('data',b=>item.stderr+=b);
  item.exit=new Promise((r,j)=>{child.once('error',j);child.once('close',code=>{item.closed=true;item.code=code;active.delete(item);fs.writeFileSync(path.join(work,name+'.stdout.log'),item.stdout);fs.writeFileSync(path.join(work,name+'.stderr.log'),item.stderr);r(code);});});return item;}
 class Client{
@@ -33,7 +33,7 @@ async function backend(name,native){const p=await port(),server=start(name,confi
   ['tail','POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\naXX0\r\n\r\n',400],
   ['trailer','POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 9\r\n\r\n',400],
   ['head','GET / HTTP/1.1\r\nBad Header: x\r\n\r\n',400],
-  ['large','POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 70000\r\n\r\n',413],
+  ['large','POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1048577\r\n\r\n',413],
   ['expect','POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n',417]]){
    const bad=await open();const r=await bad.raw(raw);assert.equal(r.status,status,label);assert(/connection: close/i.test(r.head),r.head);await bad.eof();}
  const old=await open();const closed=await old.raw('GET /health HTTP/1.0\r\nHost: x\r\n\r\n');assert.equal(closed.status,200);assert(/connection: close/i.test(closed.head));await old.eof();
@@ -52,6 +52,6 @@ async function main(){const scenarios=[await backend('managed',false),await back
  fs.writeFileSync(path.join(work,'invalid.stdout.log'),r.stdout||'');assert.equal(r.status,1,r.stdout+r.stderr);const report=JSON.parse(r.stdout);assert(!report.ok);assert(report.stdout.includes('invalid service setting: service.workers'),r.stdout);scenarios.push({case:'invalid-config',exitCode:1,diagnostic:true});
  const directory=fs.mkdtempSync(path.join(work,'check-only-')),output=path.join(directory,'no-output');const checked=spawnSync(binary,['run','examples/http-service/main.cer','--allow-io','--json','--check','--native-segments',output,'--',relative(path.join(directory,'missing.conf'))],{cwd:root,encoding:'utf8',windowsHide:true,timeout:15000});
  fs.writeFileSync(path.join(work,'check.stdout.log'),checked.stdout||'');assert.equal(checked.status,0,checked.stdout+checked.stderr);const check=JSON.parse(checked.stdout);assert(check.ok&&check.checkedOnly);assert.equal(check.stdout,'');assert(!fs.existsSync(output));scenarios.push({case:'native-check-only',noConfigRead:true,noCompilationOutput:true});
- const summary={scope:'frozen-1.0-F1-F2',serviceMode:true,controlFuel:20000,requestFuel:20000,requestTimeoutMs:2000,scenarios,fullTests:false,benchmarks:false};fs.writeFileSync(path.join(work,'summary.json'),JSON.stringify(summary,null,2)+'\n');console.log(JSON.stringify(summary));}
+ const summary={scope:'frozen-1.0-F1-F2',serviceMode:true,requestTimeoutMs:2000,scenarios,fullTests:false,benchmarks:false};fs.writeFileSync(path.join(work,'summary.json'),JSON.stringify(summary,null,2)+'\n');console.log(JSON.stringify(summary));}
 module.exports={config,start,connect,exited,released,port,pause,active,work};
 if(require.main===module)main().catch(e=>{console.error(e.stack);process.exitCode=1;}).finally(()=>{for(const s of active)s.child.kill();});

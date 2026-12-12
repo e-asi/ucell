@@ -1,16 +1,14 @@
 // Synchronous native entry: recursive data and statically selected trait calls.
 enum Tree{Leaf(u64),Branch(Children)}
 struct Children{left:Heap<Tree>,right:Heap<Tree>}
-trait Total{total(value:Self)->Result<u64,String>;}
+trait Total{total(value:Self): Result<u64,String>;}
 impl Total for Heap<Tree>{
-    total(value:Self)->Result<u64,String>{
+    total(value:Self): Result<u64,String> ->
         case heap_unbox(value)? of
             Tree::Leaf(number) -> return Ok(number);
             Tree::Branch(children) -> return Ok(Total::total(clone(children.left))?+Total::total(children.right)?);
-        end
-    }
+        end.
 }
-main()->Result<u64,String>{
-    root:Heap<Tree>=heap_new(Tree::Branch(Children{left:heap_new(Tree::Leaf(2))?,right:heap_new(Tree::Leaf(3))?}))?;
-    assert(Total::total(clone(root))?==5);assert(Total::total(root)?==5);return Ok(0);
-}
+main(): Result<u64,String> ->
+    root:Heap<Tree>=heap_new(Tree::Branch(Children{left:heap_new(Tree::Leaf(2))?,right:heap_new(Tree::Leaf(3))?}))?,
+    assert(Total::total(clone(root))?==5), assert(Total::total(root)?==5), Ok(0).

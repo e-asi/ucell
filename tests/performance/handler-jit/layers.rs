@@ -1,24 +1,24 @@
 //! Warm execution only. Extract the same lowered handler for ordinary and resumable JIT.
 use super::*;
 pub(super) fn layer(mode: &str) {
-    use ucell_nested_vm::{
+    use cel_nested_vm::{
         async_actor::Plan,
         eval::{Engine, Options, Program},
         owned_async::{Executable, Frame, Options as FO, Poll},
         scheduled_actor::{Config, Service},
     };
-    use ucellc_mir::sum_layout::Value as V;
+    use celc_mir::sum_layout::Value as V;
     let src = std::fs::read_to_string("tests/performance/hosted/worker.cer").unwrap();
-    let ast = ucellc_parser::parse(&src).unwrap();
+    let ast = celc_parser::parse(&src).unwrap();
     let plan = Arc::new(Plan::compile(&ast, "Worker", 1).unwrap());
     let exe = Executable::prepare(plan.native_programs().pop().unwrap()).unwrap();
-    let image = Arc::new(ucell_code_lifetime::CodeImage::new(1, [0; 32], 1, ()));
+    let image = Arc::new(cel_code_lifetime::CodeImage::new(1, [0; 32], 1, ()));
     let handler = plan.handler_plan(1).unwrap();
     assert_eq!(handler.segments().len(), 1);
     let mir = handler.segments()[0].function.clone();
     let name = mir.name.clone();
     let prog = Program::new(vec![mir]).unwrap();
-    let mut vm = ucell_runtime::Vm::new(1, 4096).unwrap();
+    let mut vm = cel_runtime::Vm::new(1, 4096).unwrap();
     let svc = Service::attach(&vm, Config::default()).unwrap();
     let actor = svc.spawn(plan, image.clone(), 4096).unwrap();
     // Only the disposable benchmark build accepts the diagnostic 300,000-step slice.
@@ -76,7 +76,7 @@ pub(super) fn layer(mode: &str) {
                     (st.backend, st.jit_frames, st.jit_unaccounted),
                     ("cranelift-jit", "resumable", false)
                 );
-                let ucell_schema::Value::U64(x) = a else {
+                let cel_schema::Value::U64(x) = a else {
                     panic!()
                 };
                 (x, st.steps, st.fuel_used)

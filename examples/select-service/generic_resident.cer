@@ -1,17 +1,49 @@
-// Local service: generic cells, typed messages and implicit suspension.
-struct Envelope<T>{value:T}
-actor Holder<T>{
- state{cell:Option<Shared<Envelope<T>>>=None;}
- Put(value:T)->Result<bool,String>{cell:Shared<Envelope<T>>=shared_new(Envelope{value:value})?;state.cell=Some(cell);return Ok(true);}
- Read()->Result<T,String>{case state.cell of Some(cell) -> item:Envelope<T>=shared_get(cell)?,return Ok(item.value); None -> return Err("empty"); end}
+// The holder owns its value. Other actors access it through typed messages.
+struct Envelope<T> { value: T }
+
+actor Holder<T> {
+    state { item: Option<Envelope<T>> = None }
+
+    Put(value: T): Result<bool, String> ->
+        state.item = Some(Envelope{value: value}),
+        Ok(true).
+
+    Read(): Result<T, String> ->
+        case clone(state.item) of
+            Some(item) -> Ok(item.value);
+            None -> Err("empty")
+        end.
 }
-actor Root{
- state{holder:Option<ActorRef<Holder<String>>>=None;}
- Init(value:String)->Result<bool,String>{
-  case state.holder of Some(old) -> return Err("already initialized"); None -> begin end end
-  holder=spawn(Holder::<String>);pending=request(holder,Holder::<String>::Put(value));
-  case receive(pending,Holder::<String>::Put,1000)? of Some(result) -> result?,state.holder=Some(holder),return Ok(true); None -> stop(holder,Holder::<String>),return Err("put timeout"); end
- }
- Read()->Result<String,String>{case state.holder of Some(holder) -> begin pending=request(holder,Holder::<String>::Read());case receive(pending,Holder::<String>::Read,1000)? of Some(result) -> return result; None -> return Err("read timeout"); end end; None -> return Err("missing"); end}
- Clear(){case state.holder of Some(holder) -> stop(holder,Holder::<String>),state.holder=None; None -> begin end end}
+
+put_value(holder: ActorRef<Holder<String>>, value: String): Result<bool, String> ->
+    pending = request(holder, Holder::<String>::Put(value)),
+    case receive(pending, Holder::<String>::Put, 1000)? of
+        Some(result) -> result;
+        None -> Err("put timeout")
+    end.
+
+actor Root {
+    state { holder: Option<ActorRef<Holder<String>>> = None }
+
+    Init(value: String): Result<bool, String> ->
+        case state.holder of Some(_) -> return Err("already initialized"); None -> begin end end,
+        holder = spawn(Holder::<String>),
+        case put_value(holder, value) of
+            Ok(saved) -> state.holder = Some(holder), Ok(saved);
+            Err(reason) -> stop(holder, Holder::<String>), Err(reason)
+        end.
+
+    Read(): Result<String, String> ->
+        holder = case state.holder of Some(ref_value) -> ref_value; None -> return Err("missing"); end,
+        pending = request(holder, Holder::<String>::Read()),
+        case receive(pending, Holder::<String>::Read, 1000)? of
+            Some(result) -> result;
+            None -> Err("read timeout")
+        end.
+
+    Clear() ->
+        case state.holder of
+            Some(holder) -> stop(holder, Holder::<String>), state.holder = None;
+            None -> begin end
+        end.
 }

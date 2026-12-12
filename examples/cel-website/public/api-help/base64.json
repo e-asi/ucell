@@ -1,0 +1,62 @@
+{
+  "base64:encode/1": {
+    "description": {
+      "zh": "将 `Binary` 编码为标准 Base64 字节串，对应 Erlang `base64:encode/1`。",
+      "en": "Encode a Binary as standard Base64 and return its ASCII bytes."
+    },
+    "example": {
+      "source": "main(): Binary ->\n    base64:encode(binary:from_utf8(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "base64:encode_to_string/1": {
+    "description": {
+      "zh": "将 `Binary` 编码为标准 Base64 字符串，对应 Erlang `base64:encode_to_string/1`。",
+      "en": "Encode a Binary as standard Base64 text."
+    },
+    "example": {
+      "source": "main(): String ->\n    base64:encode_to_string(binary:from_utf8(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "base64:decode/1": {
+    "description": {
+      "zh": "解码标准 Base64 字节串，对应 Erlang `base64:decode/1`。",
+      "en": "Decode the ASCII bytes of standard Base64 into a Binary."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    base64:decode(binary:from_utf8(\"Q2Vs\")).\n",
+      "execution": "online"
+    }
+  },
+  "base64:decode_to_string/1": {
+    "description": {
+      "zh": "解码标准 Base64 字符串，对应 Erlang `base64:decode_to_string/1`。",
+      "en": "Decode standard Base64 supplied as a String and return the decoded Binary."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    base64:decode_to_string(\"Q2Vs\").\n",
+      "execution": "online"
+    }
+  },
+  "base64:encode_url/1": {
+    "description": {
+      "zh": "编码为无填充 URL 安全 Base64 字符串。",
+      "en": "Encode a Binary as unpadded URL-safe Base64 text."
+    },
+    "example": {
+      "source": "main(): String ->\n    base64:encode_url(binary:from_utf8(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "base64:decode_url/1": {
+    "description": {
+      "zh": "解码无填充 URL 安全 Base64 字符串。",
+      "en": "Decode unpadded URL-safe Base64 text into a Binary."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    base64:decode_url(\"Q2Vs\").\n",
+      "execution": "online"
+    }
+  }
+}

@@ -1,0 +1,266 @@
+//! 对齐 Erlang ETS 的四类进程共享行表（`set` / `ordered_set` / `bag` / `duplicate_bag`）。
+//!
+//! 整行存储完整的 `struct` 或 `tuple` 对象（主键位于行内），支持复合元组主键、动态 `Term` 列、
+//! 编译期字段下标 `#StructType.field`、同键无写锁原子计数与标量列更新，以及分片内就地过滤下推。
+module ets.
+import term;
+export_all.
+
+/// `lookup_versioned_row/2` 的类型化返回行：显式拆出单调版本号与整行 `Term`。
+struct VersionedRow { version: u64, row: Term }
+
+/// `select_page/4` 的分页返回结果：`continuation` 为 `None` 表示已扫描完表。
+struct SelectPage { rows: Vec<Term>, continuation: Option<u64> }
+
+/// 按类型（`set`/`ordered_set`/`bag`/`duplicate_bag`）、列模式和 0-based 主键列下标建表。
+new(kind: String, schema: String, keypos: u64): Result<u64, String> ->
+    std::ets::new(kind, schema, keypos).
+
+/// 创建无界 `EtsSet` 分片哈希行表。
+new_set(schema: String, keypos: u64): Result<u64, String> ->
+    std::ets::new_set(schema, keypos).
+
+/// 创建无界 `EtsOrderedSet` 分区有序行表。
+new_ordered_set(schema: String, keypos: u64): Result<u64, String> ->
+    std::ets::new_ordered_set(schema, keypos).
+
+/// 创建无界 `EtsBag` 同键去重行表。
+new_bag(schema: String, keypos: u64): Result<u64, String> ->
+    std::ets::new_bag(schema, keypos).
+
+/// 创建无界 `EtsDuplicateBag` 允许重复行表。
+new_duplicate_bag(schema: String, keypos: u64): Result<u64, String> ->
+    std::ets::new_duplicate_bag(schema, keypos).
+
+/// 创建支持复合元组主键的 ETS 行表。
+new_tuple_key(kind: String, schema: String, key_cols: Vec<u64>): Result<u64, String> ->
+    std::ets::new_tuple_key(kind, schema, key_cols).
+
+/// 由所有者关闭表，使原句柄和已登记的名称失效。
+close(table: u64): Result<bool, String> -> std::ets::close(table).
+/// 返回表中的记录条数。
+len(table: u64): Result<u64, String> -> std::ets::len(table).
+/// 返回表为数据负载记账的逻辑字节数。
+used_bytes(table: u64): Result<u64, String> -> std::ets::used_bytes(table).
+/// 删除表内所有条目，返回实际删除的数量，表句柄仍然有效。
+clear(table: u64): Result<u64, String> -> std::ets::clear(table).
+/// 删除表中全部记录并返回删除条数，保留表本身。
+delete_all_objects(table: u64): Result<u64, String> -> std::ets::delete_all_objects(table).
+/// 由所有者设置表的访问模式，可取 public、protected 或 private。
+set_access(table: u64, mode: String): Result<bool, String> -> std::ets::set_access(table, mode).
+/// 为表登记域内名称。名称已被占用时返回 false。
+register_name(table: u64, name: String): Result<bool, String> -> std::ets::register_name(table, name).
+/// 按名称查找当前运行域的 ETS 表，未登记时返回 None。
+whereis(name: String): Result<Option<u64>, String> -> std::ets::whereis(name).
+/// 返回当前 Actor 的域内所有者 ID，可用于表的继承与移交。
+self_id(): Result<u64, String> -> std::ets::self_id().
+/// 返回当前拥有此表的 Actor ID。
+owner_id(table: u64): Result<u64, String> -> std::ets::owner_id(table).
+/// 指定所有者退出时接管表的 Actor，传入 0 可清除继承者。
+set_heir(table: u64, heir: u64): Result<bool, String> -> std::ets::set_heir(table, heir).
+/// 将所有权立即移交给同一运行域内的另一活跃 Actor。
+give_away(table: u64, new_owner: u64): Result<bool, String> -> std::ets::give_away(table, new_owner).
+/// 传入 true 固定表以便遍历，传入 false 解除固定。固定期间仍可发生并发更新。
+safe_fixtable(table: u64, fix: bool): Result<bool, String> -> std::ets::safe_fixtable(table, fix).
+
+/// 按建表时的行模式插入完整记录。相同主键的覆盖、去重或重复保留行为取决于表种类。
+insert(table: u64, object: Term): Result<bool, String> -> std::ets::insert(table, object).
+/// 只在主键尚不存在时插入完整记录，键已存在时返回 false。
+insert_new(table: u64, object: Term): Result<bool, String> -> std::ets::insert_new(table, object).
+/// 按输入顺序插入一组符合行模式的记录，返回底层计入的插入条数。
+insert_many(table: u64, objects: Vec<Term>): Result<u64, String> -> std::ets::insert_many(table, objects).
+/// 按主键读取行。单值表返回一行，多值表返回同键记录组成的动态列表。
+lookup(table: u64, key: Term): Result<Option<Term>, String> -> std::ets::lookup(table, key).
+/// 按主键读取版本号和记录，包装为动态 Term，未找到时返回 None。
+lookup_versioned(table: u64, key: Term): Result<Option<Term>, String> -> std::ets::lookup_versioned(table, key).
+/// 按主键读取带版本号的 VersionedRow，在字段 version 和 row 中分别取得版本与完整行。
+lookup_versioned_row(table: u64, key: Term): Result<Option<VersionedRow>, String> ->
+    case std::ets::lookup_versioned_typed(table, key)? of
+        Some({ver, row}) -> Ok(Some(VersionedRow { version: ver, row: row }));
+        None -> Ok(None)
+    end.
+/// 读取指定主键行的第 col 列，列下标从零开始。
+lookup_element(table: u64, key: Term, col: u64): Result<Option<Term>, String> -> std::ets::lookup_element(table, key, col).
+/// 判断表中是否存在指定主键。
+member(table: u64, key: Term): Result<bool, String> -> std::ets::member(table, key).
+/// 统计指定主键对应的记录条数。
+count(table: u64, key: Term): Result<u64, String> -> std::ets::count(table, key).
+/// 按主键更新指定的非主键列，列下标从零开始，值须符合该列的类型。
+update_element(table: u64, key: Term, col: u64, value: Term): Result<bool, String> -> std::ets::update_element(table, key, col, value).
+/// 对整型计数列原子加上有符号增量 delta，返回更新后的值。
+update_counter(table: u64, key: Term, col: u64, delta: i64): Result<i64, String> -> std::ets::update_counter(table, key, col, delta).
+/// 原子更新计数列，沿增量方向越过 threshold 时写入 set_value，返回最终值。
+update_counter_capped(table: u64, key: Term, col: u64, delta: i64, threshold: i64, set_value: i64): Result<i64, String> -> std::ets::update_counter_capped(table, key, col, delta, threshold, set_value).
+/// 更新整型计数列，主键不存在时先用 default_row 建立记录，再累加 delta。
+update_counter_default(table: u64, key: Term, col: u64, delta: i64, default_row: Term): Result<i64, String> -> std::ets::update_counter_default(table, key, col, delta, default_row).
+/// 仅当主键对应行的版本匹配时替换整行，返回是否替换成功。
+compare_exchange(table: u64, version: u64, object: Term): Result<bool, String> -> std::ets::compare_exchange(table, version, object).
+/// 按主键原子取出并删除记录，返回被取出的行或同键行集合。
+take(table: u64, key: Term): Result<Option<Term>, String> -> std::ets::take(table, key).
+/// 按主键删除记录，返回是否有记录被删除。
+delete(table: u64, key: Term): Result<bool, String> -> std::ets::delete(table, key).
+/// 仅删除与所给完整行相等的记录，返回是否匹配并删除。
+delete_object(table: u64, object: Term): Result<bool, String> -> std::ets::delete_object(table, object).
+/// 返回有序表中主键最小的完整行，空表返回 None。
+first(table: u64): Result<Option<Term>, String> -> std::ets::first(table).
+/// 返回有序表中主键最大的完整行，空表返回 None。
+last(table: u64): Result<Option<Term>, String> -> std::ets::last(table).
+/// 在有序表中返回主键严格大于 key 的下一行，已无后继时返回 None。
+next(table: u64, key: Term): Result<Option<Term>, String> -> std::ets::next(table, key).
+/// 在有序表中返回主键严格小于 key 的上一行，已无前驱时返回 None。
+prev(table: u64, key: Term): Result<Option<Term>, String> -> std::ets::prev(table, key).
+/// 按主键升序读取闭区间 [from, to] 内的完整行，最多返回 limit 行。
+range(table: u64, from: Term, to: Term, limit: u64): Result<Vec<Term>, String> -> std::ets::range(table, from, to, limit).
+/// 删除有序表中主键落在闭区间 [from, to] 的行，返回删除数。
+remove_range(table: u64, from: Term, to: Term): Result<u64, String> -> std::ets::remove_range(table, from, to).
+/// 将表中全部记录收集为 Term 向量。
+tab2list(table: u64): Result<Vec<Term>, String> -> std::ets::tab2list(table).
+
+/// JIT 寄存器直通快速路径（`u64` 主键，零 `Term` 装箱）。
+insert_u64_4(table: u64, c0: u64, c1: u64, c2: u64, c3: u64): Result<bool, String> -> std::ets::insert_u64_4(table, c0, c1, c2, c3).
+/// 用 u64 主键读取零基下标 col 指定的 u64 标量列，缺键返回 None。
+lookup_element_u64(table: u64, key: u64, col: u64): Result<Option<u64>, String> -> std::ets::lookup_element_u64(table, key, col).
+/// 用 u64 主键定位计数列，原子加上有符号 delta 并返回更新值。
+update_counter_u64(table: u64, key: u64, col: u64, delta: i64): Result<i64, String> -> std::ets::update_counter_u64(table, key, col, delta).
+/// 用 u64 主键定位非主键标量列，直接写入 u64 值。
+update_element_u64(table: u64, key: u64, col: u64, value: u64): Result<bool, String> -> std::ets::update_element_u64(table, key, col, value).
+/// 通过 u64 主键直接查询记录是否存在。
+member_u64(table: u64, key: u64): Result<bool, String> -> std::ets::member_u64(table, key).
+/// 按 u64 主键删除记录，返回是否发生删除。
+delete_u64(table: u64, key: u64): Result<bool, String> -> std::ets::delete_u64(table, key).
+
+/// 下推过滤表达式在分片读锁内就地匹配。
+select_filter(table: u64, filter: String, limit: u64): Result<Vec<Term>, String> -> std::ets::select_filter(table, filter, limit).
+/// 从 cursor 开始按过滤表达式取至多 limit 行，返回匹配行和可选的后续游标。
+select_page(table: u64, filter: String, limit: u64, cursor: u64): Result<SelectPage, String> ->
+    case std::ets::select_filter_page(table, filter, limit, cursor)? of
+        {rows, next} -> Ok(SelectPage { rows: rows, continuation: next })
+    end.
+/// 统计完整行中满足过滤表达式的记录数。
+select_count_filter(table: u64, filter: String): Result<u64, String> -> std::ets::select_count_filter(table, filter).
+/// 删除满足过滤表达式的行并返回删除条数。
+select_delete_filter(table: u64, filter: String): Result<u64, String> -> std::ets::select_delete_filter(table, filter).
+
+/// 从 tab2list 返回的首行到末行累加。表关闭或无权读取时返回 Err。
+foldl<A>(f: Fn<Term, A, A>, initial: A, table: u64): Result<A, String> ->
+    rows = tab2list(table)?,
+    Ok(lists:foldl(f, initial, rows)).
+
+/// 反向遍历 tab2list 返回的行，空表返回 initial。
+foldr<A>(f: Fn<Term, A, A>, initial: A, table: u64): Result<A, String> ->
+    rows = tab2list(table)?,
+    Ok(lists:foldr(f, initial, rows)).
+
+/// 行数、负载字节和表主。三个读数分别读取，并发写入时可能来自不同瞬间。
+struct Info { size: u64, used_bytes: u64, owner: u64 }
+
+/// 获取表的基本信息，遵循现有表访问权限。
+info(table: u64): Result<Info, String> ->
+    size = len(table)?, bytes = used_bytes(table)?, owner = owner_id(table)?,
+    Ok(Info { size, used_bytes: bytes, owner }).
+
+/// 单独读取 size、used_bytes 或 owner，未知项目返回 Err。字节数使用 Cel 的统计单位。
+info(table: u64, item: atom): Result<u64, String> ->
+    case item of 'size' -> len(table); 'used_bytes' -> used_bytes(table); 'owner' -> owner_id(table);
+        _ -> Err("unknown table info item") end.
+
+/// 公开的 ets:select 调用与 select_rows 同义，select 在 Cel 表达式中也用于异步等待。
+/// 当前查询的过滤条件、每页上限和下一页位置。游标属于原表。
+struct Continuation { table: u64, filter: String, limit: u64, position: u64 }
+
+/// 匹配行和可选后续查询。
+struct Page { rows: Vec<Term>, next: Option<Continuation> }
+
+/// 按 Cel 行过滤表达式返回所有匹配行。* 匹配任意行，列条件使用已有 select_filter 语法。
+select_rows(table: u64, filter: String): Result<Vec<Term>, String> ->
+    select_filter(table, filter, 18446744073709551615).
+
+/// 读取第一页。limit 为零返回 Err。
+select_rows(table: u64, filter: String, limit: u64): Result<Page, String> ->
+    if limit == 0 -> return Err("page size must be positive"); end,
+    query = Continuation { table, filter, limit, position: 0 }, select_rows(query).
+
+/// 继续读取同一查询。扫描期间的并发更新采用底层 select_page 的可见性。
+select_rows(cursor: Continuation): Result<Page, String> ->
+    page = select_page(cursor.table, clone(cursor.filter), cursor.limit, cursor.position)?,
+    next: Option<Continuation> = case page.continuation of
+        Some(pos) -> Some(Continuation { table: cursor.table, filter: cursor.filter, limit: cursor.limit, position: pos });
+        None -> None
+    end,
+    Ok(Page { rows: page.rows, next }).
+
+/// 在动态元组、列表与 Map 中递归匹配。'_' 匹配任意值，'$0'、'$1' 等变量的重复出现要求值相同。
+/// Map 模式只要求列出的键存在。返回完整行。
+match_object(table: u64, pattern: Term): Result<Vec<Term>, String> ->
+    rows = tab2list(table)?,
+    out: Vec<Term> = vec:new(),
+    for row in rows {
+        if matches_object(clone(pattern), clone(row))? -> vec:push(out,row) end
+    },
+    Ok(out).
+
+/// 判断一个动态值是否满足 match_object 的模式。
+matches_object(pattern: Term, value: Term): Result<bool, String> ->
+    bindings: Map<atom,Binary> = map:new(),
+    Ok(option:is_some(bind_object(pattern,value,bindings)?)).
+
+/// OTP 的变量名是 $ 加规范十进制数字。$0 是变量，$01 是普通 atom。
+is_match_variable(name: atom): bool ->
+    bytes = term:atom_to_binary(name), n = binary:length(clone(bytes)),
+    if n<2 orelse bytes[0]!=36 orelse (n>2 andalso bytes[1]==48) -> return false; end,
+    i:u64=1,
+    while i<n {
+        if bytes[i]<48 orelse bytes[i]>57 -> return false; end
+        i+=1;
+    }, true.
+
+/// 递归匹配动态值并累积模式变量的编码绑定，匹配失败返回 None。
+bind_object(pattern: Term, value: Term, bindings: Map<atom,Binary>): Result<Option<Map<atom,Binary>>,String> ->
+    name = term:as_atom(clone(pattern)) ?? 'nil',
+    if name=='_' -> return Ok(Some(bindings)); end,
+    if is_match_variable(name) ->
+        encoded=term:term_to_binary(value)?,
+        case map:get(bindings,name) of
+            Some(saved) -> return if crypto:hash_equals(saved,encoded) -> Ok(Some(bindings)); _ -> Ok(None) end;
+            None -> map:put(bindings,name,encoded), return Ok(Some(bindings));
+        end
+    end,
+    if term:tag(clone(pattern))!=term:tag(clone(value)) -> return Ok(None); end,
+    case clone(pattern) of
+        Term::List(items) -> bind_sequence(items,value,bindings);
+        Term::Tuple(items) -> bind_sequence(items,value,bindings);
+        Term::Map(entries) -> {
+            pairs: Vec<{atom,Heap<Term>}> = [{key,item} || key := item <- entries];
+            for pair in pairs {
+                {key,item} = pair;
+                found = term:get(clone(value),key)?;
+                case found of
+                    None -> return Ok(None);
+                    Some(v) -> case bind_object(heap_unbox(item)?,v,clone(bindings))? of
+                        Some(next) -> bindings=next;
+                        None -> return Ok(None);
+                    end
+                end;
+            }
+            Ok(Some(bindings))
+        };
+        _ -> if crypto:hash_equals(term:term_to_binary(pattern)?,term:term_to_binary(value)?) ->
+                Ok(Some(bindings)); _ -> Ok(None) end
+    end.
+
+/// 按字段顺序传递同一组变量绑定，遇到不匹配立即停止。
+bind_sequence(items: Vec<Heap<Term>>, value: Term, bindings: Map<atom,Binary>): Result<Option<Map<atom,Binary>>,String> ->
+    n = lists:length(clone(items)),
+    if n != (term:size(clone(value)) ?? 0) -> return Ok(None); end,
+    i:u64=0,
+    while i<n {
+        expected: Term = heap_unbox(clone(items[i]))?;
+        case term:at(clone(value),i)? of
+            Some(v) -> case bind_object(expected,v,clone(bindings))? of
+                Some(next) -> bindings=next;
+                None -> return Ok(None);
+            end;
+            None -> return Ok(None);
+        end;
+        i+=1;
+    }, Ok(Some(bindings)).

@@ -1,0 +1,370 @@
+﻿{
+    "source":  {
+                   "head":  "c74e9f21da38b84aef29b10f9b72c8b1bcf7447b",
+                   "changedInputs":  [
+                                         {
+                                             "path":  "Cargo.lock",
+                                             "sha256":  "5196B7BAD4F1E4036AA5E766DED7C38921EABE239A4C6EB5EE72D0B9585A2C77"
+                                         },
+                                         {
+                                             "path":  "src/celc-async-mir/src/owned_table_points.rs",
+                                             "sha256":  "D064E3313F3C8F3E0F1CBCF65B4C4EA283376959F1F630C47A1961FDA67B6050"
+                                         },
+                                         {
+                                             "path":  "src/celc-mir/src/codecs.rs",
+                                             "sha256":  "141A0587845E2F6FC8D12BC9C216A1691EE1B59FE15766B986E2912C2D266091"
+                                         },
+                                         {
+                                             "path":  "src/celc-mir/src/codecs/re.rs",
+                                             "sha256":  "2737415149168B9FB843D64A6EB6CFA42C1F8C99E4E81F9AED8AAC900BD1B06F"
+                                         },
+                                         {
+                                             "path":  "src/celc-mir/src/codecs/term_wire.rs",
+                                             "sha256":  "D46291612690D04AEC45D34924FD24DADF015C03E4FB7D5D18C579B74939C97D"
+                                         },
+                                         {
+                                             "path":  "src/celc-mir/src/codecs/zip.rs",
+                                             "sha256":  "08C6D031687557C01CBD73D503739710FA369D1EAC6561F43646A1A0C924A4F2"
+                                         },
+                                         {
+                                             "path":  "src/celc-mir/src/effect_summary.rs",
+                                             "sha256":  "5D60EA480926AD4133C3546863C4353D9B00FBC2575A8ECAEC9841F88438B71C"
+                                         },
+                                         {
+                                             "path":  "src/celc-mir/src/inline.rs",
+                                             "sha256":  "B8E2A07C5C3AD5F1F2BF2C0DC9B63A8F458CD189DE9942CA2943A3AB893D40DF"
+                                         },
+                                         {
+                                             "path":  "src/celc-mir/src/lib.rs",
+                                             "sha256":  "FD2BA92DDA38B6A5F5363B3C4DB1BC8900E27E297B0D2062693956C5753CD0ED"
+                                         },
+                                         {
+                                             "path":  "src/celc-mir/src/nested.rs",
+                                             "sha256":  "E5F17B6F77E686AEE7E06C53DEE09D05E1FEE7051D9834B1A324ADFC09CA8381"
+                                         },
+                                         {
+                                             "path":  "src/celc-mir/src/ordered_map.rs",
+                                             "sha256":  "5540FB50005B03F24C60CD93DC0AB87E0DB79A549345F0CFF1BF3F6512B1311D"
+                                         },
+                                         {
+                                             "path":  "src/celc-mir/src/owned_boundary.rs",
+                                             "sha256":  "1A24CE0911D228DFB4DDF51A1706030A38DF6791AECDA151FBF7FC1561944A56"
+                                         },
+                                         {
+                                             "path":  "src/celc-mir/src/sum_layout.rs",
+                                             "sha256":  "11D58DE1FBC1DE901427AF09D48E7D582D6EB4C8E72FE996CB5A8078B67C412D"
+                                         },
+                                         {
+                                             "path":  "src/celc-mir/src/value_wire.rs",
+                                             "sha256":  "2A4CC748600EED7800B4C51C68A31008F3AFA4C25ABDF358D897D892A32E12F0"
+                                         },
+                                         {
+                                             "path":  "src/celc-mir/tests/retained_map.rs",
+                                             "sha256":  "E7F09ADAD92CF80099072D32896011BABB4FBD0223F2E6B1BE460D8E0E8A0D61"
+                                         },
+                                         {
+                                             "path":  "src/celc-parser/src/runtime_primitives.rs",
+                                             "sha256":  "DE449EEB53D8D8471615F656C600A652C0733025E6949F5EDD8E31F29BEB6B50"
+                                         },
+                                         {
+                                             "path":  "src/cel-eval/Cargo.toml",
+                                             "sha256":  "DE439E1485D9CEFAA6D8F7B43E135CEC33854B8BEFB38B00502EA8E39FBD4761"
+                                         },
+                                         {
+                                             "path":  "src/cel-eval/examples/actor_scale_bench.rs",
+                                             "sha256":  "4D66E3C1CB8F424A41494F2DC86F78BF65D705F05747B4F73D1BD07A439AFE2C"
+                                         },
+                                         {
+                                             "path":  "src/cel-eval/src/asynchronous.rs",
+                                             "sha256":  "1DBD8F84356E7CB308C738CA5F772073A16D0B522877EDE704B135EE723763E2"
+                                         },
+                                         {
+                                             "path":  "src/cel-eval/src/cli.rs",
+                                             "sha256":  "7003F13D63BE691A4BFFBF08ECC2E0805B1BF1EC765AE3D655C5A8FFC70D80CB"
+                                         },
+                                         {
+                                             "path":  "src/cel-eval/src/code_server.rs",
+                                             "sha256":  "AF8FF88AFB6FE21DDCB73696FEA15AD699735BE29B78BA0B67D101D5B6447738"
+                                         },
+                                         {
+                                             "path":  "src/cel-eval/src/service_lifecycle_tests.rs",
+                                             "sha256":  "2F4BBD03FB12A99DD81107CEF6D3F0A512153CEEC36FD505C100236517131B32"
+                                         },
+                                         {
+                                             "path":  "src/cel-eval/src/shell.rs",
+                                             "sha256":  "05B4C53FDF996A814076BA0F3433BF998F9C7A6F6C50F752726ABB83612A50A2"
+                                         },
+                                         {
+                                             "path":  "src/cel-eval/src/shell_cli.rs",
+                                             "sha256":  "DFEA6BE37586BCD034A7CD25C3627111F71912CCAF1BAD460876934C23FA42A5"
+                                         },
+                                         {
+                                             "path":  "src/cel-eval/tests/term_wire.rs",
+                                             "sha256":  "CBD307D621A9890E7B0ED3D8D3F786656EC617D29BFEDAD220920BFD4400AB36"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/Cargo.toml",
+                                             "sha256":  "5376269FCBFFC969AC40D785F12721C04B5BCB3C7D3F899D8F40DD1E794A35BD"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/examples/t26a_timer_paths.rs",
+                                             "sha256":  "CB96D8C4A90CA6623B9CBB5DB4DD635C93AF92EB78D15BC342161ACA4CAB515F"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/async_actor.rs",
+                                             "sha256":  "8C6ED54D89CC7E3E28F7998E8C07ED89FE87C58962C1A4E8BC9084F7171AD84B"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/concurrent.rs",
+                                             "sha256":  "ADCA1A05C5F8F98CFD027562073626B713DF4561CFA1F96709D4B458D03A8D18"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/concurrent/observer_tests.rs",
+                                             "sha256":  "989B14ED5D48DDD827B83346BCA44518B30A41615DF48558A1D8FC491A2BE83F"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/concurrent/slot_dir.rs",
+                                             "sha256":  "DB6F8212501B802A56524F6C8F86B8292458DCE2AA85E0CB89DB74DD3675B2BA"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/concurrent/table.rs",
+                                             "sha256":  "284F90EFE01910834E4549B335CBD3C82C0CED472266366E565674517F2898CF"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/cranelift_jit.rs",
+                                             "sha256":  "7FFC379026F8012E7E41199717A334A6E5015A914EF47C6C4960B8FF4D4C7B7D"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/cranelift_jit/host_call.rs",
+                                             "sha256":  "64F7F8F77E24240FF626813AE351A8742BE790ED0CC05FFB171489D30D5B82E4"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/cranelift_jit/map.rs",
+                                             "sha256":  "2BBBB5FFFD49D7A4D34967EC89ABF10A42AA3359E7D3E4AD1A3967435B3D1E25"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/cranelift_jit/tests.rs",
+                                             "sha256":  "AD33DAF53BEBF5CFB51BC3C79B44C554782FC400B4C508DEA3D0B1C459557DCF"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/eval.rs",
+                                             "sha256":  "E497C65AABC20A05774961DC95BC8772E0D704FE0BBE9A1236F4FF1A2F74DF00"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/eval_bytecode.rs",
+                                             "sha256":  "8197124F656918630FFB575179CFCA5354EB732B56816FC7CFBC255174177396"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/eval_bytecode/records.rs",
+                                             "sha256":  "FA6D4F59C83A3A2D112ACAD04639C222C8093628FE2F3A24481B1283041B4D91"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/eval_compiled.rs",
+                                             "sha256":  "C04FA1A7146D2D9F2BA529EA2C28EA3291A1FFC4A93A88B128302688F6677E0B"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/lib.rs",
+                                             "sha256":  "70245B2868E3385AF3150D08B7CE72CFD0D20FB2EA4D23C8C78C615090F6D8BD"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/owned_async.rs",
+                                             "sha256":  "454CA24B36CF3BDF037AF8081D8A20F02FA194656336AD8EB018276D00D670C2"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/owned_async_control_tests.rs",
+                                             "sha256":  "D275CAFB4C7DF69439BCD876D0150D9DA846FCA648D66CC5E00E78502BF5E9E9"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/perf.rs",
+                                             "sha256":  "495885CDE36724CFDCEDDAA75827606F2A2B988A65B4F7C2C23D6846ADE63EB8"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/process_dict.rs",
+                                             "sha256":  "F8469381FF01625D6A38AC200351C0AD9C000DDE42FC023215DA5A6B1519E45C"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/remote_ref.rs",
+                                             "sha256":  "3F38F96D1C17D74468A1FF41F53D176207DFF2C34BAC72798C710C28E3810E2A"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/resumable_jit.rs",
+                                             "sha256":  "F6269C9210D4720335D5192CFEECE8F0E57565E327B33051E4C61613AFEF639A"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/resumable_jit/scalar.rs",
+                                             "sha256":  "BC8254B4D886FC4A31BFD24AC92EE8ACCF8A5F3C283DA5484C3C22A028B986AC"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/resumable_jit/scalar/transfer.rs",
+                                             "sha256":  "9FB6A7648E655D1E080235F2500AC4F55C75924A3BF1E0A2ECBFD40585C45E0B"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/resumable_values.rs",
+                                             "sha256":  "99F98CFA0717EDD7FE2CF6823DE8922110C7D154B6489138E3EB9B63FDF4064F"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/scheduled_actor.rs",
+                                             "sha256":  "42550E425B65996F87EAA0AD499894DD3DB84DDB9FC8B97DA55CE9163637EE23"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/shared_session.rs",
+                                             "sha256":  "402AAAE7E588088B38158E3A01D27A63BFB6B0DD283EA08889846D136D63A2FF"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/std_io.rs",
+                                             "sha256":  "64571B966F5884A602EF729F93B5711F7D669A24A9196A0AB0584679F2E361DB"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/std_io/protocols/http_fields.rs",
+                                             "sha256":  "86E9BD286FB052F58D272D4C761B55E99EC07AB378F7EF080AF206360C803C5D"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/std_io/protocols/http3.rs",
+                                             "sha256":  "2EEEA8B0DF5377FFB7665DABD926C99CDBAB72576065EF3E73FB9B9B14915540"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/std_io/protocols/ws.rs",
+                                             "sha256":  "6E5EA1CD937632CBF223C8346555A4DA25CEA16F0540F9DC8DEE91A524A7FED7"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/timing_wheel.rs",
+                                             "sha256":  "A3F800CE7A508B7C17792F64560FC35AFD4F4B71FDCB4578A3B26AF88EAD3352"
+                                         },
+                                         {
+                                             "path":  "src/cel-nested-vm/src/vm_actor_bridge.rs",
+                                             "sha256":  "3936C62655F41968B134A4F754320FD4C0C04E2AE43A5E025E4FE7090224BC6B"
+                                         },
+                                         {
+                                             "path":  "src/cel-scheduler/src/lib.rs",
+                                             "sha256":  "E8BE4794053EABCCDC7A9E961A22EAD33A1CAF81575B0331741087968EEE9A31"
+                                         },
+                                         {
+                                             "path":  "src/cel-table/src/bag.rs",
+                                             "sha256":  "777BC33598792445B35C8195F6E8F0FB71D2BC79804C26C5EA26BF4945F9F0EB"
+                                         },
+                                         {
+                                             "path":  "src/cel-table/src/cache.rs",
+                                             "sha256":  "8BA6C0AD9417FE0E5FB8BF9DDE7FA9E51EFF86B99CEF56D744A3CBEF9E42FC5C"
+                                         },
+                                         {
+                                             "path":  "src/cel-table/src/fast_hash.rs",
+                                             "sha256":  "4EC866439417792920A9041675770B4CB2BAD84EB40F58DDD5A52C89AFF7D99A"
+                                         },
+                                         {
+                                             "path":  "src/cel-table/src/lib.rs",
+                                             "sha256":  "340FA5EED2158C52E8DFC405624614AEA148E9AEE4A501530E4415D8C4ED9641"
+                                         },
+                                         {
+                                             "path":  "src/cel-table/src/ordered_set.rs",
+                                             "sha256":  "ED9042A1AF57BD3184EAB0D705D1816673D4E1A85B913539C33A453D7D5C3B65"
+                                         },
+                                         {
+                                             "path":  "src/cel-table/src/small_bytes.rs",
+                                             "sha256":  "484988468C8C9F0B5B5C84DC3BD7058BCEE1A77F9443CB57073B5D1A386D6B74"
+                                         },
+                                         {
+                                             "path":  "src/cel-table/src/snapshots.rs",
+                                             "sha256":  "13214CCF3237166738074885FEE42728DDA9385F4F830D34B7BEED5D690B83E3"
+                                         },
+                                         {
+                                             "path":  "src/cel-table/src/zset.rs",
+                                             "sha256":  "52EE87A3B4E7CAA74B89787164FD36D3975451927841FD5A201B2AC3F5337A24"
+                                         },
+                                         {
+                                             "path":  "src/cel-table/tests/quota_pressure.rs",
+                                             "sha256":  "72745223D5D0741B80EEF32D2940383081BA07D0A3927476A2ACBD952D4E77A7"
+                                         },
+                                         {
+                                             "path":  "src/cel-table/tests/short_key_allocations.rs",
+                                             "sha256":  "4997733DC2F941A8D37AEEA828416BAD2F49E1EC20151DF8B8583DB7A92D0D12"
+                                         },
+                                         {
+                                             "path":  "src/cel-timer/examples/t25_timer_memory.rs",
+                                             "sha256":  "C46C7B1ECF0DCDF66966EAFAC1C123EDA339E5FB584852B3D76D049C04F6F3D0"
+                                         },
+                                         {
+                                             "path":  "src/cel-timer/src/lib.rs",
+                                             "sha256":  "8675453C674897D0F80D172AEDC7066E37C419782A1FF67BC5620FF0EF8D642A"
+                                         },
+                                         {
+                                             "path":  "src/cel-timer/src/wheel.rs",
+                                             "sha256":  "213927A140338EC0253FF563A7BD4F729EFF80DDDB8D2C5FC3C600A93EF80414"
+                                         },
+                                         {
+                                             "path":  "src/cel-timer/tests/deadline_order.rs",
+                                             "sha256":  "2A31767DE358295EC73342764D2DD0AF735A4B75A2CC4A5962547D54FE763F85"
+                                         },
+                                         {
+                                             "path":  "src/cel-value-runtime/src/heap_fast.rs",
+                                             "sha256":  "B7F8674FD7BC0A7B521D3217859CAB9FE83F4E1079795904AA9C06EA39DA4AF6"
+                                         },
+                                         {
+                                             "path":  "src/cel-value-runtime/src/lib.rs",
+                                             "sha256":  "D97F47962DCE68D0B400493DB814498EAE4123FA62ECC238AF0D8A9E3BE98EC8"
+                                         },
+                                         {
+                                             "path":  "src/cel-value-runtime/src/native.rs",
+                                             "sha256":  "39FFBDAB106F0B1E45ED8C6FFCF68E9BE1EFE3AA89111A0CB68100CF9334592A"
+                                         },
+                                         {
+                                             "path":  "stdlib/std/queue.cer",
+                                             "sha256":  "3E596668FF6779B873796CAA1199F39F6B55B701B8DF366B9E5F35D30EDE87D7"
+                                         },
+                                         {
+                                             "path":  "tests/performance/measure/register-baseline.ps1",
+                                             "sha256":  "508FD5149661915F1F8D3178CAAA67B610FE52C538BB1BC55CB999963C48434E"
+                                         },
+                                         {
+                                             "path":  "tests/performance/measure/run-paired.ps1",
+                                             "sha256":  "2A12061FA5D14E7C065D8E2718AA54AF0E7457ADCEADEC37312C7F91FA99106C"
+                                         },
+                                         {
+                                             "path":  "tests/performance/measure/src/snapshot_probe.cer",
+                                             "sha256":  "2D7CC362C44AE98B51ADD51E12B490C4B81DACDCB5926A9E541B5729CE29DFC4"
+                                         }
+                                     ]
+               },
+    "build":  [
+                  "build",
+                  "--locked",
+                  "--release",
+                  "--bin",
+                  "cel"
+              ],
+    "celSha256":  "5AA8A269497BF359DC05713164ACC6C1F6761D6DCCFD5B060DC42503749ABA91",
+    "rustc":  [
+                  "rustc 1.100.1 (20ddd0171 2026-11-25)",
+                  "binary: rustc",
+                  "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
+                  "commit-date: 2026-11-25",
+                  "host: x86_64-pc-windows-msvc",
+                  "release: 1.100.1",
+                  "LLVM version: 23.1.5"
+              ],
+    "cargo":  "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "rustflags":  null,
+    "encodedRustflags":  null,
+    "os":  "Microsoft Windows 10.0.22631 ",
+    "cpu":  "AMD Ryzen 9 7950X 16-Core Processor",
+    "logicalProcessorsAvailable":  32,
+    "parentAffinityMask":  4294967295,
+    "requestedCpuMask":  0,
+    "otp":  "Erlang/OTP 29 [erts-17.0] [source] [64-bit] [smp:2:2] [ds:2:2:10] [async-threads:1] [jit:ns]",
+    "schedulers":  2,
+    "sizes":  [
+                  64
+              ],
+    "cases":  [
+                  "list"
+              ],
+    "trials":  6,
+    "batches":  24,
+    "warmups":  4,
+    "fuel":  20000000000,
+    "mirInline":  "0",
+    "experimentalActorNativeJit":  false,
+    "observability":  1,
+    "metric":  "sum of phase wall_ns / (size * batches) per trial, then median and range",
+    "status":  "complete",
+    "phasesSha256":  "7961C675344C5ABDA15F6DA336B5F35A33465FD5130F246CEDDD91D518AF9B6C"
+}

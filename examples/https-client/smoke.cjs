@@ -4,7 +4,7 @@
 const fs = require('fs'), path = require('path'), net = require('net'), tls = require('tls'), assert = require('assert'), { spawn } = require('child_process');
 const root = path.resolve(__dirname, '../..'), work = path.resolve(process.argv[2] || path.join(root, 'target', 'https-client-' + Date.now()));
 fs.mkdirSync(work, { recursive: true });
-const binary = path.join(root, 'target/debug/ucell.exe'), configPath = path.join(root, 'examples/http-service/service.conf');
+const binary = path.join(root, 'target/debug/cel.exe'), configPath = path.join(root, 'examples/http-service/service.conf');
 const port = 4050, caPem = fs.readFileSync(path.join(root, 'examples/http-service/tls/ca.pem'));
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 let server = null, original = null;
@@ -72,7 +72,7 @@ async function main() {
   fs.writeFileSync(path.join(work, 'client.stdout.log'), client.stdout);
   fs.writeFileSync(path.join(work, 'client.stderr.log'), client.stderr);
   assert.equal(client.code, 0, 'the client must exit cleanly: ' + client.stderr + client.stdout);
-  for (const expected of ['ucell http service', '{"ok":true}', 'certificate mismatch rejected']) {
+  for (const expected of ['cel http service', '{"ok":true}', 'certificate mismatch rejected']) {
     assert.ok(client.stdout.includes(expected), 'client output is missing ' + JSON.stringify(expected) + ': ' + client.stdout);
   }
 

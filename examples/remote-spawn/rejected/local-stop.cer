@@ -1,5 +1,4 @@
-actor Worker { Ping()->bool { return true; } }
-main()->Result<bool,String> {
-    worker=spawn(Worker);
-    return remote_stop(worker,Worker);
-}
+actor Worker { Ping(): bool -> true. }
+main(): Result<bool,String> ->
+    worker=spawn(Worker),
+    remote_stop(worker,Worker).

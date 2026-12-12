@@ -1,0 +1,62 @@
+﻿[
+    {
+        "switch":  "CEL_CLONE_ELISION",
+        "case":  "vector",
+        "size":  256,
+        "offMedian":  882.71,
+        "onMedian":  884.28,
+        "pairedOnOverOff":  0.9993,
+        "pairedMin":  0.9537,
+        "pairedMax":  1.0125,
+        "offFuel":  3054580,
+        "onFuel":  3033895
+    },
+    {
+        "switch":  "CEL_CLONE_ELISION",
+        "case":  "map",
+        "size":  256,
+        "offMedian":  1621.79,
+        "onMedian":  1617.58,
+        "pairedOnOverOff":  1.0041,
+        "pairedMin":  0.9639,
+        "pairedMax":  1.1073,
+        "offFuel":  35667356,
+        "onFuel":  35646671
+    },
+    {
+        "switch":  "CEL_CLONE_ELISION",
+        "case":  "set",
+        "size":  256,
+        "offMedian":  3091.34,
+        "onMedian":  3062.61,
+        "pairedOnOverOff":  0.9851,
+        "pairedMin":  0.9048,
+        "pairedMax":  1.026,
+        "offFuel":  42372969,
+        "onFuel":  42342084
+    },
+    {
+        "switch":  "CEL_CLONE_ELISION",
+        "case":  "queue",
+        "size":  256,
+        "offMedian":  5471.47,
+        "onMedian":  5396.13,
+        "pairedOnOverOff":  0.9856,
+        "pairedMin":  0.9063,
+        "pairedMax":  0.9974,
+        "offFuel":  44358281,
+        "onFuel":  44312528
+    },
+    {
+        "switch":  "CEL_CLONE_ELISION",
+        "case":  "stack",
+        "size":  256,
+        "offMedian":  1876.63,
+        "onMedian":  1910.34,
+        "pairedOnOverOff":  1.0099,
+        "pairedMin":  0.9955,
+        "pairedMax":  1.0238,
+        "offFuel":  13953567,
+        "onFuel":  13938464
+    }
+]

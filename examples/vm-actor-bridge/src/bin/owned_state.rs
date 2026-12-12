@@ -2,16 +2,16 @@
 //! Development source only; this binary is not run during this batch.
 use std::sync::Arc;
 use std::time::Duration;
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::actor::ActorPlan;
-use ucell_nested_vm::vm_actor_cooperative::CooperativeVmActor;
-use ucell_runtime::Vm;
-use ucell_schema::Value as WireValue;
-use ucellc_actor::nested_contract::decode_typed;
-use ucellc_mir::sum_layout::Value;
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::actor::ActorPlan;
+use cel_nested_vm::vm_actor_cooperative::CooperativeVmActor;
+use cel_runtime::Vm;
+use cel_schema::Value as WireValue;
+use celc_actor::nested_contract::decode_typed;
+use celc_mir::sum_layout::Value;
 
 fn main(){
- let ast=ucellc_parser::parse(include_str!("../../../actor-owned/handlers.cer"))
+ let ast=celc_parser::parse(include_str!("../../../actor-owned/handlers.cer"))
   .expect("Owned Actor source");
  let plan=Arc::new(ActorPlan::compile_vm(&ast,"Library",1).expect("Owned Actor VM plan"));
  let image=Arc::new(CodeImage::new(1,[71;32],1,()));

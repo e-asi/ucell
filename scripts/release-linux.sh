@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build and package the ucell Linux release archive (.tar.gz + .sha256).
+# Build and package the cel Linux release archive (.tar.gz + .sha256).
 #
 # Prerequisites (Linux build host):
 #   1. Rust toolchain (rustup) with target (default: x86_64-unknown-linux-gnu)
 #   2. C compiler & linker: gcc or clang, plus libc dev headers (build-essential / gcc)
 #   3. Standard archive/hash utilities: tar, gzip, sha256sum (or shasum)
-#   4. Optional: clang in PATH (only needed if validating `ucell build` native AOT)
+#   4. Optional: clang in PATH (only needed if validating `cel build` native AOT)
 #
 # Usage:
 #   ./scripts/release-linux.sh
@@ -106,7 +106,7 @@ esac
 
 mkdir -p "$OUT_DIR"
 OUT_ABS="$(cd "$OUT_DIR" && pwd)"
-PACKAGE_NAME="ucell-${VERSION}-linux-${ARCH_LABEL}"
+PACKAGE_NAME="cel-${VERSION}-linux-${ARCH_LABEL}"
 STAGING="${OUT_ABS}/${PACKAGE_NAME}"
 ARCHIVE="${OUT_ABS}/${PACKAGE_NAME}.tar.gz"
 CHECKSUM="${ARCHIVE}.sha256"
@@ -124,7 +124,7 @@ else
 fi
 
 echo "==> Building ${PACKAGE_NAME} (${TARGET_TRIPLE})..."
-CARGO_ARGS=(build -p ucell -p ucell-noded -p ucell-value-runtime --release --target "$TARGET_TRIPLE" --locked --target-dir "$BUILD_DIR")
+CARGO_ARGS=(build -p cel -p cel-noded -p cel-value-runtime --release --target "$TARGET_TRIPLE" --locked --target-dir "$BUILD_DIR")
 if [[ "$OFFLINE" -eq 1 ]]; then
   CARGO_ARGS+=(--offline)
 fi
@@ -133,7 +133,7 @@ cargo "${CARGO_ARGS[@]}"
 RELEASE_DIR="${BUILD_DIR}/${TARGET_TRIPLE}/release"
 mkdir -p "${STAGING}/lib" "${STAGING}/stdlib/std" "${STAGING}/examples/http-service"
 
-for bin in ucell ucell-noded; do
+for bin in cel cel-noded; do
   src_bin="${RELEASE_DIR}/${bin}"
   cp "$src_bin" "${STAGING}/${bin}"
   chmod +x "${STAGING}/${bin}"
@@ -147,25 +147,25 @@ for bin in ucell ucell-noded; do
   fi
 done
 
-cp "${RELEASE_DIR}/libucell_value_runtime.a" "${STAGING}/lib/libucell_value_runtime.a"
+cp "${RELEASE_DIR}/libcel_value_runtime.a" "${STAGING}/lib/libcel_value_runtime.a"
 cp stdlib/std/*.cer "${STAGING}/stdlib/std/"
 cp stdlib/README.md "${STAGING}/stdlib/README.md"
 cp examples/http-service/main.cer examples/http-service/service.conf "${STAGING}/examples/http-service/"
-cp docs/release/发布打包指南.md "${STAGING}/README.md"
+cp docs/deployment/发布打包指南.md "${STAGING}/README.md"
 
 if [[ "$SKIP_TESTS" -eq 0 ]]; then
-  echo "==> Running stdlib smoke tests with packaged ucell..."
-  "${STAGING}/ucell" test tests/stdlib
+  echo "==> Running stdlib smoke tests with packaged cel..."
+  "${STAGING}/cel" test tests/stdlib
 fi
 
 # Generate THIRD-PARTY-NOTICES.txt (dependency inventory)
 {
-  echo "ucell Linux release (${PACKAGE_NAME})"
+  echo "cel Linux release (${PACKAGE_NAME})"
   echo ""
-  echo "ucell workspace Cargo license declaration: MIT OR Apache-2.0"
+  echo "cel workspace Cargo license declaration: MIT OR Apache-2.0"
   echo ""
   echo "Cargo dependencies resolved for ${TARGET_TRIPLE}:"
-  TREE_ARGS=(tree -p ucell -p ucell-noded -p ucell-value-runtime --target "$TARGET_TRIPLE" --edges normal,build --prefix none --format '{p}  ({l})' --locked)
+  TREE_ARGS=(tree -p cel -p cel-noded -p cel-value-runtime --target "$TARGET_TRIPLE" --edges normal,build --prefix none --format '{p}  ({l})' --locked)
   if [[ "$OFFLINE" -eq 1 ]]; then TREE_ARGS+=(--offline); fi
   cargo "${TREE_ARGS[@]}" | sort -u
 } > "${STAGING}/THIRD-PARTY-NOTICES.txt"

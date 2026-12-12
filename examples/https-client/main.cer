@@ -5,16 +5,15 @@
 // String building and JSON field access live in synchronous helpers: the async
 // profile only allows those operations in ordinary functions.
 
-build_request(server_name: String, target: String) -> Binary {
-    text: String = "GET ";
-    text = str_concat(text, target);
-    text = str_concat(text, " HTTP/1.1\r\nHost: ");
-    text = str_concat(text, server_name);
-    text = str_concat(text, "\r\nConnection: close\r\n\r\n");
-    return std::text::encode_utf8(text);
-}
+build_request(server_name: String, target: String): Binary ->
+    text: String = "GET ",
+    text = str_concat(text, target),
+    text = str_concat(text, " HTTP/1.1\r\nHost: "),
+    text = str_concat(text, server_name),
+    text = str_concat(text, "\r\nConnection: close\r\n\r\n"),
+    std::text::encode_utf8(text).
 
-status_of(response: Json) -> u64 {
+status_of(response: Json): u64 ->
     case std::json::get(response, "status") of
         Some(value) -> begin
             case std::json::as_u64(value) of
@@ -23,10 +22,9 @@ status_of(response: Json) -> u64 {
             end
         end;
         None -> return 0;
-    end
-}
+    end.
 
-length_of(response: Json) -> u64 {
+length_of(response: Json): u64 ->
     case std::json::get(response, "content_length") of
         Some(value) -> begin
             case std::json::as_u64(value) of
@@ -35,27 +33,26 @@ length_of(response: Json) -> u64 {
             end
         end;
         None -> return 0;
-    end
-}
+    end.
 
 // One request on one TLS connection, closed once the response is complete.
-fetch(address: String, server_name: String, ca_path: String, target: String) -> Result<String,String> {
-    ca: String = "";
+fetch(address: String, server_name: String, ca_path: String, target: String): Result<String,String> ->
+    ca: String = "",
     case std::fs::read_text(ca_path, 65536) of
         Ok(value) -> ca = value;
         Err(error) -> return Err(error);
-    end
-    payload: Binary = build_request(str_clone(server_name), target);
-    socket: u64 = 0;
+    end,
+    payload: Binary = build_request(str_clone(server_name), target),
+    socket: u64 = 0,
     case std::net::tls_connect_with_ca(address, server_name, ca) of
         Ok(value) -> socket = value;
         Err(error) -> return Err(error);
-    end
+    end,
     case std::net::tcp_write(socket, payload) of
         Ok(written) -> begin end;
         Err(error) -> return Err(error);
-    end
-    head: Binary = <<>>;
+    end,
+    head: Binary = <<>>,
     case std::net::tcp_read_until(socket, <<13, 10, 13, 10>>, 16384) of
         Ok(value) -> begin
             case value of
@@ -64,59 +61,57 @@ fetch(address: String, server_name: String, ca_path: String, target: String) -> 
             end
         end;
         Err(error) -> return Err(error);
-    end
-    response: Json = std::json::null();
+    end,
+    response: Json = std::json::null(),
     case std::http::parse_response_head(head) of
         Ok(value) -> response = value;
         Err(error) -> return Err(error);
-    end
-    status: u64 = status_of(clone(response));
+    end,
+    status: u64 = status_of(clone(response)),
     if status != 200  -> 
         std::net::tcp_close(socket),
         return Err("unexpected status");
-     end
-    length: u64 = length_of(response);
-    body: Binary = <<>>;
+     end,
+    length: u64 = length_of(response),
+    body: Binary = <<>>,
     if length > 0  -> begin
         case std::net::tcp_read_exact(socket, length) of
             Ok(value) -> body = value;
             Err(error) -> return Err(error);
         end
-     end end
-    std::net::tcp_close(socket);
-    return std::text::decode_utf8(body);
-}
+     end end,
+    std::net::tcp_close(socket),
+    std::text::decode_utf8(body).
 
-main() -> Result<u64,String> {
-    ca_path: String = "examples/http-service/tls/ca.pem";
-    first: String = "";
+main(): Result<u64,String> ->
+    ca_path: String = "examples/http-service/tls/ca.pem",
+    first: String = "",
     case fetch("127.0.0.1:4050", "localhost", str_clone(ca_path), "/") of
         Ok(value) -> first = value;
         Err(error) -> return Err(error);
-    end
-    print(first);
-    if not str_eq(first, "ucell http service\n")  -> 
+    end,
+    print(first),
+    if not str_eq(first, "cel http service\n")  -> 
         return Err("root body did not match the served text");
-     end
-    second: String = "";
+     end,
+    second: String = "",
     case fetch("127.0.0.1:4050", "localhost", str_clone(ca_path), "/health") of
         Ok(value) -> second = value;
         Err(error) -> return Err(error);
-    end
-    print(second);
+    end,
+    print(second),
     if not str_eq(second, "{\"ok\":true}\n")  -> 
         return Err("health body did not match the served text");
-     end
+     end,
     // A name the certificate was not issued for must be rejected. That is what
     // proves the two successful requests above were genuinely verified.
-    rejected: bool = false;
+    rejected: bool = false,
     case fetch("127.0.0.1:4050", "not-the-owner.test", str_clone(ca_path), "/") of
         Ok(value) -> begin end;
         Err(error) -> rejected = true
-    end
+    end,
     if not rejected  -> 
         return Err("a certificate for another name was accepted");
-     end
-    print("certificate mismatch rejected");
-    return Ok(0);
-}
+     end,
+    print("certificate mismatch rejected"),
+    Ok(0).

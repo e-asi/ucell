@@ -1,34 +1,30 @@
 actor Counter {
     state { total:u64=0 }
-    Add(value:u64) {
-        state.total+=value;
-        print("add;");
-    }
-    Get()->u64 { return state.total; }
-    Slow(value:u64)->u64 {
-        std::time::sleep_ms(1);
-        state.total+=value;
-        return state.total;
-    }
+    Add(value:u64) ->
+        state.total+=value,
+        print("add;").
+    Get(): u64 -> state.total.
+    Slow(value:u64): u64 ->
+        std::time::sleep_ms(1),
+        state.total+=value,
+        state.total.
 }
 actor Forward {
     state {}
-    Read(target:ActorRef<Counter>)->u64 {
-        result:u64=call(target,Counter::Get());
-        return result;
-    }
+    Read(target:ActorRef<Counter>): u64 ->
+        result:u64=call(target,Counter::Get()),
+        result.
 }
-scenario()->u64 {
-    counter:ActorRef<Counter>=spawn(Counter);
-    send(counter,Counter::Add(5));
-    forwarder:ActorRef<Forward>=spawn(Forward);
-    count:u64=call(counter,Counter::Slow(2));
-    result:u64=call(forwarder,Forward::Read(counter));
-    print_u64(count);
-    return result;
-}
+scenario(): u64 ->
+    counter:ActorRef<Counter>=spawn(Counter),
+    send(counter,Counter::Add(5)),
+    forwarder:ActorRef<Forward>=spawn(Forward),
+    count:u64=call(counter,Counter::Slow(2)),
+    result:u64=call(forwarder,Forward::Read(counter)),
+    print_u64(count),
+    result.
 actor Launcher {
     state {}
-    Run()->u64 { return scenario(); }
+    Run(): u64 -> scenario().
 }
-main()->u64 { return scenario(); }
+main(): u64 -> scenario().

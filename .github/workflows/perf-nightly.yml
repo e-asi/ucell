@@ -1,0 +1,85 @@
+name: Nightly performance & regression gate
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  perf-nightly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y erlang-base erlang-dev clang
+      - name: Run regression gate and archive self-tests
+        run: |
+          node --test tests/performance/regression-gate.test.cjs tests/performance/compare.test.cjs
+          node tests/performance/handler-jit/analyze.mjs --json > /dev/null
+      - name: Build release benchmarks
+        run: |
+          cargo build --release --locked -p cel-eval \
+            --example shell_session_bench \
+            --example ets_random_concurrency_bench \
+            --example actor_overload_timer_bench \
+            --example service_soak_upgrade_observer_bench
+      - name: Restore previous nightly performance baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: target/perf-runs/baseline
+          key: perf-nightly-baseline-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            perf-nightly-baseline-${{ github.ref_name }}-
+            perf-nightly-baseline-
+      - name: Run formal shell, ETS, overload, and service soak benchmarks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/perf-nightly
+          target/release/examples/shell_session_bench | tee target/perf-nightly/shell-session.jsonl
+          target/release/examples/ets_random_concurrency_bench | tee target/perf-nightly/ets-random-concurrency.jsonl
+          target/release/examples/actor_overload_timer_bench | tee target/perf-nightly/actor-overload-timer.jsonl
+          target/release/examples/service_soak_upgrade_observer_bench | tee target/perf-nightly/service-soak-upgrade.jsonl
+          node -e "
+            const fs = require('node:fs');
+            const { writeCompareArtifacts } = require('./tests/performance/metrics-bridge.cjs');
+            const manifest = { selected: ['shell', 'ets', 'actors', 'service'], options: { quick: false }, runs: [], failed: [] };
+            writeCompareArtifacts('target/perf-nightly', manifest, { updateLatest: true });
+            const metrics = JSON.parse(fs.readFileSync('target/perf-nightly/metrics.json', 'utf8'));
+            const keys = Object.keys(metrics);
+            const suites = new Set(Object.values(metrics).map(m => m && m.suite));
+            const required = ['shell', 'ets', 'actors', 'service'];
+            const missing = required.filter(s => !suites.has(s));
+            if (keys.length === 0 || missing.length > 0 || manifest.failed.length > 0) {
+              console.error('perf-nightly validation failed:', { metricCount: keys.length, missingSuites: missing, failed: manifest.failed });
+              process.exit(1);
+            }
+          "
+          if [ -f target/perf-runs/baseline/metrics.json ]; then
+            node tests/performance/compare.cjs target/perf-runs/baseline target/perf-nightly --fail-on-regression
+          fi
+          mkdir -p target/perf-runs/baseline
+          cp target/perf-nightly/metrics.json target/perf-runs/baseline/metrics.json
+      - name: Save updated nightly performance baseline
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: target/perf-runs/baseline
+          key: perf-nightly-baseline-${{ github.ref_name }}-${{ github.run_id }}
+      - name: Upload nightly metrics artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-nightly-metrics
+          path: target/perf-nightly/
+          if-no-files-found: ignore

@@ -1,25 +1,22 @@
 struct Row { text: String }
 
-project(row: Row) -> String { return row.text; }
+project(row: Row): String -> row.text.
 
-make_row(text: String) -> Result<Row, String> {
-    if len(text) == 0 -> return Err(text); end
-    return Ok(Row { text: text });
-}
+make_row(text: String): Result<Row, String> ->
+    if len(text) == 0 -> return Err(text); end,
+    Ok(Row { text: text }).
 
-read_twice(text: String) -> Result<String, String> {
-    row: Row = make_row(text)?;
-    return Ok(str_concat(project(clone(row)), project(row)));
-}
+read_twice(text: String): Result<String, String> ->
+    row: Row = make_row(text)?,
+    Ok(str_concat(project(clone(row)), project(row))).
 
-forward(text: String) -> Result<String, String> { return read_twice(text); }
+forward(text: String): Result<String, String> -> read_twice(text).
 
-main() -> i64 {
-    text = str_concat("a", "b");
-    result = forward(clone(text));
-    text = str_concat(text, "!");
-    return case result of
+main(): i64 ->
+    text = str_concat("a", "b"),
+    result = forward(clone(text)),
+    text = str_concat(text, "!"),
+    case result of
         Ok(value) -> if value == "abab" andalso text == "ab!" -> 0; _ -> 1 end;
         Err(_) -> 2
-    end;
-}
+    end.

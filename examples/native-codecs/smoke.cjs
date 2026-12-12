@@ -2,8 +2,8 @@
 const fs=require('fs'),path=require('path'),assert=require('assert'),{spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target/native-codecs-smoke'));
 fs.mkdirSync(work,{recursive:true});
-const compiler=path.join(root,'target/debug/ucellc'+(process.platform==='win32'?'.exe':''));
-const runner=path.join(root,'target/debug/ucell'+(process.platform==='win32'?'.exe':''));
+const compiler=path.join(root,'target/debug/celc'+(process.platform==='win32'?'.exe':''));
+const runner=path.join(root,'target/debug/cel'+(process.platform==='win32'?'.exe':''));
 function run(name,exe,args,status=0){
  const result=spawnSync(exe,args,{cwd:root,encoding:'utf8',windowsHide:true,timeout:60000});
  fs.writeFileSync(path.join(work,name+'.stdout.log'),result.stdout||'');
@@ -21,7 +21,7 @@ const projectText=run('native-project',project,[]);
 assert(projectText.includes('"number":18446744073709551615'));
 assert.deepStrictEqual(JSON.parse(projectText),{number:18446744073709551615,text:'你好'});
 const resultCase=path.join(work,'error.cer'),errorExe=path.join(work,'error'+(process.platform==='win32'?'.exe':''));
-fs.writeFileSync(resultCase,'fn main()->Result<Json,String>{return std::json::parse("{");}');
+fs.writeFileSync(resultCase,'main(): Result<Json,String> -> std::json::parse("{").');
 run('build-error',compiler,['build',resultCase,errorExe]);run('native-error',errorExe,[],1);
 const summary={all21NativeIntrinsics:true,managedParity:true,multiFileNative:true,ownedResultExitShim:true,malformedJsonExitCode:1,fullTests:false,benchmarks:false};
 fs.writeFileSync(path.join(work,'summary.json'),JSON.stringify(summary,null,2)+'\n');console.log(JSON.stringify(summary));

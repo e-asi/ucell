@@ -1,18 +1,17 @@
-trait Extract{type Item;extract(value:Self)->Self::Item;}
-trait Check{check(value:Self)->bool;}
+trait Extract{type Item;extract(value:Self): Self::Item;}
+trait Check{check(value:Self): bool;}
 trait Left:Extract<Item=u64>{}
 trait Right:Extract+Check{}
 trait Service:Left+Right where Self::Item:Integer{
-    checked(value:Self)->Self::Item{
-        assert(Service::check(clone(value)));
-        return Service::extract(value);
-    }
+    checked(value:Self): Self::Item ->
+        assert(Service::check(clone(value))),
+        Service::extract(value).
 }
 struct Pair{left:u64,right:u64}
-impl Extract for Pair{type Item=u64;extract(value:Self)->Self::Item{return value.left+value.right;}}
-impl Check for Pair{check(value:Self)->bool{return value.left<100 andalso value.right<100;}}
+impl Extract for Pair{type Item=u64;extract(value:Self): Self::Item -> value.left+value.right.}
+impl Check for Pair{check(value:Self): bool -> value.left<100 andalso value.right<100.}
 impl Left for Pair{}
 impl Right for Pair{}
 impl Service for Pair{}
-checked<T:Service>(value:T)->T::Item{return Service::checked(value);}
-main()->u64{assert(checked(Pair{left:7,right:8})==15);return 0;}
+checked<T:Service>(value:T): T::Item -> Service::checked(value).
+main(): u64 -> assert(checked(Pair{left:7,right:8})==15), 0.

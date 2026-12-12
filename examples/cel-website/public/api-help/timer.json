@@ -1,0 +1,145 @@
+{
+  "timer:sleep/1": {
+    "description": {
+      "zh": "挂起当前任务/Actor 至少 `ms` 毫秒（不阻塞调度器线程），对应 Erlang `timer:sleep/1`。",
+      "en": "Suspend the current task or actor for at least ms milliseconds. Other ready work can use the scheduler thread."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    started = time:monotonic_ms(),\n    timer:sleep(5),\n    timer:elapsed_ms(started).\n",
+      "previousDefault": "1tp01fx",
+      "execution": "online"
+    }
+  },
+  "timer:seconds/1": {
+    "description": {
+      "zh": "将秒换算为毫秒，对应 Erlang `timer:seconds/1`。",
+      "en": "Convert seconds to milliseconds."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    timer:seconds(2).\n",
+      "previousDefault": "20vsyh",
+      "execution": "online"
+    }
+  },
+  "timer:minutes/1": {
+    "description": {
+      "zh": "将分钟换算为毫秒，对应 Erlang `timer:minutes/1`。",
+      "en": "Convert minutes to milliseconds."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    timer:minutes(2).\n",
+      "previousDefault": "b0aqd1",
+      "execution": "online"
+    }
+  },
+  "timer:hours/1": {
+    "description": {
+      "zh": "将小时换算为毫秒，对应 Erlang `timer:hours/1`。",
+      "en": "Convert hours to milliseconds."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    timer:hours(2).\n",
+      "previousDefault": "xmtjnz",
+      "execution": "online"
+    }
+  },
+  "timer:hms/3": {
+    "description": {
+      "zh": "将 `{时, 分, 秒}` 换算为毫秒，对应 Erlang `timer:hms/3`。",
+      "en": "Convert hours, minutes and seconds to a total in milliseconds."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    timer:hms(1, 2, 3).\n",
+      "previousDefault": "rrsoa8",
+      "execution": "online"
+    }
+  },
+  "timer:monotonic_ms/0": {
+    "description": {
+      "zh": "读取单调递增毫秒时钟。",
+      "en": "Read the monotonic clock in milliseconds for elapsed time and deadlines."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    timer:monotonic_ms().\n",
+      "previousDefault": "1hf4dux",
+      "execution": "online"
+    }
+  },
+  "timer:monotonic_us/0": {
+    "description": {
+      "zh": "读取单调递增微秒时钟。",
+      "en": "Read the process-context monotonic clock in microseconds for interval measurements."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    timer:monotonic_us().\n",
+      "previousDefault": "167gx3l",
+      "execution": "online"
+    }
+  },
+  "timer:unix_ms/0": {
+    "description": {
+      "zh": "读取 Unix 纪元毫秒时间戳。",
+      "en": "Read signed milliseconds since the Unix epoch. A wall-clock adjustment can move this value backward."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    timer:unix_ms().\n",
+      "previousDefault": "7i3qw1",
+      "execution": "online"
+    }
+  },
+  "timer:elapsed_ms/1": {
+    "description": {
+      "zh": "计算自 `start_ms` 以来经过的毫秒数。",
+      "en": "Return the milliseconds elapsed since the supplied monotonic start time."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    timer:elapsed_ms(time:monotonic_ms()).\n",
+      "previousDefault": "62c67c",
+      "execution": "online"
+    }
+  },
+  "timer:elapsed_us/1": {
+    "description": {
+      "zh": "计算自 `start_us` 以来经过的微秒数。",
+      "en": "Return the microseconds elapsed since the supplied monotonic start time."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    timer:elapsed_us(time:monotonic_us()).\n",
+      "previousDefault": "ju03s",
+      "execution": "online"
+    }
+  },
+  "timer:deadline_ms/1": {
+    "description": {
+      "zh": "计算从当前时刻起 `timeout_ms` 毫秒后的单调截止时间戳。",
+      "en": "Return a monotonic deadline timeout_ms milliseconds from now."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    timer:deadline_ms(100).\n",
+      "previousDefault": "1l3hidi",
+      "execution": "online"
+    }
+  },
+  "timer:remaining_ms/1": {
+    "description": {
+      "zh": "计算距离单调截止时间 `deadline` 的剩余毫秒数（已过期返回 0）。",
+      "en": "Return milliseconds left before the monotonic deadline, or zero once expired."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    timer:remaining_ms(timer:deadline_ms(100)).\n",
+      "previousDefault": "1qpvr8h",
+      "execution": "online"
+    }
+  },
+  "timer:is_expired/1": {
+    "description": {
+      "zh": "判断单调截止时间 `deadline` 是否已过期。",
+      "en": "Test whether the supplied monotonic deadline in milliseconds has been reached."
+    },
+    "example": {
+      "source": "main(): bool ->\n    timer:is_expired(timer:deadline_ms(100)).\n",
+      "previousDefault": "1pxpau7",
+      "execution": "online"
+    }
+  }
+}

@@ -1,11 +1,10 @@
 actor Clock {
     state { value:String="" ticks:u64=0 }
-    After(text:String,milliseconds:u64)->String {
-        state.value="waiting";
-        std::time::sleep_ms(milliseconds);
-        state.value=text;
-        state.ticks+=1;
-        return state.value;
-    }
-    Peek()->String { return state.value; }
+    After(text:String,milliseconds:u64): String ->
+        state.value="waiting",
+        std::time::sleep_ms(milliseconds),
+        state.value=text,
+        state.ticks+=1,
+        state.value.
+    Peek(): String -> state.value.
 }

@@ -1,0 +1,1250 @@
+[
+  {
+    "key": "1/hot/0",
+    "operation": "get",
+    "pairs": 8,
+    "strong": {
+      "requests": 107100,
+      "p99_ns": {
+        "median": 165700,
+        "min": 165600,
+        "max": 166300
+      }
+    },
+    "scoped": {
+      "requests": 107200,
+      "p99_ns": {
+        "median": 165700,
+        "min": 165300,
+        "max": 166300
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9993968636911943,
+      "min": 0.9963920625375827,
+      "max": 1.0042270531400965
+    }
+  },
+  {
+    "key": "1/hot/10",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 190440,
+      "p99_ns": {
+        "median": 165700,
+        "min": 165600,
+        "max": 166000
+      }
+    },
+    "scoped": {
+      "requests": 191070,
+      "p99_ns": {
+        "median": 165650,
+        "min": 165200,
+        "max": 169200
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9993968636911942,
+      "min": 0.9963811821471653,
+      "max": 1.0217391304347827
+    }
+  },
+  {
+    "key": "1/hot/10",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 21160,
+      "p99_ns": {
+        "median": 164850,
+        "min": 164700,
+        "max": 165000
+      }
+    },
+    "scoped": {
+      "requests": 21230,
+      "p99_ns": {
+        "median": 164750,
+        "min": 164400,
+        "max": 168900
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9996967859308672,
+      "min": 0.9963636363636363,
+      "max": 1.024878640776699
+    }
+  },
+  {
+    "key": "1/hot/50",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 106900,
+      "p99_ns": {
+        "median": 165900,
+        "min": 165700,
+        "max": 166300
+      }
+    },
+    "scoped": {
+      "requests": 107700,
+      "p99_ns": {
+        "median": 166000,
+        "min": 165600,
+        "max": 166400
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9996993385447985,
+      "min": 0.9969933854479855,
+      "max": 1.0036188178528347
+    }
+  },
+  {
+    "key": "1/hot/50",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 106900,
+      "p99_ns": {
+        "median": 164950,
+        "min": 164700,
+        "max": 165400
+      }
+    },
+    "scoped": {
+      "requests": 107700,
+      "p99_ns": {
+        "median": 164850,
+        "min": 164600,
+        "max": 165400
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9996966019417476,
+      "min": 0.9963724304715841,
+      "max": 1.0036407766990292
+    }
+  },
+  {
+    "key": "1/hot/100",
+    "operation": "put",
+    "pairs": 8,
+    "strong": {
+      "requests": 104500,
+      "p99_ns": {
+        "median": 165400,
+        "min": 164800,
+        "max": 168900
+      }
+    },
+    "scoped": {
+      "requests": 107600,
+      "p99_ns": {
+        "median": 165150,
+        "min": 164700,
+        "max": 165500
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9984908845928744,
+      "min": 0.9751332149200711,
+      "max": 1.0030339805825244
+    }
+  },
+  {
+    "key": "1/uniform/0",
+    "operation": "get",
+    "pairs": 8,
+    "strong": {
+      "requests": 106800,
+      "p99_ns": {
+        "median": 165800,
+        "min": 165600,
+        "max": 166600
+      }
+    },
+    "scoped": {
+      "requests": 107000,
+      "p99_ns": {
+        "median": 165600,
+        "min": 165400,
+        "max": 165900
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9981905910735827,
+      "min": 0.9957882069795427,
+      "max": 1.0006035003017502
+    }
+  },
+  {
+    "key": "1/uniform/10",
+    "operation": "get",
+    "pairs": 8,
+    "strong": {
+      "requests": 96480,
+      "p99_ns": {
+        "median": 165900,
+        "min": 165700,
+        "max": 166200
+      }
+    },
+    "scoped": {
+      "requests": 96840,
+      "p99_ns": {
+        "median": 165700,
+        "min": 165500,
+        "max": 166200
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9996982498491249,
+      "min": 0.9963898916967509,
+      "max": 1.0012048192771084
+    }
+  },
+  {
+    "key": "1/uniform/10",
+    "operation": "put",
+    "pairs": 8,
+    "strong": {
+      "requests": 10720,
+      "p99_ns": {
+        "median": 165100,
+        "min": 164800,
+        "max": 165500
+      }
+    },
+    "scoped": {
+      "requests": 10760,
+      "p99_ns": {
+        "median": 164800,
+        "min": 164600,
+        "max": 165100
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9984846636048761,
+      "min": 0.9951661631419939,
+      "max": 1
+    }
+  },
+  {
+    "key": "1/uniform/50",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 106500,
+      "p99_ns": {
+        "median": 166050,
+        "min": 165600,
+        "max": 169700
+      }
+    },
+    "scoped": {
+      "requests": 106450,
+      "p99_ns": {
+        "median": 165850,
+        "min": 165500,
+        "max": 169300
+      }
+    },
+    "p99_ratio": {
+      "median": 0.99879554318317,
+      "min": 0.9752504419563937,
+      "max": 1.0162064825930373
+    }
+  },
+  {
+    "key": "1/uniform/50",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 106500,
+      "p99_ns": {
+        "median": 165000,
+        "min": 164600,
+        "max": 168700
+      }
+    },
+    "scoped": {
+      "requests": 106450,
+      "p99_ns": {
+        "median": 164900,
+        "min": 164600,
+        "max": 168400
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9993939393939394,
+      "min": 0.975696502667457,
+      "max": 1.017522658610272
+    }
+  },
+  {
+    "key": "1/uniform/100",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 215200,
+      "p99_ns": {
+        "median": 165300,
+        "min": 164800,
+        "max": 165600
+      }
+    },
+    "scoped": {
+      "requests": 215400,
+      "p99_ns": {
+        "median": 165050,
+        "min": 164600,
+        "max": 165700
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9996977025392987,
+      "min": 0.9957652752571083,
+      "max": 1.0036385688295937
+    }
+  },
+  {
+    "key": "2/hot/0",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 643100,
+      "p99_ns": {
+        "median": 29750,
+        "min": 10000,
+        "max": 43100
+      }
+    },
+    "scoped": {
+      "requests": 632300,
+      "p99_ns": {
+        "median": 30250,
+        "min": 13200,
+        "max": 38500
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0555678205581067,
+      "min": 0.36883116883116884,
+      "max": 3.21
+    }
+  },
+  {
+    "key": "2/hot/10",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 619380,
+      "p99_ns": {
+        "median": 30100,
+        "min": 12000,
+        "max": 57700
+      }
+    },
+    "scoped": {
+      "requests": 583380,
+      "p99_ns": {
+        "median": 35200,
+        "min": 14100,
+        "max": 62500
+      }
+    },
+    "p99_ratio": {
+      "median": 1.157548309178744,
+      "min": 0.43575418994413406,
+      "max": 2.362962962962963
+    }
+  },
+  {
+    "key": "2/hot/10",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 68820,
+      "p99_ns": {
+        "median": 31250,
+        "min": 8100,
+        "max": 47500
+      }
+    },
+    "scoped": {
+      "requests": 64820,
+      "p99_ns": {
+        "median": 36700,
+        "min": 12000,
+        "max": 53000
+      }
+    },
+    "p99_ratio": {
+      "median": 1.2152120033713585,
+      "min": 0.4176470588235294,
+      "max": 3.7160493827160495
+    }
+  },
+  {
+    "key": "2/hot/50",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 440600,
+      "p99_ns": {
+        "median": 14950,
+        "min": 11000,
+        "max": 31700
+      }
+    },
+    "scoped": {
+      "requests": 429150,
+      "p99_ns": {
+        "median": 17650,
+        "min": 9300,
+        "max": 58900
+      }
+    },
+    "p99_ratio": {
+      "median": 1.3097345132743363,
+      "min": 0.49469964664310956,
+      "max": 4.347107438016529
+    }
+  },
+  {
+    "key": "2/hot/50",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 440600,
+      "p99_ns": {
+        "median": 11250,
+        "min": 3000,
+        "max": 31100
+      }
+    },
+    "scoped": {
+      "requests": 429150,
+      "p99_ns": {
+        "median": 14900,
+        "min": 4300,
+        "max": 53000
+      }
+    },
+    "p99_ratio": {
+      "median": 1.574932402806197,
+      "min": 0.35185185185185186,
+      "max": 7.361111111111111
+    }
+  },
+  {
+    "key": "2/hot/100",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 1614200,
+      "p99_ns": {
+        "median": 2700,
+        "min": 2600,
+        "max": 11400
+      }
+    },
+    "scoped": {
+      "requests": 1599100,
+      "p99_ns": {
+        "median": 2800,
+        "min": 2600,
+        "max": 13200
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9821428571428572,
+      "min": 0.23684210526315788,
+      "max": 5.076923076923077
+    }
+  },
+  {
+    "key": "2/uniform/0",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 624300,
+      "p99_ns": {
+        "median": 35300,
+        "min": 16000,
+        "max": 51100
+      }
+    },
+    "scoped": {
+      "requests": 607200,
+      "p99_ns": {
+        "median": 30200,
+        "min": 12200,
+        "max": 39100
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9633605812897366,
+      "min": 0.3379501385041551,
+      "max": 1.8625
+    }
+  },
+  {
+    "key": "2/uniform/10",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 605700,
+      "p99_ns": {
+        "median": 30450,
+        "min": 11300,
+        "max": 48900
+      }
+    },
+    "scoped": {
+      "requests": 570600,
+      "p99_ns": {
+        "median": 38150,
+        "min": 11000,
+        "max": 52200
+      }
+    },
+    "p99_ratio": {
+      "median": 1.2618036529680365,
+      "min": 0.28720626631853785,
+      "max": 4.2155172413793105
+    }
+  },
+  {
+    "key": "2/uniform/10",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 67300,
+      "p99_ns": {
+        "median": 29950,
+        "min": 3100,
+        "max": 44900
+      }
+    },
+    "scoped": {
+      "requests": 63400,
+      "p99_ns": {
+        "median": 37000,
+        "min": 8000,
+        "max": 50000
+      }
+    },
+    "p99_ratio": {
+      "median": 1.1651366100271943,
+      "min": 0.23121387283236994,
+      "max": 16.129032258064516
+    }
+  },
+  {
+    "key": "2/uniform/50",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 442150,
+      "p99_ns": {
+        "median": 15350,
+        "min": 9900,
+        "max": 74000
+      }
+    },
+    "scoped": {
+      "requests": 419550,
+      "p99_ns": {
+        "median": 19100,
+        "min": 9400,
+        "max": 68100
+      }
+    },
+    "p99_ratio": {
+      "median": 1.1202905735204394,
+      "min": 0.24864864864864866,
+      "max": 5.675
+    }
+  },
+  {
+    "key": "2/uniform/50",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 442150,
+      "p99_ns": {
+        "median": 11850,
+        "min": 3400,
+        "max": 72000
+      }
+    },
+    "scoped": {
+      "requests": 419550,
+      "p99_ns": {
+        "median": 19200,
+        "min": 6400,
+        "max": 65900
+      }
+    },
+    "p99_ratio": {
+      "median": 1.2620937263794407,
+      "min": 0.24305555555555555,
+      "max": 19.38235294117647
+    }
+  },
+  {
+    "key": "2/uniform/100",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 1604800,
+      "p99_ns": {
+        "median": 3800,
+        "min": 2600,
+        "max": 13100
+      }
+    },
+    "scoped": {
+      "requests": 1591100,
+      "p99_ns": {
+        "median": 2850,
+        "min": 2700,
+        "max": 11400
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0525641025641026,
+      "min": 0.20610687022900764,
+      "max": 2.425531914893617
+    }
+  },
+  {
+    "key": "4/hot/0",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 813000,
+      "p99_ns": {
+        "median": 12500,
+        "min": 10000,
+        "max": 13800
+      }
+    },
+    "scoped": {
+      "requests": 822400,
+      "p99_ns": {
+        "median": 12300,
+        "min": 9900,
+        "max": 14200
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0266459794927145,
+      "min": 0.7352941176470589,
+      "max": 1.42
+    }
+  },
+  {
+    "key": "4/hot/10",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 716760,
+      "p99_ns": {
+        "median": 11900,
+        "min": 10500,
+        "max": 13500
+      }
+    },
+    "scoped": {
+      "requests": 712800,
+      "p99_ns": {
+        "median": 12100,
+        "min": 11400,
+        "max": 13600
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0389413759689923,
+      "min": 0.9133858267716536,
+      "max": 1.1724137931034482
+    }
+  },
+  {
+    "key": "4/hot/10",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 79640,
+      "p99_ns": {
+        "median": 5100,
+        "min": 3400,
+        "max": 8400
+      }
+    },
+    "scoped": {
+      "requests": 79200,
+      "p99_ns": {
+        "median": 3550,
+        "min": 3300,
+        "max": 11200
+      }
+    },
+    "p99_ratio": {
+      "median": 0.893669985775249,
+      "min": 0.4782608695652174,
+      "max": 2.1714285714285713
+    }
+  },
+  {
+    "key": "4/hot/50",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 508050,
+      "p99_ns": {
+        "median": 16150,
+        "min": 14000,
+        "max": 18100
+      }
+    },
+    "scoped": {
+      "requests": 499700,
+      "p99_ns": {
+        "median": 16950,
+        "min": 14300,
+        "max": 18700
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0440773569701853,
+      "min": 0.7900552486187845,
+      "max": 1.2466666666666666
+    }
+  },
+  {
+    "key": "4/hot/50",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 508050,
+      "p99_ns": {
+        "median": 4050,
+        "min": 3300,
+        "max": 8400
+      }
+    },
+    "scoped": {
+      "requests": 499700,
+      "p99_ns": {
+        "median": 3450,
+        "min": 3200,
+        "max": 8200
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0151515151515151,
+      "min": 0.5396825396825397,
+      "max": 1.8235294117647058
+    }
+  },
+  {
+    "key": "4/hot/100",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 2084800,
+      "p99_ns": {
+        "median": 3100,
+        "min": 3000,
+        "max": 9200
+      }
+    },
+    "scoped": {
+      "requests": 2167600,
+      "p99_ns": {
+        "median": 3100,
+        "min": 3000,
+        "max": 9800
+      }
+    },
+    "p99_ratio": {
+      "median": 1,
+      "min": 0.6458333333333334,
+      "max": 1.6333333333333333
+    }
+  },
+  {
+    "key": "4/uniform/0",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 824800,
+      "p99_ns": {
+        "median": 13450,
+        "min": 9400,
+        "max": 14200
+      }
+    },
+    "scoped": {
+      "requests": 835500,
+      "p99_ns": {
+        "median": 11350,
+        "min": 9900,
+        "max": 13900
+      }
+    },
+    "p99_ratio": {
+      "median": 0.8558959156785244,
+      "min": 0.717391304347826,
+      "max": 1.4123711340206186
+    }
+  },
+  {
+    "key": "4/uniform/10",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 723240,
+      "p99_ns": {
+        "median": 12350,
+        "min": 10700,
+        "max": 14200
+      }
+    },
+    "scoped": {
+      "requests": 702000,
+      "p99_ns": {
+        "median": 12100,
+        "min": 11400,
+        "max": 13200
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9804143126177025,
+      "min": 0.8507462686567164,
+      "max": 1.1682242990654206
+    }
+  },
+  {
+    "key": "4/uniform/10",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 80360,
+      "p99_ns": {
+        "median": 4500,
+        "min": 3200,
+        "max": 8300
+      }
+    },
+    "scoped": {
+      "requests": 78000,
+      "p99_ns": {
+        "median": 4900,
+        "min": 3400,
+        "max": 8200
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0190684842583577,
+      "min": 0.4146341463414634,
+      "max": 2.3125
+    }
+  },
+  {
+    "key": "4/uniform/50",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 500100,
+      "p99_ns": {
+        "median": 15900,
+        "min": 14400,
+        "max": 17700
+      }
+    },
+    "scoped": {
+      "requests": 509700,
+      "p99_ns": {
+        "median": 16400,
+        "min": 13500,
+        "max": 18400
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9973805855161788,
+      "min": 0.8165680473372781,
+      "max": 1.1824324324324325
+    }
+  },
+  {
+    "key": "4/uniform/50",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 500100,
+      "p99_ns": {
+        "median": 3800,
+        "min": 3100,
+        "max": 8100
+      }
+    },
+    "scoped": {
+      "requests": 509700,
+      "p99_ns": {
+        "median": 4900,
+        "min": 3200,
+        "max": 8000
+      }
+    },
+    "p99_ratio": {
+      "median": 1.1401515151515151,
+      "min": 0.41975308641975306,
+      "max": 2.25
+    }
+  },
+  {
+    "key": "4/uniform/100",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 2184000,
+      "p99_ns": {
+        "median": 3100,
+        "min": 2900,
+        "max": 5300
+      }
+    },
+    "scoped": {
+      "requests": 2198400,
+      "p99_ns": {
+        "median": 3100,
+        "min": 3000,
+        "max": 4500
+      }
+    },
+    "p99_ratio": {
+      "median": 0.967741935483871,
+      "min": 0.625,
+      "max": 1.0689655172413792
+    }
+  },
+  {
+    "key": "8/hot/0",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 1132500,
+      "p99_ns": {
+        "median": 11800,
+        "min": 10600,
+        "max": 37900
+      }
+    },
+    "scoped": {
+      "requests": 1107100,
+      "p99_ns": {
+        "median": 14000,
+        "min": 11500,
+        "max": 33500
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0724474970281337,
+      "min": 0.35883905013192613,
+      "max": 2.8389830508474576
+    }
+  },
+  {
+    "key": "8/hot/10",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 1012950,
+      "p99_ns": {
+        "median": 14100,
+        "min": 12700,
+        "max": 15800
+      }
+    },
+    "scoped": {
+      "requests": 981990,
+      "p99_ns": {
+        "median": 14600,
+        "min": 13700,
+        "max": 15800
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0604540387149082,
+      "min": 0.9038461538461539,
+      "max": 1.1550387596899225
+    }
+  },
+  {
+    "key": "8/hot/10",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 112550,
+      "p99_ns": {
+        "median": 4200,
+        "min": 3700,
+        "max": 6800
+      }
+    },
+    "scoped": {
+      "requests": 109110,
+      "p99_ns": {
+        "median": 4100,
+        "min": 3800,
+        "max": 9300
+      }
+    },
+    "p99_ratio": {
+      "median": 1.000595238095238,
+      "min": 0.609375,
+      "max": 2.5135135135135136
+    }
+  },
+  {
+    "key": "8/hot/50",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 662650,
+      "p99_ns": {
+        "median": 20400,
+        "min": 18600,
+        "max": 24500
+      }
+    },
+    "scoped": {
+      "requests": 650700,
+      "p99_ns": {
+        "median": 20000,
+        "min": 19000,
+        "max": 24200
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9807660263276917,
+      "min": 0.8837209302325582,
+      "max": 1.1050228310502284
+    }
+  },
+  {
+    "key": "8/hot/50",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 662650,
+      "p99_ns": {
+        "median": 3750,
+        "min": 3600,
+        "max": 7300
+      }
+    },
+    "scoped": {
+      "requests": 650700,
+      "p99_ns": {
+        "median": 3900,
+        "min": 3600,
+        "max": 8100
+      }
+    },
+    "p99_ratio": {
+      "median": 1.054054054054054,
+      "min": 0.5277777777777778,
+      "max": 2.1315789473684212
+    }
+  },
+  {
+    "key": "8/hot/100",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 3538700,
+      "p99_ns": {
+        "median": 3300,
+        "min": 3200,
+        "max": 5700
+      }
+    },
+    "scoped": {
+      "requests": 3405100,
+      "p99_ns": {
+        "median": 3300,
+        "min": 3200,
+        "max": 3400
+      }
+    },
+    "p99_ratio": {
+      "median": 1,
+      "min": 0.5614035087719298,
+      "max": 1.03125
+    }
+  },
+  {
+    "key": "8/uniform/0",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 1127200,
+      "p99_ns": {
+        "median": 12350,
+        "min": 11000,
+        "max": 15700
+      }
+    },
+    "scoped": {
+      "requests": 1101800,
+      "p99_ns": {
+        "median": 13700,
+        "min": 12200,
+        "max": 15000
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0450819672131146,
+      "min": 0.8243243243243243,
+      "max": 1.2456140350877194
+    }
+  },
+  {
+    "key": "8/uniform/10",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 1021140,
+      "p99_ns": {
+        "median": 14400,
+        "min": 12800,
+        "max": 33600
+      }
+    },
+    "scoped": {
+      "requests": 995850,
+      "p99_ns": {
+        "median": 14600,
+        "min": 13000,
+        "max": 28700
+      }
+    },
+    "p99_ratio": {
+      "median": 1.0035714285714286,
+      "min": 0.40773809523809523,
+      "max": 1.7826086956521738
+    }
+  },
+  {
+    "key": "8/uniform/10",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 113460,
+      "p99_ns": {
+        "median": 5550,
+        "min": 3700,
+        "max": 22300
+      }
+    },
+    "scoped": {
+      "requests": 110650,
+      "p99_ns": {
+        "median": 4000,
+        "min": 3800,
+        "max": 13100
+      }
+    },
+    "p99_ratio": {
+      "median": 1.013157894736842,
+      "min": 0.17488789237668162,
+      "max": 2.847826086956522
+    }
+  },
+  {
+    "key": "8/uniform/50",
+    "operation": "get",
+    "pairs": 16,
+    "strong": {
+      "requests": 675850,
+      "p99_ns": {
+        "median": 20550,
+        "min": 18400,
+        "max": 24300
+      }
+    },
+    "scoped": {
+      "requests": 663000,
+      "p99_ns": {
+        "median": 19950,
+        "min": 18500,
+        "max": 25200
+      }
+    },
+    "p99_ratio": {
+      "median": 0.9697784416231019,
+      "min": 0.8409090909090909,
+      "max": 1.2551020408163265
+    }
+  },
+  {
+    "key": "8/uniform/50",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 675850,
+      "p99_ns": {
+        "median": 3800,
+        "min": 3700,
+        "max": 7100
+      }
+    },
+    "scoped": {
+      "requests": 663000,
+      "p99_ns": {
+        "median": 3800,
+        "min": 3600,
+        "max": 9200
+      }
+    },
+    "p99_ratio": {
+      "median": 0.986842105263158,
+      "min": 0.5352112676056338,
+      "max": 1.7837837837837838
+    }
+  },
+  {
+    "key": "8/uniform/100",
+    "operation": "put",
+    "pairs": 16,
+    "strong": {
+      "requests": 3655800,
+      "p99_ns": {
+        "median": 3300,
+        "min": 3300,
+        "max": 3400
+      }
+    },
+    "scoped": {
+      "requests": 3487800,
+      "p99_ns": {
+        "median": 3300,
+        "min": 3300,
+        "max": 3300
+      }
+    },
+    "p99_ratio": {
+      "median": 1,
+      "min": 0.9705882352941176,
+      "max": 1
+    }
+  }
+]

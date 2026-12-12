@@ -1,0 +1,3751 @@
+//! Typed calls from machine code to registered NIFs and structural pattern matching.
+use super::{codecs, decode_entry_value, encode_entry_value, JitContext, ShapeLayout,
+    ValueShape, FAULT_CODEC, FAULT_HOST_CALL, FAULT_INVALID_VALUE, FAULT_MEMORY};
+use crate::{Fault, nif::{self, Argument}};
+use std::collections::HashMap;
+use std::{ops::Range, sync::Arc};
+use celc_mir::const_table::{ConstTable, FastBuildHasher, Storage as ConstStorage};
+use celc_mir::{heap_codec, nested::{Function, Reg}};
+
+/// Pre-encoded flat word-slot table for Copy-typed constant lookup tables.
+/// Eliminates per-call `Value::clone()`, validation, and `Vec` allocation.
+enum FlatKeys {
+    Dense { min: i64, indices: Vec<u32> },
+    SparseInt(HashMap<i64, u32, FastBuildHasher>),
+}
+
+struct OpenHashScalar {
+    entries: Box<[[u64; 2]]>,
+    shift: u32,
+    empty_key: u64,
+    default_val: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum InlineConstTable {
+    DenseScalar {
+        min: i64,
+        signed_key: bool,
+        ptr: usize,
+        len: u64,
+        default_val: u64,
+    },
+    OpenHashScalar {
+        ptr: usize,
+        shift: u32,
+        empty_key: u64,
+        default_val: u64,
+    },
+}
+
+struct FlatConstTable {
+    signed_key: bool,
+    width: usize,
+    slots: Vec<u64>,
+    keys: FlatKeys,
+    default_offset: Option<u32>,
+    dense_scalar: Option<Box<[u64]>>,
+    open_hash: Option<OpenHashScalar>,
+}
+
+impl FlatConstTable {
+    fn encode_copy_value(shape: &ValueShape, value: &super::Value, out: &mut Vec<u64>) -> Option<()> {
+        match (shape, value) {
+            (ValueShape::I64, super::Value::I64(n)) => out.push(*n as u64),
+            (ValueShape::U64, super::Value::U64(n)) => out.push(*n),
+            (ValueShape::Narrow(k), super::Value::I64(n)) if k.signed() => out.push(*n as u64),
+            (ValueShape::Narrow(_), super::Value::U64(n)) => out.push(*n),
+            (ValueShape::Bool, super::Value::Bool(b)) => out.push(u64::from(*b)),
+            (ValueShape::Char, super::Value::Char(c)) => out.push(u64::from(*c)),
+            (ValueShape::Atom, super::Value::Atom(id)) => out.push(id.raw()),
+            (ValueShape::Float(super::FloatKind::F32), super::Value::Float(celc_mir::sum_layout::FloatValue::F32(bits))) => {
+                out.push(u64::from(*bits));
+            }
+            (ValueShape::Float(super::FloatKind::F64), super::Value::Float(celc_mir::sum_layout::FloatValue::F64(bits))) => {
+                out.push(*bits);
+            }
+            (ValueShape::Struct { fields, .. }, super::Value::Record(values)) if fields.len() == values.len() => {
+                for ((_, fshape), fval) in fields.iter().zip(values) {
+                    Self::encode_copy_value(fshape, fval, out)?;
+                }
+            }
+            (ValueShape::Option(inner), super::Value::None) => {
+                let inner_w = ShapeLayout::of(inner)?.slots.len();
+                out.push(0);
+                out.resize(out.len() + inner_w, 0);
+            }
+            (ValueShape::Option(inner), super::Value::Some(payload)) => {
+                out.push(1);
+                Self::encode_copy_value(inner, payload, out)?;
+            }
+            (ValueShape::Result(ok, err), super::Value::Ok(payload)) => {
+                let total = ShapeLayout::of(shape)?.slots.len();
+                let start = out.len();
+                out.push(0);
+                Self::encode_copy_value(ok, payload, out)?;
+                let _ = err;
+                if out.len() < start + total {
+                    out.resize(start + total, 0);
+                }
+            }
+            (ValueShape::Result(ok, err), super::Value::Err(payload)) => {
+                let total = ShapeLayout::of(shape)?.slots.len();
+                let start = out.len();
+                out.push(1);
+                Self::encode_copy_value(err, payload, out)?;
+                let _ = ok;
+                if out.len() < start + total {
+                    out.resize(start + total, 0);
+                }
+            }
+            (ValueShape::Enum { variants, .. }, super::Value::Variant { tag, payload }) => {
+                let total = ShapeLayout::of(shape)?.slots.len();
+                let start = out.len();
+                out.push(u64::from(*tag));
+                if let Some(p) = payload {
+                    let pshape = variants.get(*tag as usize)?.1.as_ref()?;
+                    Self::encode_copy_value(pshape, p, out)?;
+                }
+                if out.len() < start + total {
+                    out.resize(start + total, 0);
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn try_from(table: &ConstTable) -> Option<Self> {
+        if !table.result_shape.is_copy_value() && table.result_shape!=ValueShape::Atom {
+            return None;
+        }
+        let signed_key = match &table.key_shape {
+            ValueShape::I64 => true,
+            ValueShape::U64 | ValueShape::Atom => false,
+            ValueShape::Narrow(k) => k.signed(),
+            _ => return None,
+        };
+        let width = ShapeLayout::of(&table.result_shape)?.slots.len();
+        let mut slots = Vec::new();
+        let default_offset = match &table.default {
+            Some(val) => {
+                let off = u32::try_from(slots.len()).ok()?;
+                Self::encode_copy_value(&table.result_shape, val, &mut slots)?;
+                Some(off)
+            }
+            None => None,
+        };
+        let keys = match &table.storage {
+            ConstStorage::Dense { min, entries } => {
+                let min64 = i64::try_from(*min).ok()?;
+                let mut indices = vec![u32::MAX; entries.len()];
+                for (i, item) in entries.iter().enumerate() {
+                    if let Some(val) = item {
+                        let off = u32::try_from(slots.len()).ok()?;
+                        Self::encode_copy_value(&table.result_shape, val, &mut slots)?;
+                        indices[i] = off;
+                    }
+                }
+                FlatKeys::Dense { min: min64, indices }
+            }
+            ConstStorage::SparseInt(map) => {
+                let mut flat_map = HashMap::with_capacity_and_hasher(map.len(), FastBuildHasher::default());
+                for (&k, val) in map {
+                    let k64 = if signed_key {
+                        i64::try_from(k).ok()?
+                    } else {
+                        u64::try_from(k).ok()? as i64
+                    };
+                    let off = u32::try_from(slots.len()).ok()?;
+                    Self::encode_copy_value(&table.result_shape, val, &mut slots)?;
+                    flat_map.insert(k64, off);
+                }
+                FlatKeys::SparseInt(flat_map)
+            }
+            ConstStorage::Atoms(map) => {
+                let mut flat_map=HashMap::with_capacity_and_hasher(map.len(),FastBuildHasher::default());
+                for (&id,val) in map{
+                    let off=u32::try_from(slots.len()).ok()?;
+                    Self::encode_copy_value(&table.result_shape,val,&mut slots)?;
+                    flat_map.insert(id.raw() as i64,off);
+                }
+                FlatKeys::SparseInt(flat_map)
+            },
+        };
+        let mut dense_scalar = None;
+        let mut open_hash = None;
+        if width == 1 {
+            if let Some(def_off) = default_offset {
+                let default_val = slots[def_off as usize];
+                match &keys {
+                    FlatKeys::Dense { indices, .. } => {
+                        let mut vals = vec![default_val; indices.len()].into_boxed_slice();
+                        for (i, &off) in indices.iter().enumerate() {
+                            if off != u32::MAX {
+                                vals[i] = slots[off as usize];
+                            }
+                        }
+                        dense_scalar = Some(vals);
+                    }
+                    FlatKeys::SparseInt(map) if !map.is_empty() && map.len() <= 2_000_000 => {
+                        let cap = (map.len().saturating_mul(2)).next_power_of_two().max(8);
+                        let shift = 64 - cap.trailing_zeros();
+                        let mask = cap - 1;
+                        let mut empty_key = 0xDEAD_BEEF_CAFE_BABEu64;
+                        while map.contains_key(&(empty_key as i64)) {
+                            empty_key = empty_key.wrapping_add(1);
+                        }
+                        let mut entries = vec![[empty_key, 0u64]; cap].into_boxed_slice();
+                        for (&k64, &off) in map {
+                            let ku = k64 as u64;
+                            let mut idx = (ku.wrapping_mul(0x517c_c1b7_2722_0a95) >> shift) as usize;
+                            while entries[idx][0] != empty_key {
+                                idx = (idx + 1) & mask;
+                            }
+                            entries[idx] = [ku, slots[off as usize]];
+                        }
+                        open_hash = Some(OpenHashScalar { entries, shift, empty_key, default_val });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(Self { signed_key, width, slots, keys, default_offset, dense_scalar, open_hash })
+    }
+
+    #[inline(always)]
+    fn lookup(&self, raw_word: u64) -> Option<&[u64]> {
+        let key = raw_word as i64;
+        let off = match &self.keys {
+            FlatKeys::Dense { min, indices } => {
+                let idx = if self.signed_key {
+                    key.checked_sub(*min)
+                } else {
+                    raw_word.checked_sub(*min as u64).map(|d| d as i64)
+                };
+                match idx {
+                    Some(i) if i >= 0 => {
+                        let slot = indices.get(i as usize).copied().unwrap_or(u32::MAX);
+                        if slot != u32::MAX { Some(slot) } else { self.default_offset }
+                    }
+                    _ => self.default_offset,
+                }
+            }
+            FlatKeys::SparseInt(map) => map.get(&key).copied().or(self.default_offset),
+        }?;
+        let start = off as usize;
+        Some(&self.slots[start..start + self.width])
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FastTableOp {
+    MonotonicNs,
+    MonotonicUs,
+    MonotonicMs,
+    PdictGet,
+    PdictPut,
+    PdictErase,
+    PdictEntries,
+    PdictSize,
+    TableGet { ordered: bool },
+    TablePut { ordered: bool, if_absent: bool },
+    TableRemove { ordered: bool },
+    TableLen { ordered: bool },
+    TableWhereis { module: &'static str },
+    TableScan,
+    OrderedFirst,
+    OrderedLast,
+    OrderedNext,
+    OrderedPrev,
+    OrderedRange,
+    OrderedPrefix,
+    AtomicLoadU64,
+    AtomicStoreU64,
+    AtomicFetchAddU64,
+    EtsInsertU64_4,
+    EtsLen,
+    EtsLookupElementU64,
+    EtsUpdateCounterU64,
+    EtsUpdateElementU64,
+    EtsMemberU64,
+    EtsDeleteU64,
+    CacheGet,
+    CachePut,
+    CacheRemove,
+    CacheLen,
+    CachePutEx,
+    CacheTtl,
+    CacheTouch,
+    BagInsert { duplicate: bool },
+    BagContains { duplicate: bool },
+    BagCount { duplicate: bool },
+    BagDeleteKey { duplicate: bool },
+    BagDeleteObject { duplicate: bool },
+    BagLen { duplicate: bool },
+    BagLookup { duplicate: bool },
+    ZSetZadd,
+    ZSetZincrby,
+    ZSetZscore,
+    ZSetZrem,
+    ZSetLen,
+    ZSetZrank { reverse: bool },
+    ZSetZrange { reverse: bool },
+    ZSetZrangeByScore,
+    MutexTryLock,
+    MutexUnlock,
+    Generic,
+}
+
+impl FastTableOp {
+    fn classify(callee: &str) -> Self {
+        match callee {
+            "std::time::monotonic_ns" => Self::MonotonicNs,
+            "std::time::monotonic_us" => Self::MonotonicUs,
+            "std::time::monotonic_ms" => Self::MonotonicMs,
+            "std::process_dict::get" => Self::PdictGet,
+            "std::process_dict::put" => Self::PdictPut,
+            "std::process_dict::erase" => Self::PdictErase,
+            "std::process_dict::entries" => Self::PdictEntries,
+            "std::process_dict::size" => Self::PdictSize,
+            "std::table::get" => Self::TableGet { ordered: false },
+            "std::ordered_set_table::get" => Self::TableGet { ordered: true },
+            "std::table::put" => Self::TablePut { ordered: false, if_absent: false },
+            "std::table::put_if_absent" => Self::TablePut { ordered: false, if_absent: true },
+            "std::ordered_set_table::put" => Self::TablePut { ordered: true, if_absent: false },
+            "std::ordered_set_table::put_if_absent" => Self::TablePut { ordered: true, if_absent: true },
+            "std::table::remove" => Self::TableRemove { ordered: false },
+            "std::ordered_set_table::remove" => Self::TableRemove { ordered: true },
+            "std::table::len" => Self::TableLen { ordered: false },
+            "std::ordered_set_table::len" => Self::TableLen { ordered: true },
+            "std::table::whereis" => Self::TableWhereis { module: "table" },
+            "std::ordered_set_table::whereis" => Self::TableWhereis { module: "ordered_set_table" },
+            "std::cache_table::whereis" => Self::TableWhereis { module: "cache_table" },
+            "std::bag_table::whereis" => Self::TableWhereis { module: "bag_table" },
+            "std::duplicate_bag_table::whereis" => Self::TableWhereis { module: "duplicate_bag_table" },
+            "std::zset_table::whereis" => Self::TableWhereis { module: "zset_table" },
+            "std::ets::whereis" => Self::TableWhereis { module: "ets" },
+            "std::table::scan" => Self::TableScan,
+            "std::ordered_set_table::first" => Self::OrderedFirst,
+            "std::ordered_set_table::last" => Self::OrderedLast,
+            "std::ordered_set_table::next" => Self::OrderedNext,
+            "std::ordered_set_table::prev" => Self::OrderedPrev,
+            "std::ordered_set_table::range" => Self::OrderedRange,
+            "std::ordered_set_table::prefix" => Self::OrderedPrefix,
+            "std::atomic::load_u64" => Self::AtomicLoadU64,
+            "std::atomic::store_u64" => Self::AtomicStoreU64,
+            "std::atomic::fetch_add_u64" => Self::AtomicFetchAddU64,
+            "std::ets::insert_u64_4" => Self::EtsInsertU64_4,
+            "std::ets::len" => Self::EtsLen,
+            "std::ets::lookup_element_u64" => Self::EtsLookupElementU64,
+            "std::ets::update_counter_u64" => Self::EtsUpdateCounterU64,
+            "std::ets::update_element_u64" => Self::EtsUpdateElementU64,
+            "std::ets::member_u64" => Self::EtsMemberU64,
+            "std::ets::delete_u64" => Self::EtsDeleteU64,
+            "std::cache_table::get" => Self::CacheGet,
+            "std::cache_table::put" => Self::CachePut,
+            "std::cache_table::remove" => Self::CacheRemove,
+            "std::cache_table::len" => Self::CacheLen,
+            "std::cache_table::put_ex" => Self::CachePutEx,
+            "std::cache_table::ttl" => Self::CacheTtl,
+            "std::cache_table::touch" => Self::CacheTouch,
+            "std::bag_table::insert" => Self::BagInsert { duplicate: false },
+            "std::bag_table::contains" => Self::BagContains { duplicate: false },
+            "std::bag_table::count" => Self::BagCount { duplicate: false },
+            "std::bag_table::delete_key" => Self::BagDeleteKey { duplicate: false },
+            "std::bag_table::delete_object" => Self::BagDeleteObject { duplicate: false },
+            "std::bag_table::len" => Self::BagLen { duplicate: false },
+            "std::bag_table::lookup" => Self::BagLookup { duplicate: false },
+            "std::duplicate_bag_table::insert" => Self::BagInsert { duplicate: true },
+            "std::duplicate_bag_table::contains" => Self::BagContains { duplicate: true },
+            "std::duplicate_bag_table::count" => Self::BagCount { duplicate: true },
+            "std::duplicate_bag_table::delete_key" => Self::BagDeleteKey { duplicate: true },
+            "std::duplicate_bag_table::delete_object" => Self::BagDeleteObject { duplicate: true },
+            "std::duplicate_bag_table::len" => Self::BagLen { duplicate: true },
+            "std::duplicate_bag_table::lookup" => Self::BagLookup { duplicate: true },
+            "std::zset_table::zadd" => Self::ZSetZadd,
+            "std::zset_table::zincrby" => Self::ZSetZincrby,
+            "std::zset_table::zscore" => Self::ZSetZscore,
+            "std::zset_table::zrem" => Self::ZSetZrem,
+            "std::zset_table::len" => Self::ZSetLen,
+            "std::zset_table::zrank" => Self::ZSetZrank { reverse: false },
+            "std::zset_table::zrevrank" => Self::ZSetZrank { reverse: true },
+            "std::zset_table::zrange" => Self::ZSetZrange { reverse: false },
+            "std::zset_table::zrevrange" => Self::ZSetZrange { reverse: true },
+            "std::zset_table::zrange_by_score" => Self::ZSetZrangeByScore,
+            "std::mutex::try_lock" => Self::MutexTryLock,
+            "std::mutex::unlock" => Self::MutexUnlock,
+            _ => Self::Generic,
+        }
+    }
+}
+
+enum Target {
+    Nif { module: String, function: String },
+    TablePoint { callee: &'static str, fast: FastTableOp },
+    Pattern(Arc<heap_codec::Prepared>),
+    ConstTable(Arc<ConstTable>),
+    FlatConstTable(Arc<FlatConstTable>),
+    ResumableBridge {
+        callee: String,
+        caller_frame: crate::owned_async::FrameLocation,
+    },
+    NativeFramePush(crate::owned_async::FrameLocation),
+    NativeFramePop,
+}
+
+pub(super) struct Call {
+    target: Target,
+    arguments: Vec<(ValueShape, Range<usize>)>,
+    result: Option<ValueShape>,
+}
+
+// NIF argument and reply shapes are determined independently at each call site.
+pub(super) type Calls = Vec<Call>;
+
+pub(super) fn recognizes(name: &str) -> bool {
+    crate::nif::parse_nif_callee(name).is_some()
+        || celc_async_mir::owned::table_point_callee(name).is_some()
+        || celc_mir::const_table::is_const_table(name)
+        || (heap_codec::is_builtin(name) && super::heap_cells::classify_heap_intrinsic(name).is_none())
+}
+
+pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
+    args: &[Reg], dest: Option<Reg>) -> Result<u32, String> {
+    let target = if let Some((module, function)) = crate::nif::parse_nif_callee(name) {
+        Target::Nif { module: module.to_owned(), function: function.to_owned() }
+    } else if let Some(callee) = celc_async_mir::owned::table_point_callee(name) {
+        Target::TablePoint { callee, fast: FastTableOp::classify(callee) }
+    } else if let Some(table) = function.const_table(name).cloned() {
+        if let Some(flat) = table.jit_encoding(FlatConstTable::try_from) {
+            Target::FlatConstTable(flat)
+        } else {
+            Target::ConstTable(table)
+        }
+    } else {
+        Target::Pattern(heap_codec::prepared(name)?)
+    };
+    let mut offset = 0usize;
+    let arguments = args.iter().map(|arg| {
+        let shape = &function.kinds[arg.0];
+        let width = ShapeLayout::of(shape).ok_or("unsupported host argument")?.slots.len();
+        let start = offset;
+        offset = offset.checked_add(width).ok_or("host argument width overflow")?;
+        Ok((shape.clone(), start..offset))
+    }).collect::<Result<Vec<_>, String>>()?;
+    let result = dest.map(|r|function.kinds[r.0].clone());
+    let index = u32::try_from(calls.len()).map_err(|_| "too many host calls")?;
+    calls.push(Call { target, arguments, result });
+    Ok(index)
+}
+
+pub(super) fn intern_resumable_bridge(
+    calls: &mut Calls,
+    name: &str,
+    function: &Function,
+    block_idx: usize,
+    op_idx: usize,
+    args: &[Reg],
+    dest: Option<Reg>,
+) -> Result<u32, String> {
+    let mut offset = 0usize;
+    let arguments = args.iter().map(|arg| {
+        let shape = &function.kinds[arg.0];
+        let width = ShapeLayout::of(shape).ok_or("unsupported bridge argument")?.slots.len();
+        let start = offset;
+        offset = offset.checked_add(width).ok_or("bridge argument width overflow")?;
+        Ok((shape.clone(), start..offset))
+    }).collect::<Result<Vec<_>, String>>()?;
+    let result = dest.map(|r| function.kinds[r.0].clone());
+    let loc = function.location(block_idx, op_idx);
+    let caller_frame = crate::owned_async::FrameLocation {
+        function: crate::service_events::clipped(&function.name, 512),
+        segment: 0,
+        waiting_for: None,
+        block: Some(block_idx),
+        operation: Some(op_idx + 1),
+        precision: "continuation",
+        file: function.file.clone(),
+        line: loc.map(|l| l.line),
+        column: loc.map(|l| l.column),
+    };
+    let index = u32::try_from(calls.len()).map_err(|_| "too many host calls")?;
+    calls.push(Call {
+        target: Target::ResumableBridge { callee: name.to_owned(), caller_frame },
+        arguments,
+        result,
+    });
+    Ok(index)
+}
+
+pub(super) fn intern_native_frame_push(
+    calls: &mut Calls,
+    function: &Function,
+    block_idx: usize,
+    op_idx: usize,
+) -> Result<u32, String> {
+    let loc = function.location(block_idx, op_idx);
+    let caller_frame = crate::owned_async::FrameLocation {
+        function: crate::service_events::clipped(&function.name, 512),
+        segment: 0,
+        waiting_for: None,
+        block: Some(block_idx),
+        operation: Some(op_idx + 1),
+        precision: "continuation",
+        file: function.file.clone(),
+        line: loc.map(|l| l.line),
+        column: loc.map(|l| l.column),
+    };
+    let index = u32::try_from(calls.len()).map_err(|_| "too many host calls")?;
+    calls.push(Call {
+        target: Target::NativeFramePush(caller_frame),
+        arguments: Vec::new(),
+        result: None,
+    });
+    Ok(index)
+}
+
+pub(super) fn intern_native_frame_pop(calls: &mut Calls) -> Result<u32, String> {
+    if let Some(pos) = calls.iter().position(|c| matches!(c.target, Target::NativeFramePop)) {
+        return u32::try_from(pos).map_err(|_| "too many host calls".into());
+    }
+    let index = u32::try_from(calls.len()).map_err(|_| "too many host calls")?;
+    calls.push(Call {
+        target: Target::NativeFramePop,
+        arguments: Vec::new(),
+        result: None,
+    });
+    Ok(index)
+}
+
+fn nif_argument<'a>(ctx: &'a JitContext, shape: &ValueShape, range: Range<usize>) -> Result<Argument<'a>, Fault> {
+    let invalid = || Fault::InvalidPlan("invalid NIF argument".into());
+    let word = *ctx.arg_slots.get(range).and_then(|slots|slots.first()).ok_or_else(invalid)?;
+    Ok(match shape {
+        ValueShape::I64 => Argument::I64(word as i64),
+        ValueShape::U64 => Argument::U64(word),
+        ValueShape::Narrow(kind) if kind.signed() => Argument::I64(word as i64),
+        ValueShape::Narrow(_) => Argument::U64(word),
+        ValueShape::Float(super::FloatKind::F64) => Argument::F64(word),
+        ValueShape::Bool => Argument::Bool(word != 0),
+        ValueShape::Text | ValueShape::HeapText => Argument::String(super::text::resolve_str(ctx,word).ok_or_else(invalid)?),
+        ValueShape::Binary => Argument::Binary(super::binary::binary_slice_headers(&ctx.binary_headers, word as usize).ok_or_else(invalid)?),
+        _ => return Err(Fault::InvalidPlan("unsupported NIF argument type".into())),
+    })
+}
+
+fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
+    match &call.target {
+        Target::NativeFramePush(loc) => {
+            ctx.native_frames.push(loc.clone());
+            return Ok(());
+        }
+        Target::NativeFramePop => {
+            ctx.native_frames.pop();
+            return Ok(());
+        }
+        _ => {}
+    }
+    ctx.sync_text_fast();
+    super::vec::sync_all_vec_lens(ctx);
+    let invalid = FAULT_INVALID_VALUE as u8;
+    if !matches!(call.target, Target::ResumableBridge { .. }) {
+        let mut bytes = 0usize;
+        let mut work = 0u64;
+        for (shape, range) in &call.arguments {
+            let slots = ctx.arg_slots.get(range.clone()).ok_or(invalid)?;
+            let (size, cost) = codecs::measure(ctx, shape, slots).ok_or(invalid)?;
+            bytes = bytes.saturating_add(size);
+            work = work.saturating_add(cost);
+        }
+        codecs::preflight(ctx, None, bytes, work)?;
+    }
+    let result = match &call.target {
+        Target::Nif { module, function } => {
+            let args = call.arguments.iter().map(|(shape,range)|nif_argument(ctx,shape,range.clone()));
+            let fixed = if call.result.is_some() {size_of::<super::Value>()} else {0};
+            let limit = ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes).saturating_sub(fixed);
+            nif::invoke_bounded(module, function, args, limit).map_err(|fault|match fault {
+                Fault::MemoryExceeded => FAULT_MEMORY as u8,
+                Fault::InvalidPlan(message) => {ctx.codec_error=Some(message); FAULT_HOST_CALL as u8}
+                _ => invalid,
+            })?
+        }
+        Target::TablePoint { callee, .. } => {
+            let Some(host) = ctx.table_point_host else {
+                ctx.codec_error = Some(format!("table point host not attached for {callee}"));
+                return Err(FAULT_HOST_CALL as u8);
+            };
+            let mut stack_args = [super::Value::None, super::Value::None, super::Value::None];
+            let argc = call.arguments.len();
+            let mut heap_args;
+            let args_slice: &mut [super::Value] = if argc <= 3 {
+                for (slot, (shape, range)) in stack_args[..argc].iter_mut().zip(&call.arguments) {
+                    let (value, _) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]).ok_or(invalid)?;
+                    *slot = value;
+                }
+                &mut stack_args[..argc]
+            } else {
+                heap_args = Vec::with_capacity(argc);
+                for (shape, range) in &call.arguments {
+                    let (value, _) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]).ok_or(invalid)?;
+                    heap_args.push(value);
+                }
+                &mut heap_args[..]
+            };
+            match host.table_point(callee, args_slice, call.result.as_ref()) {
+                Ok(Some(reply)) => Some(reply),
+                Ok(None) => {
+                    ctx.codec_error = Some(format!("table point {callee} deferred by host"));
+                    return Err(FAULT_HOST_CALL as u8);
+                }
+                Err(Fault::MemoryExceeded) => return Err(FAULT_MEMORY as u8),
+                Err(Fault::InvalidPlan(message)) | Err(Fault::InvalidValue(message)) => {
+                    ctx.codec_error = Some(message);
+                    return Err(FAULT_HOST_CALL as u8);
+                }
+                Err(_) => return Err(invalid),
+            }
+        }
+        Target::ConstTable(table) => {
+            let (shape, range) = call.arguments.first().ok_or(invalid)?;
+            let word = *ctx.arg_slots.get(range.clone()).and_then(|s| s.first()).ok_or(invalid)?;
+            let found = match shape {
+                ValueShape::I64 => table.lookup_i128(i128::from(word as i64)),
+                ValueShape::U64 => table.lookup_i128(i128::from(word)),
+                ValueShape::Narrow(kind) if kind.signed() => table.lookup_i128(i128::from(word as i64)),
+                ValueShape::Narrow(_) => table.lookup_i128(i128::from(word)),
+                ValueShape::Atom => {
+                    let atom = super::lookup_atom(word).ok_or(invalid)?;
+                    table.lookup_atom_id(atom)
+                }
+                _ => return Err(invalid),
+            };
+            let Some(val) = found else {
+                return Err(super::FAULT_TRAP as u8);
+            };
+            Some(val.clone())
+        }
+        Target::FlatConstTable(_) => unreachable!("handled in invoke fast path"),
+        Target::Pattern(op) => {
+            let mut args = Vec::with_capacity(call.arguments.len());
+            for (shape, range) in &call.arguments {
+                let (value, _) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]).ok_or(invalid)?;
+                args.push(value);
+            }
+            let refs = args.iter().collect::<Vec<_>>();
+            Some(op.execute(&refs).map_err(|msg| { ctx.codec_error = Some(msg); FAULT_CODEC as u8 })?)
+        }
+        Target::ResumableBridge { callee, caller_frame } => {
+            let Some(host) = ctx.resumable_host else {
+                ctx.codec_error = Some(format!("resumable host not attached for {callee}"));
+                return Err(FAULT_HOST_CALL as u8);
+            };
+            ctx.sync_pure_heap_bytes();
+            let tail = (ctx.slice_granted as i128 - ctx.slice_fuel as i128).max(0) as u64;
+            ctx.slice_granted = 0;
+            ctx.slice_fuel = 0;
+            ctx.fuel_used = ctx.fuel_used.saturating_add(tail);
+            let avail_depth = ctx.call_rem_depth as usize;
+            if avail_depth == 0 {
+                return Err(super::FAULT_DEPTH as u8);
+            }
+            let mut args = Vec::with_capacity(call.arguments.len());
+            for (shape, range) in &call.arguments {
+                let (value, _) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]).ok_or(invalid)?;
+                args.push(value);
+            }
+            let base_mem = ctx.heap_bytes;
+            let callee_options = crate::eval::Options {
+                max_depth: avail_depth,
+                max_memory_bytes: ctx.max_memory_bytes.saturating_sub(base_mem),
+                max_output_bytes: ctx.max_output_bytes.saturating_sub(ctx.output.len()),
+                cancel: ctx.cancel.cloned(),
+                deadline: ctx.has_deadline.then_some(ctx.deadline),
+            };
+            ctx.used_resumable_bridge = true;
+            let mut caller_frames = ctx.native_frames.clone();
+            caller_frames.push(caller_frame.clone());
+            let outcome = host.call_resumable(callee, &args, callee_options, caller_frames);
+            if !outcome.output.is_empty() {
+                let needed = ctx.output.len().saturating_add(outcome.output.len());
+                if needed > ctx.max_output_bytes {
+                    return Err(super::FAULT_OUTPUT as u8);
+                }
+                if !super::map::check_mem(ctx, outcome.output.len()) {
+                    return Err(FAULT_MEMORY as u8);
+                }
+                ctx.output.extend_from_slice(&outcome.output);
+            }
+            ctx.fuel_used = ctx.fuel_used.saturating_add(outcome.stats.fuel_used);
+            let next_slice = if ctx.quantum_limit != u64::MAX {
+                ctx.quantum_limit.saturating_sub(ctx.fuel_used).min(super::FUEL_SLICE as u64) as i64
+            } else {
+                super::FUEL_SLICE
+            };
+            ctx.slice_granted = next_slice;
+            ctx.slice_fuel = next_slice;
+            let reached_rem = ctx.call_rem_depth.saturating_sub(outcome.stats.max_depth as u64);
+            ctx.peak_depth = ctx.peak_depth.min(reached_rem);
+            ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(base_mem.saturating_add(outcome.stats.peak_memory_bytes));
+            if let Some(error) = outcome.error {
+                ctx.bridge_error = Some(error);
+                return Err(super::FAULT_BRIDGE as u8);
+            }
+            outcome.reply
+        }
+        Target::NativeFramePush(_) | Target::NativeFramePop => unreachable!(),
+    };
+    match (&call.result, result) {
+        (None, None) => {},
+        (Some(shape), Some(value)) => {
+            shape.validate_value(&value).map_err(|e| { ctx.codec_error = Some(e.0); FAULT_CODEC as u8 })?;
+            let bytes = crate::eval::typed_logical_bytes(&value, shape).map_err(|_| FAULT_MEMORY as u8)?;
+            if bytes > ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) { return Err(FAULT_MEMORY as u8); }
+            match value {
+                super::Value::U64(n) => { ctx.ret_slots[0] = n; }
+                super::Value::I64(n) => { ctx.ret_slots[0] = n as u64; }
+                super::Value::Bool(b) => { ctx.ret_slots[0] = u64::from(b); }
+                super::Value::Text(text) => {
+                    if !super::map::check_mem(ctx,text.capacity()) {return Err(FAULT_MEMORY as u8);}
+                    ctx.ret_slots[0]=ctx.texts.len() as u64;
+                    ctx.texts.push(text);
+                }
+                super::Value::Bytes(bytes) => {
+                    if !super::map::check_mem(ctx,bytes.capacity()) {return Err(FAULT_MEMORY as u8);}
+                    ctx.ret_slots[0]=super::binary::push_view(ctx,super::binary::CowBinary::from_shared(&bytes)).ok_or(FAULT_MEMORY as u8)?;
+                }
+                scalar_or_pattern => {
+                    let mut slots = Vec::new();
+                    let encoded = encode_entry_value(ctx,shape,&scalar_or_pattern,&mut slots);
+                    if ctx.fault==FAULT_MEMORY || ctx.heap_bytes>ctx.max_memory_bytes {return Err(FAULT_MEMORY as u8);}
+                    encoded.ok_or(invalid)?;
+                    ctx.ret_slots.get_mut(..slots.len()).ok_or(invalid)?.copy_from_slice(&slots);
+                }
+            }
+        }
+        _ => { ctx.codec_error = Some("host result does not match its declaration".into()); return Err(FAULT_HOST_CALL as u8); }
+    }
+    if ctx.slice_fuel <= 0 {
+        let control = super::jit_safepoint(ctx);
+        if control != 0 { return Err(control); }
+    }
+    Ok(())
+}
+
+#[inline]
+fn finish_result_u64(ctx: &mut JitContext, res: Result<u64, String>) -> u8 {
+    match res {
+        Ok(v) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = v;
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.texts.push(msg);
+        }
+    }
+    ctx.slice_fuel -= 2;
+    if ctx.slice_fuel <= 0 {
+        return super::jit_safepoint(ctx);
+    }
+    0
+}
+
+
+#[inline]
+fn finish_result_opt_u64(ctx: &mut JitContext, res: Result<Option<u64>, String>) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+        }
+        Ok(Some(v)) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = v;
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.ret_slots[2] = 0;
+            ctx.texts.push(msg);
+        }
+    }
+    ctx.slice_fuel -= 2;
+    if ctx.slice_fuel <= 0 {
+        return super::jit_safepoint(ctx);
+    }
+    0
+}
+
+#[inline]
+fn finish_result_opt_small_bytes(
+    ctx: &mut JitContext,
+    res: Result<Option<cel_table::SmallBytes>, String>,
+) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+        }
+        Ok(Some(bytes)) => {
+            let len = bytes.len();
+            if len > 23 && !super::map::check_mem(ctx, len) {
+                return FAULT_MEMORY as u8;
+            }
+            let Some(handle) = super::binary::push_small_bytes(ctx, bytes) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = handle;
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.ret_slots[2] = 0;
+            ctx.texts.push(msg);
+        }
+    }
+    ctx.slice_fuel -= 2;
+    if ctx.slice_fuel <= 0 {
+        return super::jit_safepoint(ctx);
+    }
+    0
+}
+
+#[inline]
+fn finish_result_opt_pair(
+    ctx: &mut JitContext,
+    res: Result<Option<(cel_table::SmallBytes, cel_table::SmallBytes)>, String>,
+) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[3] = 0;
+        }
+        Ok(Some((key, val))) => {
+            let ks = key;
+            let vs = val;
+            if ks.len() <= super::binary::INLINE_BIN_CAP
+                && vs.len() <= super::binary::INLINE_BIN_CAP
+            {
+                let need = 2 * size_of::<super::vec::VecHeader<u8>>();
+                if !super::map::check_mem(ctx, need) {
+                    return FAULT_MEMORY as u8;
+                }
+                if ctx.binaries.len() + 2 > ctx.binaries.capacity()
+                    || ctx.binary_headers.len() + 2 > ctx.binary_headers.capacity()
+                    || ctx.binary_caps.len() + 2 > ctx.binary_caps.capacity()
+                {
+                    super::binary::reserve_additional(ctx, 64);
+                }
+                let kh = super::binary::push_slice_prechecked(ctx, ks.as_slice());
+                let vh = super::binary::push_slice_prechecked(ctx, vs.as_slice());
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = 1;
+                ctx.ret_slots[2] = kh;
+                ctx.ret_slots[3] = vh;
+                return 0;
+            }
+            let extra = (if ks.len() > 23 { ks.len() } else { 0 })
+                + (if vs.len() > 23 { vs.len() } else { 0 });
+            if extra > 0 && !super::map::check_mem(ctx, extra) {
+                return FAULT_MEMORY as u8;
+            }
+            let Some(kh) = super::binary::push_small_bytes(ctx, ks) else {
+                return FAULT_MEMORY as u8;
+            };
+            let Some(vh) = super::binary::push_small_bytes(ctx, vs) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = kh;
+            ctx.ret_slots[3] = vh;
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[3] = 0;
+            ctx.texts.push(msg);
+        }
+    }
+    ctx.slice_fuel -= 2;
+    if ctx.slice_fuel <= 0 {
+        return super::jit_safepoint(ctx);
+    }
+    0
+}
+
+fn push_pair_vec<K: AsRef<[u8]>>(
+    ctx: &mut JitContext,
+    pairs: Vec<(K, cel_table::SmallBytes)>,
+) -> Option<u64> {
+    let count = pairs.len();
+    let mut data = super::vec::try_alloc_words(ctx, count.checked_mul(2)?)?;
+    let mut total_bytes = count.checked_mul(2)?.checked_mul(size_of::<super::vec::VecHeader<u8>>())?;
+    for (k, v) in &pairs {
+        let kl = k.as_ref().len();
+        let vl = v.len();
+        if kl > 23 { total_bytes = total_bytes.saturating_add(kl); }
+        if vl > 23 { total_bytes = total_bytes.saturating_add(vl); }
+    }
+    if total_bytes > 0 && !super::map::check_mem(ctx, total_bytes) {
+        return None;
+    }
+    super::binary::reserve_additional(ctx, count * 2);
+    for (k, v) in pairs {
+        let kh = super::binary::push_slice_prechecked(ctx, k.as_ref());
+        let vh = super::binary::push_slice_prechecked(ctx, v.as_slice());
+        data.push(kh);
+        data.push(vh);
+    }
+    let max_len = celc_mir::sum_layout::max_container_items().max(count);
+    Some(super::vec::push_vec(
+        ctx,
+        super::vec::JitVec {
+            elem_slots: 2,
+            elem_shape_id: super::BINARY_PAIR_PLAN_ID,
+            max_len,
+            capacity: count,
+            data,
+        },
+    ))
+}
+
+#[inline]
+fn get_or_cache_table_slot<'a>(
+    cached: &'a mut Option<crate::concurrent::TableSlot>,
+    reg: &crate::concurrent::Registry,
+    id: u64,
+) -> Option<&'a crate::concurrent::TableSlot> {
+    let hit = cached
+        .as_ref()
+        .is_some_and(|slot| slot.id == id && !slot.is_closed());
+    if !hit {
+        *cached = reg.clone_table_slot(id);
+    }
+    cached.as_ref()
+}
+
+#[inline]
+fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
+    let host = ctx.table_point_host?;
+    match fast {
+        FastTableOp::MonotonicNs => {
+            ctx.ret_slots[0] = host.monotonic_raw("monotonic_ns")?;
+            ctx.slice_fuel -= 1;
+            Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
+        }
+        FastTableOp::MonotonicUs => {
+            ctx.ret_slots[0] = host.monotonic_raw("monotonic_us")?;
+            ctx.slice_fuel -= 1;
+            Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
+        }
+        FastTableOp::MonotonicMs => {
+            ctx.ret_slots[0] = host.monotonic_raw("monotonic_ms")?;
+            ctx.slice_fuel -= 1;
+            Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
+        }
+        FastTableOp::PdictGet => {
+            if let Some(cell) = ctx.pdict_cell {
+                let dict_ref = cell.borrow();
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[0] as usize)?;
+                let found_handle = match dict_ref.as_deref().and_then(|d| d.get_ref(key)) {
+                    None => {
+                        drop(dict_ref);
+                        ctx.ret_slots[0] = 0;
+                        ctx.ret_slots[1] = 0;
+                        ctx.ret_slots[2] = 0;
+                        ctx.slice_fuel -= 2;
+                        return Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 });
+                    }
+                    Some(bytes) => {
+                        let slice = bytes.as_slice();
+                        if slice.len() > 23 && !super::map::check_mem(ctx, slice.len()) {
+                            return Some(FAULT_MEMORY as u8);
+                        }
+                        let Some(h) = super::binary::push_slice(ctx, slice) else {
+                            return Some(FAULT_MEMORY as u8);
+                        };
+                        h
+                    }
+                };
+                drop(dict_ref);
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = 1;
+                ctx.ret_slots[2] = found_handle;
+                ctx.slice_fuel -= 2;
+                return Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 });
+            }
+            let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[0] as usize)?;
+            let res = host.pdict_get_raw(key)?;
+            Some(finish_result_opt_small_bytes(ctx, res))
+        }
+        FastTableOp::PdictPut => {
+            let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[0] as usize)?;
+            let val = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+            let res = if let Some(cell) = ctx.pdict_cell {
+                crate::process_dict::put_raw(&mut cell.borrow_mut(), key, val)
+            } else {
+                host.pdict_put_raw(key, val)?
+            };
+            Some(finish_result_opt_small_bytes(ctx, res))
+        }
+        FastTableOp::PdictErase => {
+            let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[0] as usize)?;
+            let res = if let Some(cell) = ctx.pdict_cell {
+                crate::process_dict::erase_raw(&mut cell.borrow_mut(), key)
+            } else {
+                host.pdict_erase_raw(key)?
+            };
+            Some(finish_result_opt_small_bytes(ctx, res))
+        }
+        FastTableOp::PdictEntries => {
+            if let Some(cell) = ctx.pdict_cell {
+                let dict_ref = cell.borrow();
+                let count = dict_ref.as_deref().map_or(0, |d| d.len());
+                let Some(mut data) = super::vec::try_alloc_words(ctx, count.checked_mul(2)?) else {
+                    return Some(FAULT_MEMORY as u8);
+                };
+                let hdr_bytes = count.saturating_mul(2).saturating_mul(size_of::<super::vec::VecHeader<u8>>());
+                if hdr_bytes > 0 && !super::map::check_mem(ctx, hdr_bytes) {
+                    return Some(FAULT_MEMORY as u8);
+                }
+                super::binary::reserve_additional(ctx, count * 2);
+                if let Some(d) = dict_ref.as_deref() {
+                    for (k, v) in d.iter() {
+                        let ks = k.as_slice();
+                        let vs = v.as_slice();
+                        if (ks.len() > 23 || vs.len() > 23)
+                            && !super::map::check_mem(
+                                ctx,
+                                (if ks.len() > 23 { ks.len() } else { 0 })
+                                    + (if vs.len() > 23 { vs.len() } else { 0 }),
+                            )
+                        {
+                            return Some(FAULT_MEMORY as u8);
+                        }
+                        let kh = super::binary::push_small_bytes_ref_prechecked(ctx, k);
+                        let vh = super::binary::push_small_bytes_ref_prechecked(ctx, v);
+                        data.push(kh);
+                        data.push(vh);
+                    }
+                }
+                drop(dict_ref);
+                let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                let vh = super::vec::push_vec(
+                    ctx,
+                    super::vec::JitVec {
+                        elem_slots: 2,
+                        elem_shape_id: super::BINARY_PAIR_PLAN_ID,
+                        max_len,
+                        capacity: count,
+                        data,
+                    },
+                );
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = vh;
+                ctx.slice_fuel -= 2 + count as i64;
+                return Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 });
+            }
+            let res = host.pdict_entries_raw()?;
+            match res {
+                Ok(pairs) => {
+                    let count = pairs.len() as i64;
+                    let Some(vh) = push_pair_vec(ctx, pairs) else {
+                        return Some(FAULT_MEMORY as u8);
+                    };
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = vh;
+                    ctx.slice_fuel -= 2 + count;
+                }
+                Err(msg) => {
+                    if !super::map::check_mem(ctx, msg.capacity()) {
+                        return Some(FAULT_MEMORY as u8);
+                    }
+                    ctx.ret_slots[0] = 1;
+                    ctx.ret_slots[1] = ctx.texts.len() as u64;
+                    ctx.texts.push(msg);
+                    ctx.slice_fuel -= 2;
+                }
+            }
+            Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
+        }
+        FastTableOp::PdictSize => {
+            let res = if let Some(cell) = ctx.pdict_cell {
+                Ok(crate::process_dict::size_raw(&cell.borrow()))
+            } else {
+                host.pdict_size_raw()?
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::TableGet { ordered } => {
+            let id = ctx.arg_slots[0];
+            let res = if let Some((owner, reg)) = ctx.table_registry {
+                if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                    let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                    crate::concurrent::Registry::table_get_on_slot(slot, owner, ordered, key)
+                } else {
+                    Err("closed, foreign or incorrect shared resource handle".into())
+                }
+            } else {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                host.table_get_raw(ordered, id, key)?
+            };
+            Some(finish_result_opt_small_bytes(ctx, res))
+        }
+        FastTableOp::TablePut { ordered, if_absent } => {
+            let id = ctx.arg_slots[0];
+            let res = if let Some((owner, reg)) = ctx.table_registry {
+                if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                    let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                    let val = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                    crate::concurrent::Registry::table_put_on_slot(slot, owner, ordered, key, val, if_absent)
+                        .map(u64::from)
+                } else {
+                    Err("closed, foreign or incorrect shared resource handle".into())
+                }
+            } else {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let val = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                host.table_put_raw(ordered, id, key, val, if_absent)?.map(u64::from)
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::TableRemove { ordered } => {
+            let id = ctx.arg_slots[0];
+            let res = if let Some((owner, reg)) = ctx.table_registry {
+                if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                    let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                    crate::concurrent::Registry::table_remove_on_slot(slot, owner, ordered, key)
+                        .map(u64::from)
+                } else {
+                    Err("closed, foreign or incorrect shared resource handle".into())
+                }
+            } else {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                host.table_remove_raw(ordered, id, key)?.map(u64::from)
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::TableLen { ordered } => {
+            let id = ctx.arg_slots[0];
+            let res = if let Some((owner, reg)) = ctx.table_registry {
+                if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                    crate::concurrent::Registry::table_len_on_slot(slot, owner, ordered)
+                } else {
+                    Err("closed, foreign or incorrect shared resource handle".into())
+                }
+            } else {
+                host.table_len_raw(ordered, id)?
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::TableWhereis { module } => {
+            let (_, reg) = ctx.table_registry?;
+            let name = super::text::resolve_str(ctx, ctx.arg_slots[0])?;
+            let found = reg.table_whereis_raw(module, name);
+            Some(finish_result_opt_u64(ctx, Ok(found)))
+        }
+        FastTableOp::TableScan => {
+            let id = ctx.arg_slots[0];
+            let cursor = ctx.arg_slots[1];
+            let limit = ctx.arg_slots[2];
+            if let Some((owner, reg)) = ctx.table_registry {
+                let slot_opt = {
+                    let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+                    if !hit {
+                        ctx.cached_table = reg.clone_table_slot(id);
+                    }
+                    ctx.cached_table.clone()
+                };
+                if let Some(slot) = slot_opt {
+                    let cap_hint = (limit.min(256) as usize).saturating_mul(2);
+                    let mut data = super::arena::ArenaVec::new_in(super::arena::Arena);
+                    let mut mem_fault = false;
+                    let scan_res = crate::concurrent::Registry::table_scan_for_each_on_slot(
+                        &slot,
+                        owner,
+                        cursor,
+                        limit,
+                        |ks, vs| -> Result<(), u8> {
+                            if data.is_empty() {
+                                if !super::map::check_mem(ctx, cap_hint.saturating_mul(8)) {
+                                    mem_fault = true;
+                                    return Err(FAULT_MEMORY as u8);
+                                }
+                                data.reserve(cap_hint);
+                                super::binary::reserve_additional(ctx, cap_hint);
+                            }
+                            let need = 2 * size_of::<super::vec::VecHeader<u8>>()
+                                + (if ks.len() > 23 { ks.len() } else { 0 })
+                                + (if vs.len() > 23 { vs.len() } else { 0 });
+                            if !super::map::check_mem(ctx, need) {
+                                mem_fault = true;
+                                return Err(FAULT_MEMORY as u8);
+                            }
+                            if ctx.binaries.len() + 2 > ctx.binaries.capacity()
+                                || ctx.binary_headers.len() + 2 > ctx.binary_headers.capacity()
+                                || ctx.binary_caps.len() + 2 > ctx.binary_caps.capacity()
+                            {
+                                super::binary::reserve_additional(ctx, 64);
+                            }
+                            let kh = super::binary::push_small_bytes_ref_prechecked(ctx, ks);
+                            let vh = super::binary::push_small_bytes_ref_prechecked(ctx, vs);
+                            data.push(kh);
+                            data.push(vh);
+                            Ok(())
+                        },
+                    );
+                    drop(slot);
+                    if mem_fault {
+                        return Some(FAULT_MEMORY as u8);
+                    }
+                    match scan_res {
+                        Ok(Ok((next, count))) => {
+                            let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                            let vh = super::vec::push_vec(
+                                ctx,
+                                super::vec::JitVec {
+                                    elem_slots: 2,
+                                    elem_shape_id: super::BINARY_PAIR_PLAN_ID,
+                                    max_len,
+                                    capacity: count,
+                                    data,
+                                },
+                            );
+                            ctx.ret_slots[0] = 0;
+                            ctx.ret_slots[1] = next;
+                            ctx.ret_slots[2] = vh;
+                            ctx.slice_fuel -= 2 + count as i64;
+                        }
+                        Ok(Err(msg)) => {
+                            if !super::map::check_mem(ctx, msg.capacity()) {
+                                return Some(FAULT_MEMORY as u8);
+                            }
+                            ctx.ret_slots[0] = 1;
+                            ctx.ret_slots[1] = ctx.texts.len() as u64;
+                            ctx.ret_slots[2] = 0;
+                            ctx.texts.push(msg);
+                            ctx.slice_fuel -= 2;
+                        }
+                        Err(fault) => return Some(fault),
+                    }
+                    return Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 });
+                }
+            }
+            let res = host.table_scan_raw(id, cursor, limit)?;
+            match res {
+                Ok((next, pairs)) => {
+                    let count = pairs.len() as i64;
+                    let Some(vh) = push_pair_vec(ctx, pairs) else {
+                        return Some(FAULT_MEMORY as u8);
+                    };
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = next;
+                    ctx.ret_slots[2] = vh;
+                    ctx.slice_fuel -= 2 + count;
+                }
+                Err(msg) => {
+                    if !super::map::check_mem(ctx, msg.capacity()) {
+                        return Some(FAULT_MEMORY as u8);
+                    }
+                    ctx.ret_slots[0] = 1;
+                    ctx.ret_slots[1] = ctx.texts.len() as u64;
+                    ctx.ret_slots[2] = 0;
+                    ctx.texts.push(msg);
+                    ctx.slice_fuel -= 2;
+                }
+            }
+            Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
+        }
+        FastTableOp::OrderedFirst => {
+            let id = ctx.arg_slots[0];
+            let res = if let Some((owner, reg)) = ctx.table_registry {
+                if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                    crate::concurrent::Registry::ordered_first_on_slot(slot, owner)
+                } else {
+                    Err("closed, foreign or incorrect shared resource handle".into())
+                }
+            } else {
+                host.ordered_table_first_raw(id)?
+            };
+            Some(finish_result_opt_pair(ctx, res))
+        }
+        FastTableOp::OrderedNext => {
+            let id = ctx.arg_slots[0];
+            let res = if let Some((owner, reg)) = ctx.table_registry {
+                if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                    let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                    crate::concurrent::Registry::ordered_next_on_slot(slot, owner, key)
+                } else {
+                    Err("closed, foreign or incorrect shared resource handle".into())
+                }
+            } else {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                host.ordered_table_next_raw(id, key)?
+            };
+            Some(finish_result_opt_pair(ctx, res))
+        }
+        FastTableOp::OrderedLast => {
+            let id = ctx.arg_slots[0];
+            let res = if let Some((owner, reg)) = ctx.table_registry {
+                if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                    crate::concurrent::Registry::ordered_last_on_slot(slot, owner)
+                } else {
+                    Err("closed, foreign or incorrect shared resource handle".into())
+                }
+            } else {
+                host.ordered_table_last_raw(id)?
+            };
+            Some(finish_result_opt_pair(ctx, res))
+        }
+        FastTableOp::OrderedPrev => {
+            let id = ctx.arg_slots[0];
+            let res = if let Some((owner, reg)) = ctx.table_registry {
+                if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                    let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                    crate::concurrent::Registry::ordered_prev_on_slot(slot, owner, key)
+                } else {
+                    Err("closed, foreign or incorrect shared resource handle".into())
+                }
+            } else {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                host.ordered_table_prev_raw(id, key)?
+            };
+            Some(finish_result_opt_pair(ctx, res))
+        }
+        FastTableOp::OrderedRange => {
+            let id = ctx.arg_slots[0];
+            let limit = ctx.arg_slots[3];
+            if let Some((owner, reg)) = ctx.table_registry {
+                let slot_opt = {
+                    let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+                    if !hit {
+                        ctx.cached_table = reg.clone_table_slot(id);
+                    }
+                    ctx.cached_table.clone()
+                };
+                if let Some(slot) = slot_opt {
+                    // Copy short start/end bounds onto the stack so ctx.binary_headers can grow freely while streaming.
+                    let (start_buf, end_buf) = {
+                        let st = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                        let en = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                        (cel_table::SmallBytes::from_slice(st), cel_table::SmallBytes::from_slice(en))
+                    };
+                    let cap_hint = (limit.min(256) as usize).saturating_mul(2);
+                    let mut data = super::arena::ArenaVec::new_in(super::arena::Arena);
+                    let mut mem_fault = false;
+                    let range_res = crate::concurrent::Registry::ordered_range_for_each_on_slot(
+                        &slot,
+                        owner,
+                        start_buf.as_slice(),
+                        end_buf.as_slice(),
+                        limit,
+                        |ks, vs| -> Result<(), u8> {
+                            if data.is_empty() {
+                                if !super::map::check_mem(ctx, cap_hint.saturating_mul(8)) {
+                                    mem_fault = true;
+                                    return Err(FAULT_MEMORY as u8);
+                                }
+                                data.reserve(cap_hint);
+                                super::binary::reserve_additional(ctx, cap_hint);
+                            }
+                            let need = 2 * size_of::<super::vec::VecHeader<u8>>()
+                                + (if ks.len() > 23 { ks.len() } else { 0 })
+                                + (if vs.len() > 23 { vs.len() } else { 0 });
+                            if !super::map::check_mem(ctx, need) {
+                                mem_fault = true;
+                                return Err(FAULT_MEMORY as u8);
+                            }
+                            if ctx.binaries.len() + 2 > ctx.binaries.capacity()
+                                || ctx.binary_headers.len() + 2 > ctx.binary_headers.capacity()
+                                || ctx.binary_caps.len() + 2 > ctx.binary_caps.capacity()
+                            {
+                                super::binary::reserve_additional(ctx, 64);
+                            }
+                            let kh = super::binary::push_small_bytes_ref_prechecked(ctx, ks);
+                            let vh = super::binary::push_small_bytes_ref_prechecked(ctx, vs);
+                            data.push(kh);
+                            data.push(vh);
+                            Ok(())
+                        },
+                    );
+                    if mem_fault {
+                        return Some(FAULT_MEMORY as u8);
+                    }
+                    match range_res {
+                        Ok(count) => {
+                            let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                            let vh = super::vec::push_vec(
+                                ctx,
+                                super::vec::JitVec {
+                                    elem_slots: 2,
+                                    elem_shape_id: super::BINARY_PAIR_PLAN_ID,
+                                    max_len,
+                                    capacity: count,
+                                    data,
+                                },
+                            );
+                            ctx.ret_slots[0] = 0;
+                            ctx.ret_slots[1] = vh;
+                            ctx.slice_fuel -= 2 + count as i64;
+                        }
+                        Err(Ok(msg)) => {
+                            if !super::map::check_mem(ctx, msg.capacity()) {
+                                return Some(FAULT_MEMORY as u8);
+                            }
+                            ctx.ret_slots[0] = 1;
+                            ctx.ret_slots[1] = ctx.texts.len() as u64;
+                            ctx.texts.push(msg);
+                            ctx.slice_fuel -= 2;
+                        }
+                        Err(Err(code)) => return Some(code),
+                    }
+                } else {
+                    let msg: String = "closed, foreign or incorrect shared resource handle".into();
+                    if !super::map::check_mem(ctx, msg.capacity()) {
+                        return Some(FAULT_MEMORY as u8);
+                    }
+                    ctx.ret_slots[0] = 1;
+                    ctx.ret_slots[1] = ctx.texts.len() as u64;
+                    ctx.texts.push(msg);
+                    ctx.slice_fuel -= 2;
+                }
+            } else {
+                let start = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let end = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                let res = host.ordered_table_range_raw(id, start, end, limit)?;
+                match res {
+                    Ok(pairs) => {
+                        let count = pairs.len() as i64;
+                        let Some(vh) = push_pair_vec(ctx, pairs) else {
+                            return Some(FAULT_MEMORY as u8);
+                        };
+                        ctx.ret_slots[0] = 0;
+                        ctx.ret_slots[1] = vh;
+                        ctx.slice_fuel -= 2 + count;
+                    }
+                    Err(msg) => {
+                        if !super::map::check_mem(ctx, msg.capacity()) {
+                            return Some(FAULT_MEMORY as u8);
+                        }
+                        ctx.ret_slots[0] = 1;
+                        ctx.ret_slots[1] = ctx.texts.len() as u64;
+                        ctx.texts.push(msg);
+                        ctx.slice_fuel -= 2;
+                    }
+                }
+            }
+            Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
+        }
+        FastTableOp::OrderedPrefix => {
+            let id = ctx.arg_slots[0];
+            let limit = ctx.arg_slots[2];
+            if let Some((owner, reg)) = ctx.table_registry {
+                let slot_opt = {
+                    let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+                    if !hit {
+                        ctx.cached_table = reg.clone_table_slot(id);
+                    }
+                    ctx.cached_table.clone()
+                };
+                if let Some(slot) = slot_opt {
+                    let prefix_buf = {
+                        let pre = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                        cel_table::SmallBytes::from_slice(pre)
+                    };
+                    let cap_hint = (limit.min(256) as usize).saturating_mul(2);
+                    let mut data = super::arena::ArenaVec::new_in(super::arena::Arena);
+                    let mut mem_fault = false;
+                    let prefix_res = crate::concurrent::Registry::ordered_prefix_for_each_on_slot(
+                        &slot,
+                        owner,
+                        prefix_buf.as_slice(),
+                        limit,
+                        |ks, vs| -> Result<(), u8> {
+                            if data.is_empty() {
+                                if !super::map::check_mem(ctx, cap_hint.saturating_mul(8)) {
+                                    mem_fault = true;
+                                    return Err(FAULT_MEMORY as u8);
+                                }
+                                data.reserve(cap_hint);
+                                super::binary::reserve_additional(ctx, cap_hint);
+                            }
+                            let need = 2 * size_of::<super::vec::VecHeader<u8>>()
+                                + (if ks.len() > 23 { ks.len() } else { 0 })
+                                + (if vs.len() > 23 { vs.len() } else { 0 });
+                            if !super::map::check_mem(ctx, need) {
+                                mem_fault = true;
+                                return Err(FAULT_MEMORY as u8);
+                            }
+                            if ctx.binaries.len() + 2 > ctx.binaries.capacity()
+                                || ctx.binary_headers.len() + 2 > ctx.binary_headers.capacity()
+                                || ctx.binary_caps.len() + 2 > ctx.binary_caps.capacity()
+                            {
+                                super::binary::reserve_additional(ctx, 64);
+                            }
+                            let kh = super::binary::push_small_bytes_ref_prechecked(ctx, ks);
+                            let vh = super::binary::push_small_bytes_ref_prechecked(ctx, vs);
+                            data.push(kh);
+                            data.push(vh);
+                            Ok(())
+                        },
+                    );
+                    if mem_fault {
+                        return Some(FAULT_MEMORY as u8);
+                    }
+                    match prefix_res {
+                        Ok(count) => {
+                            let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                            let vh = super::vec::push_vec(
+                                ctx,
+                                super::vec::JitVec {
+                                    elem_slots: 2,
+                                    elem_shape_id: super::BINARY_PAIR_PLAN_ID,
+                                    max_len,
+                                    capacity: count,
+                                    data,
+                                },
+                            );
+                            ctx.ret_slots[0] = 0;
+                            ctx.ret_slots[1] = vh;
+                            ctx.slice_fuel -= 2 + count as i64;
+                        }
+                        Err(Ok(msg)) => {
+                            if !super::map::check_mem(ctx, msg.capacity()) {
+                                return Some(FAULT_MEMORY as u8);
+                            }
+                            ctx.ret_slots[0] = 1;
+                            ctx.ret_slots[1] = ctx.texts.len() as u64;
+                            ctx.texts.push(msg);
+                            ctx.slice_fuel -= 2;
+                        }
+                        Err(Err(code)) => return Some(code),
+                    }
+                } else {
+                    let msg: String = "closed, foreign or incorrect shared resource handle".into();
+                    if !super::map::check_mem(ctx, msg.capacity()) {
+                        return Some(FAULT_MEMORY as u8);
+                    }
+                    ctx.ret_slots[0] = 1;
+                    ctx.ret_slots[1] = ctx.texts.len() as u64;
+                    ctx.texts.push(msg);
+                    ctx.slice_fuel -= 2;
+                }
+                Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
+            } else {
+                None
+            }
+        }
+        FastTableOp::AtomicLoadU64 => {
+            let res = ctx.table_registry.map(|(_, r)| r).or_else(|| host.atomic_registry())?.atomic_u64(crate::concurrent::AtomicU64Op::Load, ctx.arg_slots[0], 0);
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::AtomicStoreU64 => {
+            let res = ctx.table_registry.map(|(_, r)| r).or_else(|| host.atomic_registry())?.atomic_u64(crate::concurrent::AtomicU64Op::Store, ctx.arg_slots[0], ctx.arg_slots[1]);
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::AtomicFetchAddU64 => {
+            let res = ctx.table_registry.map(|(_, r)| r).or_else(|| host.atomic_registry())?.atomic_u64(crate::concurrent::AtomicU64Op::FetchAdd, ctx.arg_slots[0], ctx.arg_slots[1]);
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::EtsInsertU64_4 => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let c0 = ctx.arg_slots[1];
+            let c1 = ctx.arg_slots[2];
+            let c2 = ctx.arg_slots[3];
+            let c3 = ctx.arg_slots[4];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::ets_insert_u64_4_on_slot(slot, owner, c0, c1, c2, c3)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::EtsLen => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::ets_len_on_slot(slot, owner)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::EtsLookupElementU64 => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let key = ctx.arg_slots[1];
+            let col = ctx.arg_slots[2];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::ets_lookup_element_u64_on_slot(slot, owner, key, col)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_opt_u64(ctx, res))
+        }
+        FastTableOp::EtsUpdateCounterU64 => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let key = ctx.arg_slots[1];
+            let col = ctx.arg_slots[2];
+            let delta = ctx.arg_slots[3] as i64;
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::ets_update_counter_u64_on_slot(slot, owner, key, col, delta)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::EtsUpdateElementU64 => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let key = ctx.arg_slots[1];
+            let col = ctx.arg_slots[2];
+            let val = ctx.arg_slots[3];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::ets_update_element_u64_on_slot(slot, owner, key, col, val)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::EtsMemberU64 => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let key = ctx.arg_slots[1];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::ets_member_u64_on_slot(slot, owner, key)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::EtsDeleteU64 => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let key = ctx.arg_slots[1];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::ets_delete_u64_on_slot(slot, owner, key)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::CacheGet => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::cache_get_on_slot(slot, owner, key)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_opt_small_bytes(ctx, res))
+        }
+        FastTableOp::CachePut => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let val = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                crate::concurrent::Registry::cache_put_on_slot(slot, owner, key, val).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::CacheRemove => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::cache_remove_on_slot(slot, owner, key).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::CacheLen => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::cache_len_on_slot(slot, owner)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::BagInsert { duplicate } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let val = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                crate::concurrent::Registry::bag_insert_on_slot(slot, owner, duplicate, key, val).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::BagContains { duplicate } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let val = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                crate::concurrent::Registry::bag_contains_on_slot(slot, owner, duplicate, key, val).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::BagCount { duplicate } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::bag_count_on_slot(slot, owner, duplicate, key)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::BagDeleteKey { duplicate } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::bag_delete_key_on_slot(slot, owner, duplicate, key)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::BagDeleteObject { duplicate } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let val = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                crate::concurrent::Registry::bag_delete_object_on_slot(slot, owner, duplicate, key, val)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::BagLen { duplicate } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::bag_len_on_slot(slot, owner, duplicate)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::ZSetZadd => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let member = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let score = f64::from_bits(ctx.arg_slots[2]);
+                crate::concurrent::Registry::zset_zadd_on_slot(slot, owner, member, score).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::ZSetZincrby => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let member = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let delta = f64::from_bits(ctx.arg_slots[2]);
+                crate::concurrent::Registry::zset_zincrby_on_slot(slot, owner, member, delta).map(f64::to_bits)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::ZSetZscore => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let member = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::zset_zscore_on_slot(slot, owner, member).map(|o| o.map(f64::to_bits))
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_opt_u64(ctx, res))
+        }
+        FastTableOp::ZSetZrem => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let member = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::zset_zrem_on_slot(slot, owner, member).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::ZSetLen => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                crate::concurrent::Registry::zset_len_on_slot(slot, owner)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::CachePutEx => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let ttl_ms = ctx.arg_slots[3];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let val = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                crate::concurrent::Registry::cache_put_ex_on_slot(slot, owner, key, val, ttl_ms).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::CacheTtl => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::cache_ttl_on_slot(slot, owner, key)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_opt_u64(ctx, res))
+        }
+        FastTableOp::CacheTouch => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::cache_touch_on_slot(slot, owner, key).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::BagLookup { duplicate } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let slot_opt = {
+                let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+                if !hit {
+                    ctx.cached_table = reg.clone_table_slot(id);
+                }
+                ctx.cached_table.clone()
+            };
+            if let Some(slot) = slot_opt {
+                let key_buf = {
+                    let k = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                    cel_table::SmallBytes::from_slice(k)
+                };
+                let mut data = super::arena::ArenaVec::new_in(super::arena::Arena);
+                let mut mem_fault = false;
+                let res = crate::concurrent::Registry::bag_lookup_for_each_on_slot(
+                    &slot,
+                    owner,
+                    duplicate,
+                    key_buf.as_slice(),
+                    |vs| -> Result<(), u8> {
+                        if data.is_empty() {
+                            if !super::map::check_mem(ctx, 32 * 8) {
+                                mem_fault = true;
+                                return Err(FAULT_MEMORY as u8);
+                            }
+                            data.reserve(32);
+                            super::binary::reserve_additional(ctx, 32);
+                        }
+                        let need = size_of::<super::vec::VecHeader<u8>>()
+                            + (if vs.len() > 23 { vs.len() } else { 0 });
+                        if !super::map::check_mem(ctx, need) {
+                            mem_fault = true;
+                            return Err(FAULT_MEMORY as u8);
+                        }
+                        if ctx.binaries.len() + 1 > ctx.binaries.capacity()
+                            || ctx.binary_headers.len() + 1 > ctx.binary_headers.capacity()
+                            || ctx.binary_caps.len() + 1 > ctx.binary_caps.capacity()
+                        {
+                            super::binary::reserve_additional(ctx, 64);
+                        }
+                        let vh = super::binary::push_small_bytes_ref_prechecked(ctx, vs);
+                        data.push(vh);
+                        Ok(())
+                    },
+                );
+                if mem_fault {
+                    return Some(FAULT_MEMORY as u8);
+                }
+                match res {
+                    Ok(count) => {
+                        let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                        let vh = super::vec::push_vec(
+                            ctx,
+                            super::vec::JitVec {
+                                elem_slots: 1,
+                                elem_shape_id: super::BINARY_SINGLE_PLAN_ID,
+                                max_len,
+                                capacity: count,
+                                data,
+                            },
+                        );
+                        ctx.ret_slots[0] = 0;
+                        ctx.ret_slots[1] = vh;
+                        ctx.slice_fuel -= 2 + count as i64;
+                    }
+                    Err(Ok(msg)) => {
+                        if !super::map::check_mem(ctx, msg.capacity()) {
+                            return Some(FAULT_MEMORY as u8);
+                        }
+                        ctx.ret_slots[0] = 1;
+                        ctx.ret_slots[1] = ctx.texts.len() as u64;
+                        ctx.texts.push(msg);
+                        ctx.slice_fuel -= 2;
+                    }
+                    Err(Err(code)) => return Some(code),
+                }
+            } else {
+                let msg: String = "closed, foreign or incorrect shared resource handle".into();
+                if !super::map::check_mem(ctx, msg.capacity()) {
+                    return Some(FAULT_MEMORY as u8);
+                }
+                ctx.ret_slots[0] = 1;
+                ctx.ret_slots[1] = ctx.texts.len() as u64;
+                ctx.texts.push(msg);
+                ctx.slice_fuel -= 2;
+            }
+            Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
+        }
+        FastTableOp::ZSetZrank { reverse } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let member = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::zset_zrank_on_slot(slot, owner, member, reverse)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_opt_u64(ctx, res))
+        }
+        FastTableOp::ZSetZrange { reverse } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let start = ctx.arg_slots[1];
+            let stop = ctx.arg_slots[2];
+            let slot_opt = {
+                let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+                if !hit {
+                    ctx.cached_table = reg.clone_table_slot(id);
+                }
+                ctx.cached_table.clone()
+            };
+            if let Some(slot) = slot_opt {
+                let cap_hint = if stop >= start {
+                    (stop - start).saturating_add(1).min(256) as usize
+                } else {
+                    0
+                };
+                let mut data = super::arena::ArenaVec::new_in(super::arena::Arena);
+                let mut mem_fault = false;
+                let res = crate::concurrent::Registry::zset_zrange_for_each_on_slot(
+                    &slot,
+                    owner,
+                    start,
+                    stop,
+                    reverse,
+                    |member, score| -> Result<(), u8> {
+                        if data.is_empty() {
+                            let reserve_items = cap_hint.max(16);
+                            if !super::map::check_mem(ctx, reserve_items.saturating_mul(16)) {
+                                mem_fault = true;
+                                return Err(FAULT_MEMORY as u8);
+                            }
+                            data.reserve(reserve_items.saturating_mul(2));
+                            super::binary::reserve_additional(ctx, reserve_items);
+                        }
+                        let need = size_of::<super::vec::VecHeader<u8>>()
+                            + (if member.len() > 23 { member.len() } else { 0 });
+                        if !super::map::check_mem(ctx, need) {
+                            mem_fault = true;
+                            return Err(FAULT_MEMORY as u8);
+                        }
+                        if ctx.binaries.len() + 1 > ctx.binaries.capacity()
+                            || ctx.binary_headers.len() + 1 > ctx.binary_headers.capacity()
+                            || ctx.binary_caps.len() + 1 > ctx.binary_caps.capacity()
+                        {
+                            super::binary::reserve_additional(ctx, 64);
+                        }
+                        let mh = super::binary::push_small_bytes_ref_prechecked(ctx, member);
+                        data.push(mh);
+                        data.push(score.to_bits());
+                        Ok(())
+                    },
+                );
+                if mem_fault {
+                    return Some(FAULT_MEMORY as u8);
+                }
+                match res {
+                    Ok(count) => {
+                        let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                        let vh = super::vec::push_vec(
+                            ctx,
+                            super::vec::JitVec {
+                                elem_slots: 2,
+                                elem_shape_id: super::BINARY_F64_PAIR_PLAN_ID,
+                                max_len,
+                                capacity: count,
+                                data,
+                            },
+                        );
+                        ctx.ret_slots[0] = 0;
+                        ctx.ret_slots[1] = vh;
+                        ctx.slice_fuel -= 2 + count as i64;
+                    }
+                    Err(Ok(msg)) => {
+                        if !super::map::check_mem(ctx, msg.capacity()) {
+                            return Some(FAULT_MEMORY as u8);
+                        }
+                        ctx.ret_slots[0] = 1;
+                        ctx.ret_slots[1] = ctx.texts.len() as u64;
+                        ctx.texts.push(msg);
+                        ctx.slice_fuel -= 2;
+                    }
+                    Err(Err(code)) => return Some(code),
+                }
+            } else {
+                let msg: String = "closed, foreign or incorrect shared resource handle".into();
+                if !super::map::check_mem(ctx, msg.capacity()) {
+                    return Some(FAULT_MEMORY as u8);
+                }
+                ctx.ret_slots[0] = 1;
+                ctx.ret_slots[1] = ctx.texts.len() as u64;
+                ctx.texts.push(msg);
+                ctx.slice_fuel -= 2;
+            }
+            Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
+        }
+        FastTableOp::ZSetZrangeByScore => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let min_score = f64::from_bits(ctx.arg_slots[1]);
+            let max_score = f64::from_bits(ctx.arg_slots[2]);
+            let limit = ctx.arg_slots[3];
+            let slot_opt = {
+                let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+                if !hit {
+                    ctx.cached_table = reg.clone_table_slot(id);
+                }
+                ctx.cached_table.clone()
+            };
+            if let Some(slot) = slot_opt {
+                let cap_hint = limit.min(256) as usize;
+                let mut data = super::arena::ArenaVec::new_in(super::arena::Arena);
+                let mut mem_fault = false;
+                let res = crate::concurrent::Registry::zset_zrange_by_score_for_each_on_slot(
+                    &slot,
+                    owner,
+                    min_score,
+                    max_score,
+                    limit,
+                    |member, score| -> Result<(), u8> {
+                        if data.is_empty() {
+                            let reserve_items = cap_hint.max(16);
+                            if !super::map::check_mem(ctx, reserve_items.saturating_mul(16)) {
+                                mem_fault = true;
+                                return Err(FAULT_MEMORY as u8);
+                            }
+                            data.reserve(reserve_items.saturating_mul(2));
+                            super::binary::reserve_additional(ctx, reserve_items);
+                        }
+                        let need = size_of::<super::vec::VecHeader<u8>>()
+                            + (if member.len() > 23 { member.len() } else { 0 });
+                        if !super::map::check_mem(ctx, need) {
+                            mem_fault = true;
+                            return Err(FAULT_MEMORY as u8);
+                        }
+                        if ctx.binaries.len() + 1 > ctx.binaries.capacity()
+                            || ctx.binary_headers.len() + 1 > ctx.binary_headers.capacity()
+                            || ctx.binary_caps.len() + 1 > ctx.binary_caps.capacity()
+                        {
+                            super::binary::reserve_additional(ctx, 64);
+                        }
+                        let mh = super::binary::push_small_bytes_ref_prechecked(ctx, member);
+                        data.push(mh);
+                        data.push(score.to_bits());
+                        Ok(())
+                    },
+                );
+                if mem_fault {
+                    return Some(FAULT_MEMORY as u8);
+                }
+                match res {
+                    Ok(count) => {
+                        let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                        let vh = super::vec::push_vec(
+                            ctx,
+                            super::vec::JitVec {
+                                elem_slots: 2,
+                                elem_shape_id: super::BINARY_F64_PAIR_PLAN_ID,
+                                max_len,
+                                capacity: count,
+                                data,
+                            },
+                        );
+                        ctx.ret_slots[0] = 0;
+                        ctx.ret_slots[1] = vh;
+                        ctx.slice_fuel -= 2 + count as i64;
+                    }
+                    Err(Ok(msg)) => {
+                        if !super::map::check_mem(ctx, msg.capacity()) {
+                            return Some(FAULT_MEMORY as u8);
+                        }
+                        ctx.ret_slots[0] = 1;
+                        ctx.ret_slots[1] = ctx.texts.len() as u64;
+                        ctx.texts.push(msg);
+                        ctx.slice_fuel -= 2;
+                    }
+                    Err(Err(code)) => return Some(code),
+                }
+            } else {
+                let msg: String = "closed, foreign or incorrect shared resource handle".into();
+                if !super::map::check_mem(ctx, msg.capacity()) {
+                    return Some(FAULT_MEMORY as u8);
+                }
+                ctx.ret_slots[0] = 1;
+                ctx.ret_slots[1] = ctx.texts.len() as u64;
+                ctx.texts.push(msg);
+                ctx.slice_fuel -= 2;
+            }
+            Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
+        }
+        FastTableOp::MutexTryLock => {
+            let (owner, reg) = ctx.table_registry?;
+            if ctx.cached_mutex_scope.is_none() {
+                let scope = host.mutex_scope()?;
+                let Some(live) = scope.upgrade() else {
+                    return Some(finish_result_u64(ctx, Err("mutex caller has exited".into())));
+                };
+                ctx.cached_mutex_scope = Some((scope, live));
+            }
+            let id = ctx.arg_slots[0];
+            if ctx.cached_mutex.as_ref().is_none_or(|(cid, _)| *cid != id) {
+                if let Some(arc) = reg.mutex_arc(id) {
+                    ctx.cached_mutex = Some((id, arc));
+                } else {
+                    ctx.cached_mutex = None;
+                    return Some(finish_result_u64(ctx, Err("closed, foreign or incorrect shared resource handle".into())));
+                }
+            }
+            let (scope, live) = ctx.cached_mutex_scope.as_ref().unwrap();
+            let (_, arc) = ctx.cached_mutex.as_ref().unwrap();
+            let res = match arc.try_lock_with_live(scope, live, owner) {
+                Ok(v) => Ok(v),
+                Err(_) => {
+                    let scope_clone = scope.clone();
+                    ctx.cached_mutex = None;
+                    reg.mutex_try_lock(owner, &scope_clone, id)
+                }
+            };
+            Some(finish_result_u64(ctx, res.map(u64::from)))
+        }
+        FastTableOp::MutexUnlock => {
+            let (_, reg) = ctx.table_registry?;
+            if ctx.cached_mutex_scope.is_none() {
+                let scope = host.mutex_scope()?;
+                let Some(live) = scope.upgrade() else {
+                    return Some(finish_result_u64(ctx, Err("mutex unlock requires the holding Handler turn".into())));
+                };
+                ctx.cached_mutex_scope = Some((scope, live));
+            }
+            let id = ctx.arg_slots[0];
+            if ctx.cached_mutex.as_ref().is_none_or(|(cid, _)| *cid != id) {
+                if let Some(arc) = reg.mutex_arc(id) {
+                    ctx.cached_mutex = Some((id, arc));
+                } else {
+                    ctx.cached_mutex = None;
+                    return Some(finish_result_u64(ctx, Err("closed, foreign or incorrect shared resource handle".into())));
+                }
+            }
+            let (scope, live) = ctx.cached_mutex_scope.as_ref().unwrap();
+            let (_, arc) = ctx.cached_mutex.as_ref().unwrap();
+            let res = match arc.unlock_with_live(scope, live) {
+                Ok(v) => Ok(v),
+                Err(_) => {
+                    let scope_clone = scope.clone();
+                    ctx.cached_mutex = None;
+                    reg.mutex_unlock(&scope_clone, id)
+                }
+            };
+            Some(finish_result_u64(ctx, res.map(u64::from)))
+        }
+        FastTableOp::Generic => {
+            ctx.cached_mutex = None;
+            None
+        }
+    }
+}
+
+pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
+    let ctx = unsafe { &mut *raw };
+    // The executing CompiledProgram pins the immutable call signatures.
+    let calls = unsafe { &*ctx.host_calls };
+    let Some(call) = calls.get(index as usize) else { return FAULT_INVALID_VALUE as u8 };
+    // Zero-allocation fast path for pre-encoded Copy ConstTable lookups.
+    if let Target::FlatConstTable(ref flat) = call.target {
+        ctx.slice_fuel -= 1;
+        if ctx.slice_fuel <= 0 {
+            let control = super::jit_safepoint(ctx);
+            if control != 0 {
+                return control;
+            }
+        }
+        let Some(&word) = ctx.arg_slots.first() else {
+            return FAULT_INVALID_VALUE as u8;
+        };
+        let Some(src) = flat.lookup(word) else {
+            return super::FAULT_TRAP as u8;
+        };
+        let Some(dst) = ctx.ret_slots.get_mut(..flat.width) else {
+            return FAULT_INVALID_VALUE as u8;
+        };
+        dst.copy_from_slice(src);
+        return 0;
+    }
+    if let Target::TablePoint { fast, .. } = call.target {
+        if let Some(status) = try_fast_table_point(ctx, fast) {
+            return status;
+        }
+    }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(ctx, call))) {
+        Ok(res) => res.err().unwrap_or(0),
+        Err(_) => super::FAULT_TRAP as u8,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirectTableOp {
+    PdictGet,
+    PdictPut,
+    PdictErase,
+    TableGet { ordered: bool },
+    TablePut { ordered: bool, if_absent: bool },
+    TableRemove { ordered: bool },
+    OrderedFirst,
+    OrderedLast,
+    OrderedNext,
+    OrderedPrev,
+    AtomicLoadU64,
+    AtomicStoreU64,
+    AtomicFetchAddU64,
+    EtsInsertU64_4,
+    EtsLookupElementU64,
+    EtsUpdateCounterU64,
+    EtsUpdateElementU64,
+    EtsMemberU64,
+    CacheGet,
+    CachePut { with_ttl: bool },
+    CacheKeyOp { op: u8 },
+    BagKvOp { duplicate: bool, op: u8 },
+    ZSetScoreOp { incr: bool },
+    ZSetMemberOp { op: u8 },
+}
+
+pub(super) fn fast_table_borrowed_bin_args(callee: &str) -> Option<&'static [usize]> {
+    let fast = FastTableOp::classify(callee);
+    match fast {
+        FastTableOp::OrderedRange => Some(&[1, 2]),
+        FastTableOp::OrderedPrefix
+        | FastTableOp::CacheGet
+        | FastTableOp::CacheRemove
+        | FastTableOp::CacheTtl
+        | FastTableOp::CacheTouch
+        | FastTableOp::BagCount { .. }
+        | FastTableOp::BagDeleteKey { .. }
+        | FastTableOp::BagLookup { .. }
+        | FastTableOp::ZSetZadd
+        | FastTableOp::ZSetZincrby
+        | FastTableOp::ZSetZscore
+        | FastTableOp::ZSetZrem
+        | FastTableOp::ZSetZrank { .. } => Some(&[1]),
+        FastTableOp::CachePut
+        | FastTableOp::CachePutEx
+        | FastTableOp::BagInsert { .. }
+        | FastTableOp::BagContains { .. }
+        | FastTableOp::BagDeleteObject { .. } => Some(&[1, 2]),
+        _ => None,
+    }
+}
+
+pub(super) fn direct_table_op(name: &str) -> Option<DirectTableOp> {
+    let callee = celc_async_mir::owned::table_point_callee(name)?;
+    Some(match callee {
+        "std::process_dict::get" => DirectTableOp::PdictGet,
+        "std::process_dict::put" => DirectTableOp::PdictPut,
+        "std::process_dict::erase" => DirectTableOp::PdictErase,
+        "std::table::get" => DirectTableOp::TableGet { ordered: false },
+        "std::ordered_set_table::get" => DirectTableOp::TableGet { ordered: true },
+        "std::table::put" => DirectTableOp::TablePut { ordered: false, if_absent: false },
+        "std::table::put_if_absent" => DirectTableOp::TablePut { ordered: false, if_absent: true },
+        "std::ordered_set_table::put" => DirectTableOp::TablePut { ordered: true, if_absent: false },
+        "std::ordered_set_table::put_if_absent" => DirectTableOp::TablePut { ordered: true, if_absent: true },
+        "std::table::remove" => DirectTableOp::TableRemove { ordered: false },
+        "std::ordered_set_table::remove" => DirectTableOp::TableRemove { ordered: true },
+        "std::ordered_set_table::first" => DirectTableOp::OrderedFirst,
+        "std::ordered_set_table::last" => DirectTableOp::OrderedLast,
+        "std::ordered_set_table::next" => DirectTableOp::OrderedNext,
+        "std::ordered_set_table::prev" => DirectTableOp::OrderedPrev,
+        "std::atomic::load_u64" => DirectTableOp::AtomicLoadU64,
+        "std::atomic::store_u64" => DirectTableOp::AtomicStoreU64,
+        "std::atomic::fetch_add_u64" => DirectTableOp::AtomicFetchAddU64,
+        "std::ets::insert_u64_4" => DirectTableOp::EtsInsertU64_4,
+        "std::ets::lookup_element_u64" => DirectTableOp::EtsLookupElementU64,
+        "std::ets::update_counter_u64" => DirectTableOp::EtsUpdateCounterU64,
+        "std::ets::update_element_u64" => DirectTableOp::EtsUpdateElementU64,
+        "std::ets::member_u64" => DirectTableOp::EtsMemberU64,
+        "std::cache_table::get" => DirectTableOp::CacheGet,
+        "std::cache_table::put" => DirectTableOp::CachePut { with_ttl: false },
+        "std::cache_table::put_ex" => DirectTableOp::CachePut { with_ttl: true },
+        "std::cache_table::remove" => DirectTableOp::CacheKeyOp { op: 0 },
+        "std::cache_table::touch" => DirectTableOp::CacheKeyOp { op: 1 },
+        "std::cache_table::ttl" => DirectTableOp::CacheKeyOp { op: 2 },
+        "std::bag_table::insert" => DirectTableOp::BagKvOp { duplicate: false, op: 0 },
+        "std::bag_table::contains" => DirectTableOp::BagKvOp { duplicate: false, op: 1 },
+        "std::bag_table::delete_object" => DirectTableOp::BagKvOp { duplicate: false, op: 2 },
+        "std::duplicate_bag_table::insert" => DirectTableOp::BagKvOp { duplicate: true, op: 0 },
+        "std::duplicate_bag_table::contains" => DirectTableOp::BagKvOp { duplicate: true, op: 1 },
+        "std::duplicate_bag_table::delete_object" => DirectTableOp::BagKvOp { duplicate: true, op: 2 },
+        "std::zset_table::zadd" => DirectTableOp::ZSetScoreOp { incr: false },
+        "std::zset_table::zincrby" => DirectTableOp::ZSetScoreOp { incr: true },
+        "std::zset_table::zrank" => DirectTableOp::ZSetMemberOp { op: 0 },
+        "std::zset_table::zrevrank" => DirectTableOp::ZSetMemberOp { op: 1 },
+        "std::zset_table::zrem" => DirectTableOp::ZSetMemberOp { op: 2 },
+        "std::zset_table::zscore" => DirectTableOp::ZSetMemberOp { op: 3 },
+        _ => return None,
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn write_err_unmetered(ctx: &mut JitContext, msg: String) -> u8 {
+    if !super::map::check_mem(ctx, msg.capacity()) {
+        return FAULT_MEMORY as u8;
+    }
+    ctx.ret_slots[0] = 1;
+    ctx.ret_slots[1] = ctx.texts.len() as u64;
+    ctx.ret_slots[2] = 0;
+    ctx.ret_slots[3] = 0;
+    ctx.texts.push(msg);
+    0
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_table_slot_cold<'a>(
+    ctx: &'a mut JitContext,
+    reg: &crate::concurrent::Registry,
+    id: u64,
+) -> Option<&'a crate::concurrent::TableSlot> {
+    ctx.cached_table = reg.clone_table_slot(id);
+    ctx.cached_table.as_ref()
+}
+
+#[cold]
+#[inline(never)]
+fn write_closed_handle_err(ctx: &mut JitContext) -> u8 {
+    write_err_unmetered(ctx, "closed, foreign or incorrect shared resource handle".into())
+}
+
+#[inline(always)]
+fn write_result_unit_unmetered(ctx: &mut JitContext, res: Result<(), String>) -> u8 {
+    match res {
+        Ok(()) => {
+            ctx.ret_slots[0] = 0;
+            0
+        }
+        Err(msg) => write_err_unmetered(ctx, msg),
+    }
+}
+
+#[inline(always)]
+fn write_result_u64_unmetered(ctx: &mut JitContext, res: Result<u64, String>) -> u8 {
+    match res {
+        Ok(val) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = val;
+            0
+        }
+        Err(msg) => write_err_unmetered(ctx, msg),
+    }
+}
+
+#[inline(always)]
+fn write_result_opt_small_bytes_unmetered(
+    ctx: &mut JitContext,
+    res: Result<Option<cel_table::SmallBytes>, String>,
+) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+            0
+        }
+        Ok(Some(bytes)) => {
+            let len = bytes.len();
+            if len > 23 && !super::map::check_mem(ctx, len) {
+                return FAULT_MEMORY as u8;
+            }
+            let Some(handle) = super::binary::push_small_bytes(ctx, bytes) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = handle;
+            0
+        }
+        Err(msg) => write_err_unmetered(ctx, msg),
+    }
+}
+
+#[inline]
+fn write_result_opt_pair_unmetered(
+    ctx: &mut JitContext,
+    res: Result<Option<(cel_table::SmallBytes, cel_table::SmallBytes)>, String>,
+) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[3] = 0;
+        }
+        Ok(Some((key, val))) => {
+            let ks = key;
+            let vs = val;
+            let extra = (if ks.len() > 23 { ks.len() } else { 0 })
+                + (if vs.len() > 23 { vs.len() } else { 0 });
+            if extra > 0 && !super::map::check_mem(ctx, extra) {
+                return FAULT_MEMORY as u8;
+            }
+            let Some(kh) = super::binary::push_small_bytes(ctx, ks) else {
+                return FAULT_MEMORY as u8;
+            };
+            let Some(vh) = super::binary::push_small_bytes(ctx, vs) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = kh;
+            ctx.ret_slots[3] = vh;
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[3] = 0;
+            ctx.texts.push(msg);
+        }
+    }
+    0
+}
+
+#[inline]
+unsafe fn raw_bytes<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+    if len == 0 {
+        Some(&[])
+    } else if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+    }
+}
+
+pub(super) extern "C" fn jit_pdict_get_bytes(
+    raw: *mut JitContext,
+    kptr: *const u8,
+    klen: usize,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let res = {
+        let ctx_ro = unsafe { &*raw };
+        if let Some(cell) = ctx_ro.pdict_cell {
+            let Ok(dict_ref) = cell.try_borrow() else { return FAULT_HOST_CALL as u8; };
+            Ok(dict_ref.as_deref().and_then(|d| d.get_ref(key)).cloned())
+        } else {
+            let Some(host) = ctx_ro.table_point_host else {
+                return FAULT_HOST_CALL as u8;
+            };
+            let Some(r) = host.pdict_get_raw(key) else {
+                return FAULT_HOST_CALL as u8;
+            };
+            r
+        }
+    };
+    let ctx = unsafe { &mut *raw };
+    write_result_opt_small_bytes_unmetered(ctx, res)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_pdict_put_slow(raw: *mut JitContext, key: &[u8], val: &[u8], discard_ok: u8) -> u8 {
+    if discard_ok != 0 {
+        let res = {
+            let ctx_ro = unsafe { &*raw };
+            let Some(host) = ctx_ro.table_point_host else {
+                return FAULT_HOST_CALL as u8;
+            };
+            let Some(r) = host.pdict_put_raw(key, val) else {
+                return FAULT_HOST_CALL as u8;
+            };
+            r.map(|_| ())
+        };
+        let ctx = unsafe { &mut *raw };
+        return write_result_unit_unmetered(ctx, res);
+    }
+    let res = {
+        let ctx_ro = unsafe { &*raw };
+        if let Some(cell) = ctx_ro.pdict_cell {
+            let Ok(mut guard) = cell.try_borrow_mut() else { return FAULT_HOST_CALL as u8; };
+            crate::process_dict::put_raw(&mut guard, key, val)
+        } else {
+            let Some(host) = ctx_ro.table_point_host else {
+                return FAULT_HOST_CALL as u8;
+            };
+            let Some(r) = host.pdict_put_raw(key, val) else {
+                return FAULT_HOST_CALL as u8;
+            };
+            r
+        }
+    };
+    let ctx = unsafe { &mut *raw };
+    write_result_opt_small_bytes_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_pdict_put_bytes(
+    raw: *mut JitContext,
+    kptr: *const u8,
+    klen: usize,
+    vptr: *const u8,
+    vlen: usize,
+    discard_ok: u8,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let Some(val) = (unsafe { raw_bytes(vptr, vlen) }) else { return FAULT_INVALID_VALUE as u8; };
+    if discard_ok != 0 {
+        let cell = unsafe { (*raw).pdict_cell };
+        if let Some(cell) = cell {
+            let Ok(mut guard) = cell.try_borrow_mut() else { return FAULT_HOST_CALL as u8; };
+            crate::process_dict::put_raw_discard(&mut guard, key, val);
+            drop(guard);
+            unsafe { &mut *raw }.ret_slots[0] = 0;
+            return 0;
+        }
+    }
+    jit_pdict_put_slow(raw, key, val, discard_ok)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_pdict_erase_slow(raw: *mut JitContext, key: &[u8], discard_ok: u8) -> u8 {
+    if discard_ok != 0 {
+        let res = {
+            let ctx_ro = unsafe { &*raw };
+            let Some(host) = ctx_ro.table_point_host else {
+                return FAULT_HOST_CALL as u8;
+            };
+            let Some(r) = host.pdict_erase_raw(key) else {
+                return FAULT_HOST_CALL as u8;
+            };
+            r.map(|_| ())
+        };
+        let ctx = unsafe { &mut *raw };
+        return write_result_unit_unmetered(ctx, res);
+    }
+    let res = {
+        let ctx_ro = unsafe { &*raw };
+        if let Some(cell) = ctx_ro.pdict_cell {
+            let Ok(mut guard) = cell.try_borrow_mut() else { return FAULT_HOST_CALL as u8; };
+            crate::process_dict::erase_raw(&mut guard, key)
+        } else {
+            let Some(host) = ctx_ro.table_point_host else {
+                return FAULT_HOST_CALL as u8;
+            };
+            let Some(r) = host.pdict_erase_raw(key) else {
+                return FAULT_HOST_CALL as u8;
+            };
+            r
+        }
+    };
+    let ctx = unsafe { &mut *raw };
+    write_result_opt_small_bytes_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_pdict_erase_bytes(
+    raw: *mut JitContext,
+    kptr: *const u8,
+    klen: usize,
+    discard_ok: u8,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    if discard_ok != 0 {
+        let cell = unsafe { (*raw).pdict_cell };
+        if let Some(cell) = cell {
+            let Ok(mut guard) = cell.try_borrow_mut() else { return FAULT_HOST_CALL as u8; };
+            crate::process_dict::erase_raw_discard(&mut guard, key);
+            drop(guard);
+            unsafe { &mut *raw }.ret_slots[0] = 0;
+            return 0;
+        }
+    }
+    jit_pdict_erase_slow(raw, key, discard_ok)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_table_get_host_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    key: &[u8],
+    ordered: bool,
+) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let Some(r) = host.table_get_raw(ordered, id, key) else {
+        return FAULT_HOST_CALL as u8;
+    };
+    write_result_opt_small_bytes_unmetered(ctx, r)
+}
+
+pub(super) extern "C" fn jit_table_get_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    kptr: *const u8,
+    klen: usize,
+    ordered: u8,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let ordered = ordered != 0;
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return jit_table_get_host_slow(ctx, id, key, ordered);
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = crate::concurrent::Registry::table_get_on_slot(slot, owner, ordered, key);
+    write_result_opt_small_bytes_unmetered(ctx, res)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_table_put_host_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    key: &[u8],
+    val: &[u8],
+    ordered: bool,
+    if_absent: bool,
+) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let Some(r) = host.table_put_raw(ordered, id, key, val, if_absent) else {
+        return FAULT_HOST_CALL as u8;
+    };
+    write_result_u64_unmetered(ctx, r.map(u64::from))
+}
+
+pub(super) extern "C" fn jit_table_put_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    kptr: *const u8,
+    klen: usize,
+    vptr: *const u8,
+    vlen: usize,
+    flags: u8,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let Some(val) = (unsafe { raw_bytes(vptr, vlen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let ordered = (flags & 1) != 0;
+    let if_absent = (flags & 2) != 0;
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return jit_table_put_host_slow(ctx, id, key, val, ordered, if_absent);
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = crate::concurrent::Registry::table_put_on_slot(slot, owner, ordered, key, val, if_absent)
+        .map(u64::from);
+    write_result_u64_unmetered(ctx, res)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_table_remove_host_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    key: &[u8],
+    ordered: bool,
+) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let Some(r) = host.table_remove_raw(ordered, id, key) else {
+        return FAULT_HOST_CALL as u8;
+    };
+    write_result_u64_unmetered(ctx, r.map(u64::from))
+}
+
+pub(super) extern "C" fn jit_table_remove_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    kptr: *const u8,
+    klen: usize,
+    ordered: u8,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let ordered = ordered != 0;
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return jit_table_remove_host_slow(ctx, id, key, ordered);
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = crate::concurrent::Registry::table_remove_on_slot(slot, owner, ordered, key)
+        .map(u64::from);
+    write_result_u64_unmetered(ctx, res)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_ordered_next_host_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    key: &[u8],
+    is_rev: bool,
+) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let Some(r) = (if is_rev {
+        host.ordered_table_prev_raw(id, key)
+    } else {
+        host.ordered_table_next_raw(id, key)
+    }) else {
+        return FAULT_HOST_CALL as u8;
+    };
+    write_result_opt_pair_unmetered(ctx, r)
+}
+
+pub(super) extern "C" fn jit_ordered_next_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    kptr: *const u8,
+    klen: usize,
+    reverse: u8,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let is_rev = reverse != 0;
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return jit_ordered_next_host_slow(ctx, id, key, is_rev);
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = if is_rev {
+        crate::concurrent::Registry::ordered_prev_on_slot(slot, owner, key)
+    } else {
+        crate::concurrent::Registry::ordered_next_on_slot(slot, owner, key)
+    };
+    write_result_opt_pair_unmetered(ctx, res)
+}
+
+#[inline]
+fn write_result_opt_key_u64_unmetered(
+    ctx: &mut JitContext,
+    res: Result<Option<(cel_table::SmallBytes, u64, u64)>, String>,
+    reuse_handle: u64,
+) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[3] = 0;
+            ctx.wide_tmp[0] = 0;
+        }
+        Ok(Some((key, len, val))) => {
+            let kh = if key.len() <= super::binary::INLINE_BIN_CAP {
+                let kslice = key.as_slice();
+                if reuse_handle != u64::MAX {
+                    if let Some(super::binary::CowBinary::Inline { len: ilen, buf }) =
+                        ctx.binaries.get_mut(reuse_handle as usize)
+                    {
+                        buf[..kslice.len()].copy_from_slice(kslice);
+                        *ilen = kslice.len() as u8;
+                        ctx.binary_headers[reuse_handle as usize].len = kslice.len() as u64;
+                        ctx.ret_slots[0] = 0;
+                        ctx.ret_slots[1] = 1;
+                        ctx.ret_slots[2] = reuse_handle;
+                        ctx.ret_slots[3] = val;
+                        ctx.wide_tmp[0] = len;
+                        return 0;
+                    }
+                }
+                let need = size_of::<super::vec::VecHeader<u8>>();
+                if !super::map::check_mem(ctx, need) {
+                    return FAULT_MEMORY as u8;
+                }
+                if ctx.binaries.len() + 1 > ctx.binaries.capacity()
+                    || ctx.binary_headers.len() + 1 > ctx.binary_headers.capacity()
+                    || ctx.binary_caps.len() + 1 > ctx.binary_caps.capacity()
+                {
+                    super::binary::reserve_additional(ctx, 64);
+                }
+                super::binary::push_slice_prechecked(ctx, kslice)
+            } else {
+                if !super::map::check_mem(ctx, key.len()) {
+                    return FAULT_MEMORY as u8;
+                }
+                let Some(h) = super::binary::push_small_bytes(ctx, key) else {
+                    return FAULT_MEMORY as u8;
+                };
+                h
+            };
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = kh;
+            ctx.ret_slots[3] = val;
+            ctx.wide_tmp[0] = len;
+        }
+        Err(msg) => {
+            ctx.ret_slots[3] = 0;
+            ctx.wide_tmp[0] = 0;
+            return write_err_unmetered(ctx, msg);
+        }
+    }
+    0
+}
+
+#[cold]
+#[inline(never)]
+fn jit_ordered_first_host_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    is_rev: bool,
+) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let Some(r) = (if is_rev {
+        host.ordered_table_last_raw(id)
+    } else {
+        host.ordered_table_first_raw(id)
+    }) else {
+        return FAULT_HOST_CALL as u8;
+    };
+    write_result_opt_pair_unmetered(ctx, r)
+}
+
+pub(super) extern "C" fn jit_ordered_first_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    reverse: u8,
+) -> u8 {
+    let is_rev = reverse != 0;
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return jit_ordered_first_host_slow(ctx, id, is_rev);
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = if is_rev {
+        crate::concurrent::Registry::ordered_last_on_slot(slot, owner)
+    } else {
+        crate::concurrent::Registry::ordered_first_on_slot(slot, owner)
+    };
+    write_result_opt_pair_unmetered(ctx, res)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_ordered_walk_u64_host_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    key: &[u8],
+    little: bool,
+    is_edge: bool,
+    is_rev: bool,
+    reuse_handle: u64,
+) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let raw_pair = match (is_edge, is_rev) {
+        (true, false) => {
+            let Some(r) = host.ordered_table_first_raw(id) else { return FAULT_HOST_CALL as u8; };
+            r
+        }
+        (false, false) => {
+            let Some(r) = host.ordered_table_next_raw(id, key) else { return FAULT_HOST_CALL as u8; };
+            r
+        }
+        (true, true) => {
+            let Some(r) = host.ordered_table_last_raw(id) else { return FAULT_HOST_CALL as u8; };
+            r
+        }
+        (false, true) => {
+            let Some(r) = host.ordered_table_prev_raw(id, key) else { return FAULT_HOST_CALL as u8; };
+            r
+        }
+    };
+    let res = raw_pair.map(|opt| opt.map(|(k, v)| {
+        let s = v.as_slice();
+        let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
+            if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
+        } else {
+            0
+        };
+        (k, s.len() as u64, val)
+    }));
+    write_result_opt_key_u64_unmetered(ctx, res, reuse_handle)
+}
+
+/// Fused ordered-table walk helper (`flags & 1 = little`, `flags & 2 = is_edge(first/last)`, `flags & 4 = is_reverse(last/prev)`).
+/// Returns `Ok(Some((key_handle, decoded_u64)))` in `ret_slots[0..4]` and actual value length in `wide_tmp[0]`.
+pub(super) extern "C" fn jit_ordered_walk_u64_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    kptr: *const u8,
+    klen: usize,
+    flags: u8,
+    reuse_handle: u64,
+) -> u8 {
+    let little = (flags & 1) != 0;
+    let is_edge = (flags & 2) != 0;
+    let is_rev = (flags & 4) != 0;
+    let key = if is_edge {
+        &[][..]
+    } else {
+        let Some(k) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+        k
+    };
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return jit_ordered_walk_u64_host_slow(ctx, id, key, little, is_edge, is_rev, reuse_handle);
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        ctx.ret_slots[3] = 0;
+        ctx.wide_tmp[0] = 0;
+        return write_closed_handle_err(ctx);
+    };
+    let res = match (is_edge, is_rev) {
+        (true, false) => crate::concurrent::Registry::ordered_first_u64_on_slot(slot, owner, little),
+        (false, false) => crate::concurrent::Registry::ordered_next_u64_on_slot(slot, owner, key, little),
+        (true, true) => crate::concurrent::Registry::ordered_last_u64_on_slot(slot, owner, little),
+        (false, true) => crate::concurrent::Registry::ordered_prev_u64_on_slot(slot, owner, key, little),
+    };
+    write_result_opt_key_u64_unmetered(ctx, res, reuse_handle)
+}
+
+pub(super) extern "C" fn jit_atomic_u64(
+    raw: *mut JitContext,
+    op: u8,
+    id: u64,
+    arg: u64,
+) -> u8 {
+    let ctx = unsafe { &mut *raw };
+    let reg = match ctx.table_registry.map(|(_, r)| r).or_else(|| ctx.table_point_host.and_then(|h| h.atomic_registry())) {
+        Some(r) => r,
+        None => return FAULT_HOST_CALL as u8,
+    };
+    let aop = match op {
+        0 => crate::concurrent::AtomicU64Op::Load,
+        1 => crate::concurrent::AtomicU64Op::Store,
+        _ => crate::concurrent::AtomicU64Op::FetchAdd,
+    };
+    let res = if ctx.last_atomic_miss_id == id {
+        if let Some((slot, closed_ptr, val_ptr)) = reg.clone_atomic_u64_slot(id) {
+            let r = match slot.value() {
+                crate::concurrent::Resource::Atomic(cell) => cell.execute_u64(aop, arg),
+                _ => Err("closed, foreign or incorrect shared resource handle".into()),
+            };
+            ctx.cached_atomic = Some(slot);
+            ctx.cached_atomic_id = id;
+            ctx.cached_atomic_closed_ptr = closed_ptr;
+            ctx.cached_atomic_val_ptr = val_ptr;
+            r
+        } else {
+            if ctx.cached_atomic_id == id {
+                ctx.cached_atomic = None;
+                ctx.cached_atomic_id = 0;
+                ctx.cached_atomic_closed_ptr = std::ptr::null();
+                ctx.cached_atomic_val_ptr = std::ptr::null();
+            }
+            Err("closed, foreign or incorrect shared resource handle".into())
+        }
+    } else {
+        ctx.last_atomic_miss_id = id;
+        let r = reg.atomic_u64(aop, id, arg);
+        if r.is_err() && ctx.cached_atomic_id == id {
+            ctx.cached_atomic = None;
+            ctx.cached_atomic_id = 0;
+            ctx.cached_atomic_closed_ptr = std::ptr::null();
+            ctx.cached_atomic_val_ptr = std::ptr::null();
+        }
+        r
+    };
+    write_result_u64_unmetered(ctx, res)
+}
+
+#[inline(always)]
+fn write_result_opt_u64_unmetered(
+    ctx: &mut JitContext,
+    res: Result<Option<(u64, u64)>, String>,
+) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[3] = 0;
+            0
+        }
+        Ok(Some((len, val))) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = val;
+            ctx.ret_slots[3] = len;
+            0
+        }
+        Err(msg) => write_err_unmetered(ctx, msg),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn jit_pdict_get_u64_slow(raw: *mut JitContext, key: &[u8], little: bool) -> u8 {
+    let res = {
+        let ctx_ro = unsafe { &*raw };
+        let Some(host) = ctx_ro.table_point_host else {
+            return FAULT_HOST_CALL as u8;
+        };
+        let Some(r) = host.pdict_get_raw(key) else {
+            return FAULT_HOST_CALL as u8;
+        };
+        r.map(|opt| opt.map(|b| {
+            let s = b.as_slice();
+            let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
+                if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
+            } else {
+                0
+            };
+            (s.len() as u64, val)
+        }))
+    };
+    let ctx = unsafe { &mut *raw };
+    write_result_opt_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_pdict_get_u64_bytes(
+    raw: *mut JitContext,
+    kptr: *const u8,
+    klen: usize,
+    little: u8,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let little = little != 0;
+    if let Some(cell) = unsafe { (*raw).pdict_cell } {
+        let Ok(dict_ref) = cell.try_borrow() else { return FAULT_HOST_CALL as u8; };
+        let found = dict_ref.as_deref().and_then(|d| d.get_ref(key)).map(|b| {
+            let s = b.as_slice();
+            let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
+                if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
+            } else {
+                0
+            };
+            (s.len() as u64, val)
+        });
+        drop(dict_ref);
+        let ctx = unsafe { &mut *raw };
+        ctx.ret_slots[0] = 0;
+        if let Some((len, val)) = found {
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = val;
+            ctx.ret_slots[3] = len;
+        } else {
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[3] = 0;
+        }
+        return 0;
+    }
+    jit_pdict_get_u64_slow(raw, key, little)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_table_get_len_host_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    key: &[u8],
+    ordered: bool,
+) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let Some(r) = host.table_get_raw(ordered, id, key) else {
+        return FAULT_HOST_CALL as u8;
+    };
+    write_result_opt_scalar_unmetered(ctx, r.map(|opt| opt.map(|b| b.len() as u64)))
+}
+
+pub(super) extern "C" fn jit_table_get_len_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    kptr: *const u8,
+    klen: usize,
+    ordered: u8,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let ordered = ordered != 0;
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return jit_table_get_len_host_slow(ctx, id, key, ordered);
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = crate::concurrent::Registry::table_get_len_on_slot(slot, owner, ordered, key);
+    write_result_opt_scalar_unmetered(ctx, res)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_table_get_u64_host_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    key: &[u8],
+    ordered: bool,
+    little: bool,
+) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let Some(r) = host.table_get_raw(ordered, id, key) else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let res = r.map(|opt| opt.map(|b| {
+        let s = b.as_slice();
+        let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
+            if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
+        } else {
+            0
+        };
+        (s.len() as u64, val)
+    }));
+    write_result_opt_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_table_get_u64_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    kptr: *const u8,
+    klen: usize,
+    flags: u8,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let ordered = (flags & 1) != 0;
+    let little = (flags & 2) != 0;
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return jit_table_get_u64_host_slow(ctx, id, key, ordered, little);
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = crate::concurrent::Registry::table_get_u64_on_slot(slot, owner, ordered, key, little);
+    write_result_opt_u64_unmetered(ctx, res)
+}
+
+#[inline(always)]
+fn write_result_opt_scalar_unmetered(ctx: &mut JitContext, res: Result<Option<u64>, String>) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+            0
+        }
+        Ok(Some(v)) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = v;
+            0
+        }
+        Err(msg) => write_err_unmetered(ctx, msg),
+    }
+}
+
+pub(super) extern "C" fn jit_cache_get_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    kptr: *const u8,
+    klen: usize,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = crate::concurrent::Registry::cache_get_on_slot(slot, owner, key);
+    write_result_opt_small_bytes_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_cache_get_u64_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    kptr: *const u8,
+    klen: usize,
+    little: u8,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let little = little != 0;
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = crate::concurrent::Registry::cache_get_u64_on_slot(slot, owner, key, little);
+    write_result_opt_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_cache_put_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    kptr: *const u8,
+    klen: usize,
+    vptr: *const u8,
+    vlen: usize,
+    ttl_ms: u64,
+    with_ttl: u8,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let Some(val) = (unsafe { raw_bytes(vptr, vlen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let with_ttl = with_ttl != 0;
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = if with_ttl {
+        crate::concurrent::Registry::cache_put_ex_on_slot(slot, owner, key, val, ttl_ms).map(u64::from)
+    } else {
+        crate::concurrent::Registry::cache_put_on_slot(slot, owner, key, val).map(u64::from)
+    };
+    write_result_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_cache_key_op_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    kptr: *const u8,
+    klen: usize,
+    op: u8,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    if op == 2 {
+        let res = crate::concurrent::Registry::cache_ttl_on_slot(slot, owner, key);
+        return write_result_opt_scalar_unmetered(ctx, res);
+    }
+    let res = if op == 0 {
+        crate::concurrent::Registry::cache_remove_on_slot(slot, owner, key).map(u64::from)
+    } else {
+        crate::concurrent::Registry::cache_touch_on_slot(slot, owner, key).map(u64::from)
+    };
+    write_result_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_bag_kv_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    kptr: *const u8,
+    klen: usize,
+    vptr: *const u8,
+    vlen: usize,
+    flags: u8,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let Some(val) = (unsafe { raw_bytes(vptr, vlen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let duplicate = (flags & 1) != 0;
+    let op = flags >> 1;
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = match op {
+        0 => crate::concurrent::Registry::bag_insert_on_slot(slot, owner, duplicate, key, val).map(u64::from),
+        1 => crate::concurrent::Registry::bag_contains_on_slot(slot, owner, duplicate, key, val).map(u64::from),
+        _ => crate::concurrent::Registry::bag_delete_object_on_slot(slot, owner, duplicate, key, val),
+    };
+    write_result_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_zset_score_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    mptr: *const u8,
+    mlen: usize,
+    score_bits: u64,
+    incr: u8,
+) -> u8 {
+    let Some(member) = (unsafe { raw_bytes(mptr, mlen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let score = f64::from_bits(score_bits);
+    let incr = incr != 0;
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = if incr {
+        crate::concurrent::Registry::zset_zincrby_on_slot(slot, owner, member, score).map(f64::to_bits)
+    } else {
+        crate::concurrent::Registry::zset_zadd_on_slot(slot, owner, member, score).map(u64::from)
+    };
+    write_result_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_zset_member_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    mptr: *const u8,
+    mlen: usize,
+    op: u8,
+) -> u8 {
+    let Some(member) = (unsafe { raw_bytes(mptr, mlen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    if op == 2 {
+        let res = crate::concurrent::Registry::zset_zrem_on_slot(slot, owner, member).map(u64::from);
+        return write_result_u64_unmetered(ctx, res);
+    }
+    let res = match op {
+        0 => crate::concurrent::Registry::zset_zrank_on_slot(slot, owner, member, false),
+        1 => crate::concurrent::Registry::zset_zrank_on_slot(slot, owner, member, true),
+        _ => crate::concurrent::Registry::zset_zscore_on_slot(slot, owner, member).map(|o| o.map(f64::to_bits)),
+    };
+    write_result_opt_scalar_unmetered(ctx, res)
+}
+
+pub(super) fn inline_const_table_spec(calls: &Calls, id: u32) -> Option<InlineConstTable> {
+    let call = calls.get(id as usize)?;
+    let Target::FlatConstTable(ref flat) = call.target else { return None; };
+    if let (FlatKeys::Dense { min, .. }, Some(ref vals), Some(def_off)) =
+        (&flat.keys, &flat.dense_scalar, flat.default_offset)
+    {
+        return Some(InlineConstTable::DenseScalar {
+            min: *min,
+            signed_key: flat.signed_key,
+            ptr: vals.as_ptr() as usize,
+            len: vals.len() as u64,
+            default_val: flat.slots[def_off as usize],
+        });
+    }
+    if let Some(ref oh) = flat.open_hash {
+        return Some(InlineConstTable::OpenHashScalar {
+            ptr: oh.entries.as_ptr() as usize,
+            shift: oh.shift,
+            empty_key: oh.empty_key,
+            default_val: oh.default_val,
+        });
+    }
+    None
+}
+
+
+#[inline]
+fn write_ets_opt_u64_unmetered(ctx: &mut JitContext, res: Result<Option<u64>, String>) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+        }
+        Ok(Some(v)) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = v;
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.ret_slots[2] = 0;
+            ctx.texts.push(msg);
+        }
+    }
+    0
+}
+
+#[cold]
+#[inline(never)]
+fn jit_ets_insert_u64_4_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    c0: u64,
+    c1: u64,
+    c2: u64,
+    c3: u64,
+) -> u8 {
+    let res = if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            crate::concurrent::Registry::ets_insert_u64_4_on_slot(slot, owner, c0, c1, c2, c3)
+        } else {
+            Err("closed, foreign or incorrect shared resource handle".into())
+        }
+    } else {
+        Err("ets direct call requires actor table registry".into())
+    };
+    write_result_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_ets_insert_u64_4(
+    ctx: *mut JitContext,
+    id: u64,
+    c0: u64,
+    c1: u64,
+    c2: u64,
+    c3: u64,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            if let crate::concurrent::Resource::Table(entry) = slot.value() {
+                let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+                if entry.check_access_fast(owner, creator, true) {
+                    if let Some(t) = entry.ets_set() {
+                        if let Some(ok) = t.insert_u64_4_fast([c0, c1, c2, c3]) {
+                            ctx.ret_slots[0] = 0;
+                            ctx.ret_slots[1] = u64::from(ok);
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    jit_ets_insert_u64_4_slow(ctx, id, c0, c1, c2, c3)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_ets_lookup_element_u64_slow(ctx: &mut JitContext, id: u64, key: u64, col: u64) -> u8 {
+    let res = if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            crate::concurrent::Registry::ets_lookup_element_u64_on_slot(slot, owner, key, col)
+        } else {
+            Err("closed, foreign or incorrect shared resource handle".into())
+        }
+    } else {
+        Err("ets direct call requires actor table registry".into())
+    };
+    write_ets_opt_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_ets_lookup_element_u64(
+    ctx: *mut JitContext,
+    id: u64,
+    key: u64,
+    col: u64,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            if let crate::concurrent::Resource::Table(entry) = slot.value() {
+                let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+                if entry.check_access_fast(owner, creator, false) {
+                    if let Some(t) = entry.ets_set() {
+                        if let Some(found) = t.lookup_element_u64_col(key, col as usize) {
+                            ctx.ret_slots[0] = 0;
+                            match found {
+                                Some(v) => {
+                                    ctx.ret_slots[1] = 1;
+                                    ctx.ret_slots[2] = v;
+                                }
+                                None => {
+                                    ctx.ret_slots[1] = 0;
+                                    ctx.ret_slots[2] = 0;
+                                }
+                            }
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    jit_ets_lookup_element_u64_slow(ctx, id, key, col)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_ets_update_counter_u64_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    key: u64,
+    col: u64,
+    delta: i64,
+) -> u8 {
+    let res = if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            crate::concurrent::Registry::ets_update_counter_u64_on_slot(slot, owner, key, col, delta)
+        } else {
+            Err("closed, foreign or incorrect shared resource handle".into())
+        }
+    } else {
+        Err("ets direct call requires actor table registry".into())
+    };
+    write_result_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_ets_update_counter_u64(
+    ctx: *mut JitContext,
+    id: u64,
+    key: u64,
+    col: u64,
+    delta: i64,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            if let crate::concurrent::Resource::Table(entry) = slot.value() {
+                let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+                if entry.check_access_fast(owner, creator, true) {
+                    if let Some(t) = entry.ets_set() {
+                        if let Some(next) = t.update_counter_u64_col(key, col as usize, delta) {
+                            ctx.ret_slots[0] = 0;
+                            ctx.ret_slots[1] = next as u64;
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    jit_ets_update_counter_u64_slow(ctx, id, key, col, delta)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_ets_update_element_u64_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    key: u64,
+    col: u64,
+    val: u64,
+) -> u8 {
+    let res = if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            crate::concurrent::Registry::ets_update_element_u64_on_slot(slot, owner, key, col, val)
+        } else {
+            Err("closed, foreign or incorrect shared resource handle".into())
+        }
+    } else {
+        Err("ets direct call requires actor table registry".into())
+    };
+    write_result_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_ets_update_element_u64(
+    ctx: *mut JitContext,
+    id: u64,
+    key: u64,
+    col: u64,
+    val: u64,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            if let crate::concurrent::Resource::Table(entry) = slot.value() {
+                let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+                if entry.check_access_fast(owner, creator, true) {
+                    if let Some(t) = entry.ets_set() {
+                        if let Some(ok) = t.update_element_u64_col(key, col as usize, val) {
+                            ctx.ret_slots[0] = 0;
+                            ctx.ret_slots[1] = u64::from(ok);
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    jit_ets_update_element_u64_slow(ctx, id, key, col, val)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_ets_member_u64_slow(ctx: &mut JitContext, id: u64, key: u64) -> u8 {
+    let res = if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            crate::concurrent::Registry::ets_member_u64_on_slot(slot, owner, key)
+        } else {
+            Err("closed, foreign or incorrect shared resource handle".into())
+        }
+    } else {
+        Err("ets direct call requires actor table registry".into())
+    };
+    write_result_u64_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_ets_member_u64(
+    ctx: *mut JitContext,
+    id: u64,
+    key: u64,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    if let Some((owner, reg)) = ctx.table_registry {
+        if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+            if let crate::concurrent::Resource::Table(entry) = slot.value() {
+                let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+                if entry.check_access_fast(owner, creator, false) {
+                    if let Some(t) = entry.ets_set() {
+                        if let Some(ok) = t.member_u64_fast(key) {
+                            ctx.ret_slots[0] = 0;
+                            ctx.ret_slots[1] = u64::from(ok);
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    jit_ets_member_u64_slow(ctx, id, key)
+}

@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
-use ucell_schema::Value;
+use cel_schema::Value;
 
 pub const TIMEOUT: Duration = Duration::from_secs(10);
-pub const TARGET: &str = "x86_64-pc-windows-msvc";
+pub const TARGET: &str = if cfg!(windows) { "x86_64-pc-windows-msvc" } else { "x86_64-unknown-linux-gnu" };
 pub const KEY: &str = "LOCAL-HOSTED-BENCHMARK";
 pub const WARMUP: usize = 32;
 

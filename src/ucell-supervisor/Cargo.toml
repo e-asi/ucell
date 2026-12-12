@@ -1,8 +1,0 @@
-[package]
-name = "ucell-supervisor"
-version = "0.0.1"
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-ucell-runtime = { path = "../ucell-runtime" }

@@ -1,20 +1,16 @@
-checked(label:String,n:u64)->Result<u64,String>{
-    print(label);std::time::sleep_ms(0);return Ok(n+1);
-}
-keep(n:u64)->Result<bool,String>{
-    std::time::sleep_ms(0);return Ok(n!=2);
-}
-source()->Result<Map<String,u64>,String>{
-    std::time::sleep_ms(0);return Ok(#{"a"=>1,"b"=>2,"c"=>3});
-}
-main()->Result<u64,String>{
-    step:Fn<String,u64,Result<u64,String>>=fn_ref(checked);
-    numbers:[u64;3]=[1,2,3];
-    lists:Vec<Vec<u64>>=[[step("l",inner)?||inner<-numbers,keep(inner)?]||outer<-numbers,keep(outer)?];
-    mapped:Map<String,u64>=#{key=>step("m",value)?||key:=value<-source()?,keep(value)?};
-    bytes:Binary=<<step("b",byte)?,byte || <<byte>><=<<65,66>>>>;
-    again:u64=0;
-    while len([step("c",item)?||item<-numbers,again<1])>0{again+=1;continue;}
-    [step("d",item)?||item<-numbers,false];
-    return Ok(lists[0][0]+lists[1][1]+len(mapped)+bytes[0]+bytes[3]+again);
-}
+checked(label:String,n:u64): Result<u64,String> ->
+    print(label), std::time::sleep_ms(0), Ok(n+1).
+keep(n:u64): Result<bool,String> ->
+    std::time::sleep_ms(0), Ok(n!=2).
+source(): Result<Map<String,u64>,String> ->
+    std::time::sleep_ms(0), Ok(#{"a"=>1,"b"=>2,"c"=>3}).
+main(): Result<u64,String> ->
+    step:Fn<String,u64,Result<u64,String>>=fn_ref(checked),
+    numbers:[u64;3]=[1,2,3],
+    lists:Vec<Vec<u64>>=[[step("l",inner)?||inner<-numbers,keep(inner)?]||outer<-numbers,keep(outer)?],
+    mapped:Map<String,u64>=#{key=>step("m",value)?||key:=value<-source()?,keep(value)?},
+    bytes:Binary=<<step("b",byte)?,byte || <<byte>><=<<65,66>>>>,
+    again:u64=0,
+    while len([step("c",item)?||item<-numbers,again<1])>0{again+=1;continue;},
+    [step("d",item)?||item<-numbers,false],
+    Ok(lists[0][0]+lists[1][1]+len(mapped)+bytes[0]+bytes[3]+again).

@@ -1,4 +1,4 @@
-//! Loopback open-loop server, built once for ucell and once for Tokio.
+//! Loopback open-loop server, built once for cel and once for Tokio.
 use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, Write},
@@ -28,12 +28,12 @@ fn value(n: u64, mut x: u64) -> u64 {
     acc
 }
 #[cfg(guest)]
-fn guest(g: Arc<ucell_nested_vm::scheduled_actor::ScheduledActor>) -> SendCall {
+fn guest(g: Arc<cel_nested_vm::scheduled_actor::ScheduledActor>) -> SendCall {
     Arc::new(move |n, s| {
-        use ucellc_mir::sum_layout::Value;
+        use celc_mir::sum_layout::Value;
         let call = g.try_call(1, vec![Value::U64(n), Value::U64(s)]).unwrap();
         Box::new(move || {
-            let ucell_schema::Value::U64(x) = call
+            let cel_schema::Value::U64(x) = call
                 .receiver()
                 .recv_timeout(Duration::from_secs(20))
                 .unwrap()
@@ -46,11 +46,12 @@ fn guest(g: Arc<ucell_nested_vm::scheduled_actor::ScheduledActor>) -> SendCall {
                 (r.stats.backend, r.stats.jit_frames, r.stats.jit_unaccounted),
                 ("cranelift-jit", "resumable", false)
             );
+            let timing = r.timing.expect("reported Actor request timestamps");
             (
                 x,
-                r.started.unwrap(),
-                r.replied.unwrap(),
-                Some(r.enqueued.unwrap()),
+                timing.dequeued.unwrap(),
+                timing.reply_ready.unwrap(),
+                Some(timing.enqueued),
             )
         })
     })
@@ -85,6 +86,8 @@ fn native(handle: &tokio::runtime::Handle, quantum: u64) -> SendCall {
 mod layers;
 fn main() {
     #[cfg(guest)]
+    cel_nested_vm::perf::request::enable();
+    #[cfg(guest)]
     if std::env::args().nth(1).as_deref() == Some("layer") {
         return layers::layer(&std::env::args().nth(2).unwrap());
     }
@@ -94,22 +97,22 @@ fn main() {
     let bg: usize = args[3].parse().unwrap();
     #[cfg(guest)]
     let (_vm, _svc, new) = {
-        use ucell_nested_vm::{
+        use cel_nested_vm::{
             async_actor::Plan,
             scheduled_actor::{Config, Service},
         };
-        let vm = ucell_runtime::Vm::new(w, q).unwrap();
+        let vm = cel_runtime::Vm::new(w, q).unwrap();
         let svc = Arc::new(Service::attach(&vm, Config::default()).unwrap());
         let src = std::fs::read_to_string("tests/performance/hosted/worker.cer").unwrap();
         let plan =
-            Arc::new(Plan::compile(&ucellc_parser::parse(&src).unwrap(), "Worker", 1).unwrap());
+            Arc::new(Plan::compile(&celc_parser::parse(&src).unwrap(), "Worker", 1).unwrap());
         let factory = svc.clone();
         (vm, svc, move || {
             guest(
                 factory
                     .spawn(
                         plan.clone(),
-                        Arc::new(ucell_code_lifetime::CodeImage::new(1, [0; 32], 1, ())),
+                        Arc::new(cel_code_lifetime::CodeImage::new(1, [0; 32], 1, ())),
                         4096,
                     )
                     .unwrap(),
@@ -133,7 +136,7 @@ fn main() {
     // Report the budget the runtime will actually execute. A clamped request
     // must fail the run instead of mislabelling the samples.
     #[cfg(guest)]
-    println!("budget,{q},{}", ucell_nested_vm::slice_budget(q));
+    println!("budget,{q},{}", cel_nested_vm::slice_budget(q));
     println!("{}", listener.local_addr().unwrap().port());
     std::io::stdout().flush().unwrap();
     let (mut stream, _) = listener.accept().unwrap();

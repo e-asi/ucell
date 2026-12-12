@@ -1,11 +1,11 @@
-//! TLS 监听及连接。返回的句柄使用 `std_tcp` 接口收发与关闭。
-module std_tls.
+//! TLS 监听及连接。返回的句柄使用 `tcp` 接口收发与关闭。
+module tls.
 export_all.
 
-/// 使用 PEM 证书链和私钥开启 TLS 监听。连接通过 `std_tcp:accept` 获取。
+/// 使用 PEM 证书链和私钥开启 TLS 监听。连接通过 `tcp:accept` 获取。
 listen(address: String, certificate: String, key: String): Result<u64, String> -> std::net::tls_listen(address, certificate, key).
 
-/// 使用 PEM 证书链和私钥开启 TLS 监听。连接通过 `std_tcp:accept` 获取。 使用毫秒超时。
+/// 使用 PEM 证书链和私钥开启 TLS 监听。连接通过 `tcp:accept` 获取。 使用毫秒超时。
 listen_timeout(address: String, certificate: String, key: String, timeout_ms: u64): Result<u64, String> -> std::net::tls_listen_timeout(address, certificate, key, timeout_ms).
 
 /// 用内置公共信任根连接服务，按 server_name 验证证书。

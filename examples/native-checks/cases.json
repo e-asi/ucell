@@ -29,7 +29,7 @@
   { "source": "guards/unsigned-index.cer", "exit": -1073741795 },
   { "source": "guards/reversed-range.cer", "exit": -1073741795 },
   { "source": "guards/utf8-boundary.cer", "exit": -1073741795 },
-  { "source": "guards/string-capacity.cer", "exit": -1073741795 },
+  { "source": "guards/string-capacity.cer", "maxHeapBytes": 16777216, "exit": -1073741795 },
   { "source": "propagate-error.cer", "exit": 1 },
   { "source": "propagate-none.cer", "exit": 1 },
   { "source": "bool-status.cer", "exit": 1 }

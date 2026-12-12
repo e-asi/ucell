@@ -1,6 +1,6 @@
 // Finite protocol checks against actual .cer actors, not a benchmark.
 const fs=require('fs'),path=require('path'),net=require('net'),assert=require('assert'),{spawn}=require('child_process');
-const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target','json-service-'+Date.now()));fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/ucell.exe'),children=[],sockets=[];
+const root=path.resolve(__dirname,'../..'),work=path.resolve(process.argv[2]||path.join(root,'target','json-service-'+Date.now()));fs.mkdirSync(work,{recursive:true});const binary=path.join(root,'target/debug/cel.exe'),children=[],sockets=[];
 const projectRoot=process.argv[3]?path.resolve(process.argv[3]):null;
 function start(name,args){const child=spawn(binary,args,{cwd:root,windowsHide:true,stdio:['ignore','pipe','pipe']});const item={child,name,stdout:'',stderr:'',closed:false};children.push(item);child.stdout.on('data',bytes=>item.stdout+=bytes);child.stderr.on('data',bytes=>item.stderr+=bytes);item.exit=new Promise((resolve,reject)=>{child.on('error',reject);child.on('close',code=>{item.closed=true;fs.writeFileSync(path.join(work,name+'.stdout.log'),item.stdout);fs.writeFileSync(path.join(work,name+'.stderr.log'),item.stderr);resolve(code);});});return item;}
 async function finish(item){const timer=setTimeout(()=>item.child.kill(),15000);try{assert.equal(await item.exit,0,item.stdout+item.stderr);return JSON.parse(item.stdout.trim());}finally{clearTimeout(timer);}}

@@ -1,5 +1,4 @@
-module t;
-main() -> i64 {
-    print("q:\"x\" end");
-    return 0;
-}
+module t.
+main(): i64 ->
+    print("q:\"x\" end"),
+    0.

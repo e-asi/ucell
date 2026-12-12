@@ -1,0 +1,67 @@
+//! 按键升序的不可变字典，使用排序向量表示。查找为 O(log n)，插入和删除可能移动 O(n) 项。
+module gb_trees.
+export [Tree, Iterator, empty/0, is_empty/1, size/1, lookup/2, enter/3, delete/2, iterator/1, next/1].
+
+/// 同一个键最多对应一个值。
+struct Tree<K, V> { entries: Vec<{K, V}> }
+/// 按键升序消费的快照。
+struct Iterator<K, V> { entries: Vec<{K, V}>, index: u64 }
+
+/// 创建空字典。
+empty<K, V>(): Tree<K, V> -> Tree { entries: vec:new() }.
+
+/// 查询是否为空。
+is_empty<K, V>(tree: Tree<K, V>): bool -> len(tree.entries) == 0.
+
+/// 返回键的数量。
+size<K, V>(tree: Tree<K, V>): u64 -> len(tree.entries).
+
+lower_bound<K, V>(key: K, tree: Tree<K, V>): u64 ->
+    lo: u64 = 0,
+    hi = len(tree.entries),
+    while lo < hi {
+        mid = lo + (hi - lo) / 2;
+        {k, _} = clone(tree.entries[mid]);
+        if k < key -> lo = mid + 1; _ -> hi = mid end
+    },
+    lo.
+
+/// 查找键，缺失返回 None。
+lookup<K, V>(key: K, tree: Tree<K, V>): Option<V> ->
+    pos = lower_bound(clone(key), clone(tree)),
+    if pos >= len(tree.entries) -> return None; end,
+    {k, v} = clone(tree.entries[pos]),
+    if k == key -> Some(v); _ -> None end.
+
+/// 插入新键或覆盖已有键，返回更新后的字典。
+enter<K, V>(key: K, value: V, tree: Tree<K, V>): Tree<K, V> ->
+    pos = lower_bound(clone(key), clone(tree)),
+    entries = tree.entries,
+    present = if pos < len(entries) ->
+        {other, _} = clone(entries[pos]), key == other;
+        _ -> false
+    end,
+    if present -> entries[pos] = {key, value};
+       _ -> vec_insert(entries, pos, {key, value})
+    end,
+    Tree { entries }.
+
+/// 删除已有键，缺键时返回 Err。
+delete<K, V>(key: K, tree: Tree<K, V>): Result<Tree<K, V>, String> ->
+    pos = lower_bound(clone(key), clone(tree)),
+    entries = tree.entries,
+    if pos >= len(entries) -> return Err("missing tree key"); end,
+    {other, _} = clone(entries[pos]),
+    if key != other -> return Err("missing tree key"); end,
+    _ = vec_remove(entries, pos),
+    Ok(Tree { entries }).
+
+/// 从最小键开始遍历当前快照。
+iterator<K, V>(tree: Tree<K, V>): Iterator<K, V> -> Iterator { entries: tree.entries, index: 0 }.
+
+/// 返回下一项和更新后的游标，耗尽时返回 None。
+next<K, V>(it: Iterator<K, V>): Option<{K, V, Iterator<K, V>}> ->
+    if it.index >= len(it.entries) -> return None; end,
+    {k, v} = clone(it.entries[it.index]),
+    it.index += 1,
+    Some({k, v, it}).

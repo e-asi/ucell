@@ -5,9 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ucell-async-vm = { path = "../../src/ucell-async-vm" }
-ucellc-continuation = { path = "../../src/ucellc-continuation" }
-ucellc-parser = { path = "../../src/ucellc-parser" }
-ucell-coro = { path = "../../src/ucell-coro" }
-ucell-code-lifetime = { path = "../../src/ucell-code-lifetime" }
-ucell-schema = { path = "../../src/ucell-schema" }
+cel-async-vm = { path = "../../src/cel-async-vm" }
+celc-continuation = { path = "../../src/celc-continuation" }
+celc-parser = { path = "../../src/celc-parser" }
+cel-coro = { path = "../../src/cel-coro" }
+cel-code-lifetime = { path = "../../src/cel-code-lifetime" }
+cel-schema = { path = "../../src/cel-schema" }

@@ -1,9 +1,7 @@
-load(path:String)->Result<String,String> {
-    print("load;");
-    result:Result<String,String>=std::fs::read_text(path,4096);
-    return result;
-}
-main()->Result<String,String> {
-    result:Result<String,String>=load("message.txt");
-    return result;
-}
+load(path:String): Result<String,String> ->
+    print("load;"),
+    result:Result<String,String>=std::fs::read_text(path,4096),
+    result.
+main(): Result<String,String> ->
+    result:Result<String,String>=load("message.txt"),
+    result.

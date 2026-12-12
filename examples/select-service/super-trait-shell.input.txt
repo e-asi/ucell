@@ -1,17 +1,17 @@
-:load protocol.typed_codec
-:load protocol.json_record
-:load protocol.service_codec
-codec:Traced<JsonRecordCodec>=Traced{inner:JsonRecordCodec{limit:100}};
-saved:Result<Record,String>=read_record(clone(codec),"{\"name\":\"shell\",\"count\":7}");
-reader:Fn<String,Result<Record,String>>=ServiceCodec::callback(clone(codec));
-callback=fn[reader:Fn<String,Result<Record,String>>=clone(reader),saved:Result<Record,String>=clone(saved)]()->Result<String,String>{value=reader(Encode::encode(saved?))?;return Ok(Encode::encode(value));};
-callback()
-:reload
-callback()
-:drop saved
-:drop codec
-:drop reader
-callback()
-:drop callback
-:bindings
-:quit
+load("protocol.typed_codec").
+load("protocol.json_record").
+load("protocol.service_codec").
+codec:Traced<JsonRecordCodec>=Traced{inner:JsonRecordCodec{limit:100}}.
+saved:Result<Record,String>=read_record(clone(codec),"{\"name\":\"shell\",\"count\":7}").
+reader:Fn<String,Result<Record,String>>=ServiceCodec::callback(clone(codec)).
+callback=fn[reader:Fn<String,Result<Record,String>>=clone(reader),saved:Result<Record,String>=clone(saved)](): Result<String,String> -> value=reader(Encode::encode(saved?))?, return Ok(Encode::encode(value)) end.
+callback().
+reload().
+callback().
+drop("saved").
+drop("codec").
+drop("reader").
+callback().
+drop("callback").
+bindings().
+quit().

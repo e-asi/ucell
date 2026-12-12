@@ -2,18 +2,18 @@
 
 This is an embedding guide, not an executed multi-node test. No daemon,
 listener or network session was started during this source development batch.
-The ucell protocol is not Erlang EPMD or BEAM distribution compatible.
+The cel protocol is not Erlang EPMD or BEAM distribution compatible.
 
 Run a manager only on a dedicated administrative thread or an isolated
 blocking pool. It does not create background threads. An independently
-managed `ucell-noded` registry is required; the registry only maps node names
+managed `cel-noded` registry is required; the registry only maps node names
 to distribution addresses and never forwards Actor messages.
 
 ```rust
 use std::net::SocketAddr;
-use ucell_distributed::discovery::DiscoveryClient;
-use ucell_distributed::manager::{Delivery, ManagerConfig, NodeManager};
-use ucell_distributed::node::{NodeIdentity, NodeName};
+use cel_distributed::discovery::DiscoveryClient;
+use cel_distributed::manager::{Delivery, ManagerConfig, NodeManager};
+use cel_distributed::node::{NodeIdentity, NodeName};
 
 fn beta_admin() -> Result<(), Box<dyn std::error::Error>> {
     let discovery: SocketAddr = "127.0.0.1:45369".parse()?;

@@ -1,21 +1,19 @@
 // Ref is a correlation identity; Worker::Double is the reply payload schema.
 // No await or async declaration is required by these source operations.
-main()->Result<Option<i64>,String> {
-    worker=spawn(Worker);
-    first=request(worker,Worker::Double(10));
-    second=request(worker,Worker::Double(20));
-    later=receive(second,Worker::Double,1000);
-    earlier=receive(first,Worker::Double,0);
-    fresh=make_ref();
-    same=ref_eq(fresh,fresh);
-    print_bool(same);
-    return later;
-}
+main(): Result<Option<i64>,String> ->
+    worker=spawn(Worker),
+    first=request(worker,Worker::Double(10)),
+    second=request(worker,Worker::Double(20)),
+    later=receive(second,Worker::Double,1000),
+    earlier=receive(first,Worker::Double,0),
+    fresh=make_ref(),
+    same=ref_eq(fresh,fresh),
+    print_bool(same),
+    later.
 
 actor Worker {
     state { count:i64=0 }
-    Double(value:i64)->i64 {
-        state.count+=1;
-        return value*2;
-    }
+    Double(value:i64): i64 ->
+        state.count+=1,
+        value*2.
 }

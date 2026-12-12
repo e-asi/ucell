@@ -5,16 +5,18 @@ use std::time::Instant;
 
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
-use ucell_app::VersionedActorRef;
-use ucell_release::{ReleaseManager, RoutedActorMessage};
-use ucell_runtime::Runtime;
-use ucell_schema::{Field, Kind, Schema, Value, decode};
+use cel_app::VersionedActorRef;
+use cel_release::{ReleaseManager, RoutedActorMessage};
+use cel_runtime::Runtime;
+use cel_schema::{Field, Kind, Schema, Value, decode};
 
 mod common;
 use common::{answers, measure, KEY, TARGET, TIMEOUT, WARMUP};
 
+const SYNC_MODULE: &str = if cfg!(windows) { "native/actor.dll" } else { "native/actor.so" };
+
 fn schema(version: u32) -> Schema {
-    let digest = Sha256::digest(b"ucell.Actor.type_id.v1\0\0Worker");
+    let digest = Sha256::digest(b"cel.Actor.type_id.v1\0\0Worker");
     Schema {
         type_id: u128::from_le_bytes(digest[..16].try_into().unwrap()),
         version,
@@ -44,13 +46,13 @@ fn main() {
     let releases = ReleaseManager::open(Path::new(cache), trust, TARGET.into(), 1, 4).unwrap();
     let prepare = |path, version| {
         let bytes = std::fs::read(path).unwrap();
-        releases.prepare(&bytes, "native/actor.dll", u64::from(version), schema(version)).unwrap()
+        releases.prepare(&bytes, SYNC_MODULE, u64::from(version), schema(version)).unwrap()
     };
     let previous = prepare(v1, 1);
     let next = prepare(v2, 2);
     let program = releases.activate(previous).unwrap();
     let mut runtime = Runtime::new(2, 16).unwrap();
-    let actor = ucell_app::spawn(&runtime, 8, program, Value::Record([(1, Value::U64(0))].into())).unwrap();
+    let actor = cel_app::spawn(&runtime, 8, program, Value::Record([(1, Value::U64(0))].into())).unwrap();
     let bound = releases.bind_actor(&actor);
     let submit = |n, seed| {
         let RoutedActorMessage::Synchronous(receipt) = bound.send(request(n, seed)).unwrap() else {
@@ -60,7 +62,7 @@ fn main() {
     };
     let call = |n, seed| submit(n, seed).wait(TIMEOUT).unwrap();
     let answers = answers(n);
-    measure("ucell_actor_sync_v1", n, count, &answers, call);
+    measure("cel_actor_sync_v1", n, count, &answers, call);
     assert_eq!(completed(&actor), Value::U64((count + WARMUP) as u64));
     let identity = actor.id();
     let pending = submit(n, 37);
@@ -72,7 +74,7 @@ fn main() {
     assert_eq!(actor.version(), 2);
     assert_eq!(pending.wait(TIMEOUT).unwrap(), Value::U64(answers[0]));
     assert_eq!(completed(&actor), Value::U64((count + WARMUP + 1) as u64));
-    measure("ucell_actor_sync_v2", n, count, &answers, call);
+    measure("cel_actor_sync_v2", n, count, &answers, call);
     assert_eq!(completed(&actor), Value::U64((2 * (count + WARMUP) + 1) as u64));
     eprintln!("sync_hot_update_us={elapsed} actor_address_and_state_verified=true");
     runtime.shutdown();

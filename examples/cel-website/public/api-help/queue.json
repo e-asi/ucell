@@ -1,0 +1,188 @@
+{
+  "struct Queue<T>": {
+    "description": {
+      "zh": "基于入队/出队双向量实现的先进先出双端队列。",
+      "en": "A double-ended FIFO queue backed by two vectors for incoming and outgoing elements."
+    }
+  },
+  "queue:new/0": {
+    "description": {
+      "zh": "创建一个空队列，对应 Erlang `queue:new/0`。",
+      "en": "Create an empty queue."
+    },
+    "example": {
+      "source": "main(): queue::Queue<i64> ->\n    queue:new().\n",
+      "execution": "online"
+    }
+  },
+  "queue:size/1": {
+    "description": {
+      "zh": "返回队列当前的元素个数，对应 Erlang `queue:len/1`。",
+      "en": "Count the elements currently in the queue."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    queue:size(queue:from_list(vec_from([1, 2, 3]))).\n",
+      "execution": "online"
+    }
+  },
+  "queue:is_empty/1": {
+    "description": {
+      "zh": "判断队列是否为空，对应 Erlang `queue:is_empty/1`。",
+      "en": "Test whether the queue contains any elements."
+    },
+    "example": {
+      "source": "main(): bool ->\n    queue:is_empty(queue:from_list(vec_from([1, 2, 3]))).\n",
+      "execution": "online"
+    }
+  },
+  "queue:push/2": {
+    "description": {
+      "zh": "将元素压入队尾，返回更新后的队列。",
+      "en": "Append an element at the rear and return the updated queue."
+    },
+    "example": {
+      "source": "main(): queue::Queue<i64> ->\n    queue:push(queue:from_list(vec_from([1, 2, 3])), 4).\n",
+      "execution": "online"
+    }
+  },
+  "queue:pop/1": {
+    "description": {
+      "zh": "弹出队首元素，返回 `{更新后的队列, Option<T>}`。",
+      "en": "Remove the front element. Return the updated queue first and an optional element second."
+    },
+    "example": {
+      "source": "main(): {queue::Queue<i64>, Option<i64>} ->\n    queue:pop(queue:from_list(vec_from([1, 2, 3]))).\n",
+      "execution": "online"
+    }
+  },
+  "queue:in_back/2": {
+    "description": {
+      "zh": "将元素插入队尾（参数顺序对齐 Erlang `queue:in/2`，因 `in` 为循环保留字命名为 `in_back`）。",
+      "en": "Insert the supplied element at the rear of the queue."
+    },
+    "example": {
+      "source": "main(): queue::Queue<i64> ->\n    queue:in_back(4, queue:from_list(vec_from([1, 2, 3]))).\n",
+      "execution": "online"
+    }
+  },
+  "queue:in_r/2": {
+    "description": {
+      "zh": "将元素插入队首（参数顺序对齐 Erlang `queue:in_r/2`）。",
+      "en": "Insert the supplied element at the front of the queue."
+    },
+    "example": {
+      "source": "main(): queue::Queue<i64> ->\n    queue:in_r(4, queue:from_list(vec_from([1, 2, 3]))).\n",
+      "execution": "online"
+    }
+  },
+  "queue:out/1": {
+    "description": {
+      "zh": "弹出队首元素，返回 `{Option<T>, 更新后的队列}`（对齐 Erlang `queue:out/1`）。",
+      "en": "Remove from the front. Return the optional element first and the updated queue second."
+    },
+    "example": {
+      "source": "main(): {Option<i64>, queue::Queue<i64>} ->\n    queue:out(queue:from_list(vec_from([1, 2, 3]))).\n",
+      "execution": "online"
+    }
+  },
+  "queue:out_r/1": {
+    "description": {
+      "zh": "弹出队尾元素，返回 `{Option<T>, 更新后的队列}`（对齐 Erlang `queue:out_r/1`）。",
+      "en": "Remove from the rear. Return the optional element first and the updated queue second."
+    },
+    "example": {
+      "source": "main(): {Option<i64>, queue::Queue<i64>} ->\n    queue:out_r(queue:from_list(vec_from([1, 2, 3]))).\n",
+      "execution": "online"
+    }
+  },
+  "queue:peek/1": {
+    "description": {
+      "zh": "查看队首元素但不弹出，对应 Erlang `queue:peek/1`。",
+      "en": "Read the front element without removing it."
+    },
+    "example": {
+      "source": "main(): Option<i64> ->\n    queue:peek(queue:from_list(vec_from([1, 2, 3]))).\n",
+      "execution": "online"
+    }
+  },
+  "queue:peek_r/1": {
+    "description": {
+      "zh": "查看队尾元素但不弹出，对应 Erlang `queue:peek_r/1`。",
+      "en": "Read the rear element without removing it."
+    },
+    "example": {
+      "source": "main(): Option<i64> ->\n    queue:peek_r(queue:from_list(vec_from([1, 2, 3]))).\n",
+      "execution": "online"
+    }
+  },
+  "queue:reverse/1": {
+    "description": {
+      "zh": "反转队列，对应 Erlang `queue:reverse/1`。",
+      "en": "Reverse the queue's front-to-rear order."
+    },
+    "example": {
+      "source": "main(): queue::Queue<i64> ->\n    queue:reverse(queue:from_list(vec_from([1, 2, 3]))).\n",
+      "execution": "online"
+    }
+  },
+  "queue:to_list/1": {
+    "description": {
+      "zh": "按队首到队尾顺序转为列表，对应 Erlang `queue:to_list/1`。",
+      "en": "Return the queued elements in a vector, from front to rear."
+    },
+    "example": {
+      "source": "main(): Vec<i64> ->\n    queue:to_list(queue:from_list(vec_from([1, 2, 3]))).\n",
+      "execution": "online"
+    }
+  },
+  "queue:from_list/1": {
+    "description": {
+      "zh": "从列表构造队列（表头在队首），对应 Erlang `queue:from_list/1`。",
+      "en": "Construct a queue with the first input element at its front."
+    },
+    "example": {
+      "source": "main(): queue::Queue<i64> ->\n    queue:from_list(vec_from([1, 2, 3])).\n",
+      "execution": "online"
+    }
+  },
+  "queue:join/2": {
+    "description": {
+      "zh": "拼接两个队列（`q2` 接在 `q1` 之后），对应 Erlang `queue:join/2`。",
+      "en": "Append the second queue after the first."
+    },
+    "example": {
+      "source": "main(): queue::Queue<i64> ->\n    queue:join(queue:from_list(vec_from([1, 2, 3])), queue:from_list(vec_from([2, 3, 4]))).\n",
+      "execution": "online"
+    }
+  },
+  "queue:member/2": {
+    "description": {
+      "zh": "判断元素是否在队列中，对应 Erlang `queue:member/2`。",
+      "en": "Test whether an element occurs in the queue."
+    },
+    "example": {
+      "source": "main(): bool ->\n    queue:member(2, queue:from_list(vec_from([1, 2, 3]))).\n",
+      "execution": "online"
+    }
+  },
+  "queue:fold/3": {
+    "description": {
+      "zh": "按出队顺序累加，空队列返回 initial。",
+      "en": "Accumulate in dequeue order. An empty queue returns the initial accumulator."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    queue:fold(fn (n: i64, total: i64): i64 -> total + n end, 0, queue:from_list(vec_from([1, 2, 3]))).\n",
+      "execution": "online"
+    }
+  },
+  "queue:split/2": {
+    "description": {
+      "zh": "按出队顺序拆成两队，n 大于长度时返回 Err。",
+      "en": "Split in dequeue order after n elements. A count greater than the queue length returns Err."
+    },
+    "example": {
+      "source": "main(): Result<{queue::Queue<i64>, queue::Queue<i64>}, String> ->\n    queue:split(2, queue:from_list(vec_from([1, 2, 3]))).\n",
+      "execution": "online"
+    }
+  }
+}

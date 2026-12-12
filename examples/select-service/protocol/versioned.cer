@@ -1,6 +1,6 @@
 module protocol.versioned;
-export([Versioned, Lookup, versioned/2]).
+export [Versioned, Lookup, versioned/2].
 
 struct Versioned<T>{value:T,revision:u64}
 enum Lookup<T>{Found(Versioned<T>),Missing}
-versioned<T>(value:T,revision:u64)->Versioned<T>{return Versioned{value:value,revision:revision};}
+versioned<T>(value:T,revision:u64): Versioned<T> -> Versioned{value:value,revision:revision}.

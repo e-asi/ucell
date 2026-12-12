@@ -20,7 +20,15 @@ kernel("list_recursion") -> fun list_recursion/2;
 kernel("owned_recursion") -> fun list_recursion/2;
 kernel("bitmix") -> fun bitmix/2;
 kernel("ok_path") -> fun ok_path/2;
-kernel("error_path") -> fun error_path/2.
+kernel("error_path") -> fun error_path/2;
+kernel("binary_match") -> fun binary_match/2;
+kernel("binary_construct") -> fun binary_construct/2;
+kernel("binary_append_byte") -> fun binary_append_byte/2;
+kernel("binary_append_chunk") -> fun binary_append_chunk/2;
+kernel(Name) -> scalar_kernel(Name).
+
+-include("scalar_kernels.hrl").
+-include("binary_kernels.hrl").
 
 integer_branch(N, Seed) -> integer_branch(N, Seed, 0).
 integer_branch(0, _, Total) -> Total;
@@ -212,7 +220,7 @@ process_case("worker_fanout") ->
     end, 0, References).
 
 tcp_echo(Port) ->
-    Payload = <<"ucell-bench:loopback\n">>,
+    Payload = <<"cel-bench:loopback\n">>,
     {ok, Socket} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 5000),
     ok = gen_tcp:send(Socket, Payload),
     ok = gen_tcp:shutdown(Socket, write),

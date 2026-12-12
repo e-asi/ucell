@@ -1,7 +1,7 @@
 module service.session;
 import protocol.event;
 
-process(socket:u64,input:Result<Option<Binary>,String>,count:u64)->Result<Option<Json>,String>{
+process(socket:u64,input:Result<Option<Binary>,String>,count:u64): Result<Option<Json>,String> ->
     case input? of
         Some(bytes) -> 
             document:Json=std::json::parse(std::text::decode_utf8(bytes)?)?,
@@ -11,13 +11,12 @@ process(socket:u64,input:Result<Option<Binary>,String>,count:u64)->Result<Option
             return Ok(Some(document))
        ;
         None -> return Ok(None);
-    end
-}
+    end.
 actor Session {
     state{total:u64=0 last:Option<Json>=None}
-    Serve(listener:u64)->Result<u64,String>{
-        socket:u64=std::net::tcp_accept_timeout(listener,3000)?;
-        event:Event=select(packet(socket),deadline(200));
+    Serve(listener:u64): Result<u64,String> ->
+        socket:u64=std::net::tcp_accept_timeout(listener,3000)?,
+        event:Event=select(packet(socket),deadline(200)),
         case event of
             Event::Timeout(ms) -> std::net::tcp_close(socket),return Ok(0);
             Event::Packet(input) -> begin
@@ -29,7 +28,6 @@ actor Session {
                     None -> return Ok(0);
                 end
             end
-        end
-    }
-    Count()->u64{return state.total;}
+        end.
+    Count(): u64 -> state.total.
 }

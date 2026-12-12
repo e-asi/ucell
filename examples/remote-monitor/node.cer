@@ -1,7 +1,6 @@
-watch(peer:String)->Option<NodeDown> {
-    monitor:NodeMonitorRef=monitor_node(peer);
-    event=node_down(monitor,1000);
-    removed=demonitor_node(monitor);
-    return event;
-}
-main()->Option<NodeDown> { return watch("beta@host-b"); }
+watch(peer:String): Option<NodeDown> ->
+    monitor:NodeMonitorRef=monitor_node(peer),
+    event=node_down(monitor,1000),
+    removed=demonitor_node(monitor),
+    event.
+main(): Option<NodeDown> -> watch("beta@host-b").

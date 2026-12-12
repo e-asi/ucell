@@ -1,7 +1,6 @@
 // A wide unsigned value must not wrap into a valid element offset.
-read(values:[i64],index:u64)->i64 { values[index] }
-main()->i64 {
-    values=[1,2];
-    result=read(values[..],18446744073709551615);
-    return 99;
-}
+read(values:[i64],index:u64): i64 -> values[index].
+main(): i64 ->
+    values=[1,2],
+    result=read(values[..],18446744073709551615),
+    99.

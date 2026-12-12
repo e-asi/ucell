@@ -1,0 +1,112 @@
+{
+  "uri_string:is_unreserved/1": {
+    "description": {
+      "zh": "检查字节是否为 URI 非保留字符，包括 ASCII 字母、数字、连字符、句点、下划线和波浪线。",
+      "en": "Test whether the byte is an ASCII letter, digit, hyphen, period, underscore, or tilde."
+    },
+    "example": {
+      "source": "main(): bool ->\n    uri_string:is_unreserved(65).\n",
+      "execution": "online"
+    }
+  },
+  "uri_string:hex_byte/1": {
+    "description": {
+      "zh": "将 0 到 15 的数值转换为对应的大写十六进制 ASCII 字节。",
+      "en": "Convert a hexadecimal nibble (0–15) to its uppercase ASCII digit byte."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    uri_string:hex_byte(15).\n",
+      "execution": "online"
+    }
+  },
+  "uri_string:from_hex_byte/1": {
+    "description": {
+      "zh": "将大小写十六进制 ASCII 数字解码为 0 到 15 的数值，非法输入返回 None。",
+      "en": "Convert an ASCII hexadecimal digit to a value from 0 to 15. Invalid bytes return None."
+    },
+    "example": {
+      "source": "main(): Option<u64> ->\n    uri_string:from_hex_byte(70).\n",
+      "execution": "online"
+    }
+  },
+  "uri_string:percent_encode/1": {
+    "description": {
+      "zh": "RFC 3986 百分比编码，保留 `A-Z a-z 0-9 - . _ ~`。",
+      "en": "Percent-encode UTF-8 bytes using RFC 3986, leaving unreserved characters unchanged."
+    },
+    "example": {
+      "source": "main(): String ->\n    uri_string:percent_encode(\"learn Cel\").\n",
+      "execution": "online"
+    }
+  },
+  "uri_string:percent_decode/1": {
+    "description": {
+      "zh": "RFC 3986 百分比解码（同时支持 UTF-8 字节序列），非法转义返回 `Err`。",
+      "en": "Decode percent escapes to UTF-8 text. Malformed escapes return Err."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    uri_string:percent_decode(\"learn%20Cel\").\n",
+      "execution": "online"
+    }
+  },
+  "uri_string:parse/1": {
+    "description": {
+      "zh": "解析 URI 为键值映射（含 `\"scheme\"`/`\"userinfo\"`/`\"host\"`/`\"port\"`/`\"path\"`/`\"query\"`/`\"fragment\"`），对应 Erlang `uri_string:parse/1`。",
+      "en": "Parse a URI into its components, including scheme, user information, host, port, path, query, and fragment."
+    },
+    "example": {
+      "source": "main(): Map<String, String> ->\n    uri_string:parse(\"https://example.org/guide?lang=en#start\").\n",
+      "execution": "online"
+    }
+  },
+  "uri_string:recompose/1": {
+    "description": {
+      "zh": "从 URI 部件映射重组完整 URI，对应 Erlang `uri_string:recompose/1`。",
+      "en": "Assemble a URI from a map of its components."
+    },
+    "example": {
+      "source": "main(): String ->\n    uri_string:recompose(uri_string:parse(\"https://example.org/guide?lang=en#start\")).\n",
+      "execution": "online"
+    }
+  },
+  "uri_string:compose_query/1": {
+    "description": {
+      "zh": "将 `{Key, Value}` 列表编码为查询字符串，对应 Erlang `uri_string:compose_query/1`。",
+      "en": "Encode key/value pairs into a query string."
+    },
+    "example": {
+      "source": "main() -> String {\n    params: Vec<{String, String}> = vec:new();\n    vec:push(params, {\"lang\", \"en\"});\n    vec:push(params, {\"q\", \"hello world\"});\n    return uri_string:compose_query(params);\n}\n",
+      "execution": "online"
+    }
+  },
+  "uri_string:dissect_query/1": {
+    "description": {
+      "zh": "将查询字符串解析为 `{Key, Value}` 列表，对应 Erlang `uri_string:dissect_query/1`。",
+      "en": "Decode a query string into key/value pairs."
+    },
+    "example": {
+      "source": "main(): Result<Vec<{String, String}>, String> ->\n    uri_string:dissect_query(\"lang=en&q=hello%20world\").\n",
+      "execution": "online"
+    }
+  },
+  "uri_string:normalize/1": {
+    "description": {
+      "zh": "规范化绝对 ASCII URI 的大小写、转义和点路径段，非法 URI 返回 Err。",
+      "en": "Normalize the case, escapes, and dot segments of an absolute ASCII URI. Invalid input returns Err."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    uri_string:normalize(\"HTTPS://Example.org/guide/../learn\").\n",
+      "execution": "online"
+    }
+  },
+  "uri_string:resolve/2": {
+    "description": {
+      "zh": "按 RFC 3986 将相对引用解析到无 fragment 的绝对基址上。",
+      "en": "Resolve a relative reference against an absolute base without a fragment, following RFC 3986."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    uri_string:resolve(\"../learn\", \"https://example.org/docs/guide/\").\n",
+      "execution": "online"
+    }
+  }
+}

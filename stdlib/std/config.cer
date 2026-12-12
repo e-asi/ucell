@@ -1,5 +1,5 @@
 //! 配置文本解析、合并和按键读取。
-module std_config.
+module config.
 export_all.
 
 /// 将配置文本解析为 Json 对象。

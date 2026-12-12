@@ -1,12 +1,16 @@
-struct Item{value:u64}trait Score{fn score(value:Self)->Result<u64,String>;}impl Score for Heap<Item>{fn score(value:Self)->Result<u64,String>{return Ok(heap_unbox(value)?.value);}}
-node:Result<Heap<Item>,String>=heap_new(Item{value:9});
-callback=fn[node:Result<Heap<Item>,String>=clone(node)]()->Result<u64,String>{return Score::score(node?);};
-callback()
-:drop node
-struct Item{value:u64,revision:u64}
-callback()
-impl Score for Heap<Item>{fn score(value:Self)->Result<u64,String>{std::time::sleep_ms(0);return Ok(heap_unbox(value)?.value+1);}}
-callback()
-:drop callback
-:bindings
-:quit
+begin
+struct Item{value:u64}
+trait Score{score(value:Self): Result<u64,String>;}
+impl Score for Heap<Item>{score(value:Self): Result<u64,String> -> return Ok(heap_unbox(value)?.value).}
+end.
+node:Result<Heap<Item>,String>=heap_new(Item{value:9}).
+callback=fn[node:Result<Heap<Item>,String>=clone(node)](): Result<u64,String> -> return Score::score(node?) end.
+callback().
+drop("node").
+struct Item{value:u64,revision:u64}.
+callback().
+impl Score for Heap<Item>{score(value:Self): Result<u64,String> -> std::time::sleep_ms(0), return Ok(heap_unbox(value)?.value+1).}.
+callback().
+drop("callback").
+bindings().
+quit().

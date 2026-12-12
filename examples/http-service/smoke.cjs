@@ -2,7 +2,7 @@
 const fs = require('fs'), path = require('path'), net = require('net'), assert = require('assert'), { spawn } = require('child_process');
 const root = path.resolve(__dirname, '../..'), work = path.resolve(process.argv[2] || path.join(root, 'target', 'http-service-' + Date.now()));
 fs.mkdirSync(work, { recursive: true });
-const binary = path.join(root, 'target/debug/ucell.exe'), port = 4050;
+const binary = path.join(root, 'target/debug/cel.exe'), port = 4050;
 let child = null;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 function freePort() {
@@ -64,7 +64,7 @@ async function main() {
   let socket = await connect(server);
   const root200 = await exchange(socket, get('/'));
   assert.equal(root200.status, 200, root200.head);
-  assert.equal(root200.body, 'ucell http service\n');
+  assert.equal(root200.body, 'cel http service\n');
   assert.equal((root200.head.match(/content-length:\s*19/i) || []).length, 1);
   const health = await exchange(socket, get('/health'));
   assert.equal(health.status, 200);

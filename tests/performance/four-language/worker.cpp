@@ -4,6 +4,7 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -287,7 +288,7 @@ static Word process_case(std::string_view name) {
 }
 
 static Word tcp_echo(const char *port) {
-    const std::string_view payload = "ucell-bench:loopback\n";
+    const std::string_view payload = "cel-bench:loopback\n";
 #ifdef _WIN32
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa)) throw std::runtime_error("Winsock initialization failed");
@@ -332,16 +333,22 @@ static Word tcp_echo(const char *port) {
 
 static Word owned_recursion(Word n, Word seed) { return list_recursion(n, seed); }
 
+#include "scalar_kernels.inc"
+#ifndef CEL_AOT_BENCH
+#include "binary_kernels.inc"
+#endif
+
 #define BENCHMARK_KERNELS(X) \
     X(integer_branch) X(float_accumulate) X(insertion_sort) X(binary_search) X(filter_map) \
     X(indexed_update) X(map_updates) X(text_search) X(records_result) X(binary_roundtrip) \
     X(recursion) X(alloc_churn) X(list_recursion) X(owned_recursion) X(bitmix) X(ok_path) X(error_path)
 
-#ifdef UCELL_AOT_BENCH
-#define DECLARE(name) extern "C" Word ucell_##name(Word, Word);
+#ifdef CEL_AOT_BENCH
+#define DECLARE(name) extern "C" Word cel_##name(Word, Word);
 BENCHMARK_KERNELS(DECLARE)
+SCALAR_KERNELS(DECLARE)
 #undef DECLARE
-#define KERNEL_ENTRY(name) {#name, ucell_##name},
+#define KERNEL_ENTRY(name) {#name, cel_##name},
 #else
 #define KERNEL_ENTRY(name) {#name, name},
 #endif
@@ -359,6 +366,10 @@ int main(int argc, char **argv) {
     using Kernel = Word (*)(Word, Word);
     const std::unordered_map<std::string_view, Kernel> kernels{
         BENCHMARK_KERNELS(KERNEL_ENTRY)
+        SCALAR_KERNELS(KERNEL_ENTRY)
+#ifndef CEL_AOT_BENCH
+        BINARY_KERNELS(KERNEL_ENTRY)
+#endif
     };
     const auto kernel = kernels.at(argv[2]);
     const auto n = std::stoull(argv[3]), seed = std::stoull(argv[4]), batch = std::stoull(argv[5]);

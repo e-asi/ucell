@@ -3,7 +3,7 @@ import domain.counter;
 import protocol.json;
 
 actor Worker {
-    Run(socket:u64,counter:ActorRef<Counter>,lines:bool) {
+    Run(socket:u64,counter:ActorRef<Counter>,lines:bool) ->
         while true {
             incoming:Result<Option<Binary>,String>=Ok(None);
             if lines  ->  incoming=std::net::tcp_read_line_or_shutdown(socket,4096) ;
@@ -20,8 +20,7 @@ actor Worker {
             if lines  -> sent=std::net::tcp_write_line(socket,reply);
               _ -> sent=std::net::tcp_write_frame(socket,reply) end
             case sent of Ok(count) -> begin end; Err(error) -> begin break; end end
-        }
-        std::net::tcp_close(socket);
-    }
-    Done() {}
+        },
+        std::net::tcp_close(socket).
+    Done() -> return.
 }

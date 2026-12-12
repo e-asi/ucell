@@ -7,7 +7,12 @@ const os = require('node:os');
 const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '../..');
-const EX = name => name + (process.platform === 'win32' ? '.exe' : '');
+const ENGINE_EXPECTED_BACKEND = Object.freeze({
+    micro: 'cranelift-jit',
+    'micro-mir': 'mir',
+    'micro-bytecode-stack': 'bytecode-stack',
+    'micro-bytecode-reg': 'bytecode-reg',
+});
 
 function sha256File(filePath) {
     return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
@@ -17,10 +22,25 @@ function sha256Text(text) {
     return createHash('sha256').update(text).digest('hex');
 }
 
+function gitCommit() {
+    try {
+        const res = spawnSync('git', ['rev-parse', 'HEAD'], {
+            cwd: ROOT,
+            encoding: 'utf8',
+            windowsHide: true,
+            timeout: 5_000,
+        });
+        if (!res.error && res.status === 0) return res.stdout.trim();
+    } catch {
+        // Ignore when running outside a git checkout.
+    }
+    return null;
+}
+
 function cleanEnv(extra = {}) {
     const env = { ...process.env, ...extra };
-    delete env.UCELL_JIT;
-    delete env.UCELL_JIT_POLL;
+    delete env.CEL_JIT;
+    delete env.CEL_JIT_POLL;
     return env;
 }
 
@@ -45,44 +65,70 @@ function runCmd(executable, args, opts = {}) {
 
 function buildWorker(outExe) {
     fs.mkdirSync(path.dirname(outExe), { recursive: true });
-    const cargo = runCmd('cargo', ['build', '--release', '--locked', '--offline', '-p', 'ucell', '--message-format=json']);
-    const artifacts = cargo.stdout
+    const cargo = runCmd(
+        'cargo',
+        ['build', '--release', '--locked', '-p', 'cel', '--message-format=json'],
+        { timeout: 600_000 }
+    );
+    const messages = cargo.stdout
         .trim()
         .split(/\r?\n/)
         .filter(Boolean)
-        .map(JSON.parse)
-        .filter(x => x.reason === 'compiler-artifact');
-    const rustFlags = ['--edition=2021', '-O', '-C', 'lto=thin', '-C', 'codegen-units=1', '-C', 'target-cpu=native', '--cfg', 'ucell_vm'];
-    for (const crate of ['ucell_nested_vm', 'ucellc_mir', 'ucellc_parser', 'ucell_allocator', 'ucellc_llvm']) {
+        .map(JSON.parse);
+    const artifacts = messages.filter(x => x.reason === 'compiler-artifact');
+    const nativeLinkPaths = [...new Set(
+        messages
+            .filter(x => x.reason === 'build-script-executed')
+            .flatMap(x => x.linked_paths || [])
+    )];
+    const depDirs = new Set(
+        artifacts
+            .flatMap(x => x.filenames || [])
+            .filter(file => /\.(rlib|rmeta|dll|so|dylib)$/.test(file))
+            .map(file => path.dirname(file))
+    );
+    const rustFlags = [
+        '--edition=2021',
+        '-O',
+        '-C', 'lto=thin',
+        '-C', 'codegen-units=1',
+        '-C', 'target-cpu=native',
+        '--cfg', 'cel_vm',
+    ];
+    for (const crate of ['cel_nested_vm', 'celc_mir', 'celc_parser', 'cel_allocator', 'celc_llvm']) {
         const files = artifacts
             .filter(x => x.target.name.replaceAll('-', '_') === crate)
             .flatMap(x => x.filenames)
             .filter(file => file.endsWith('.rlib'));
-        if (files.length !== 1) throw new Error(`expected one Release rlib for ${crate}, got ${files.length}`);
+        if (files.length !== 1) {
+            throw new Error(`expected one Release rlib for ${crate}, got ${files.length}`);
+        }
         rustFlags.push('--extern', `${crate}=${files[0]}`);
-        if (crate === 'ucell_nested_vm') rustFlags.push('-L', `dependency=${path.dirname(files[0])}`);
     }
+    for (const dir of depDirs) rustFlags.push('-L', `dependency=${dir}`);
+    for (const linkPath of nativeLinkPaths) rustFlags.push('-L', linkPath);
     const workerSrc = path.join(__dirname, 'four-language', 'worker.rs');
-    runCmd('rustc', [...rustFlags, workerSrc, '-o', outExe]);
+    runCmd('rustc', [...rustFlags, workerSrc, '-o', outExe], { timeout: 300_000 });
     return outExe;
 }
 
 function median(values) {
+    if (!values.length) return Number.NaN;
     const sorted = [...values].sort((a, b) => a - b);
     const mid = Math.floor(sorted.length / 2);
     return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
 function percentile(values, p) {
+    if (!values.length) return Number.NaN;
     const sorted = [...values].sort((a, b) => a - b);
-    if (!sorted.length) return 0;
     const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((sorted.length * p) / 100) - 1));
     return sorted[idx];
 }
 
 function madPct(values) {
     const med = median(values);
-    if (med <= 0) return 0;
+    if (!Number.isFinite(med) || med <= 0) return Number.NaN;
     const deviations = values.map(v => Math.abs(v - med));
     return (median(deviations) / med) * 100;
 }
@@ -95,6 +141,11 @@ function writeCsv(filePath, rows) {
     fs.writeFileSync(filePath, lines.join('\n') + '\n');
 }
 
+function expectedBackendForEngine(engine, explicitExpected = null) {
+    if (explicitExpected) return explicitExpected;
+    return ENGINE_EXPECTED_BACKEND[engine] || null;
+}
+
 function parseArgs(argv) {
     const cfg = {
         mode: 'worker',
@@ -102,6 +153,7 @@ function parseArgs(argv) {
         after: null,
         buildWorkerTo: null,
         cases: [],
+        expectedBackend: null,
         aaRounds: 5,
         abRounds: 9,
         batch: 8,
@@ -132,6 +184,7 @@ function parseArgs(argv) {
             case '--after': cfg.after = path.resolve(val); break;
             case '--build-worker': cfg.buildWorkerTo = path.resolve(val); break;
             case '--case': cfg.cases.push(val); break;
+            case '--expected-backend': cfg.expectedBackend = val; break;
             case '--aa-rounds': cfg.aaRounds = Number(val); break;
             case '--ab-rounds': cfg.abRounds = Number(val); break;
             case '--batch': cfg.batch = Number(val); break;
@@ -155,17 +208,154 @@ function parseArgs(argv) {
     return cfg;
 }
 
+function validateConfig(cfg, { checkFilesExist = true } = {}) {
+    const errors = [];
+    if (cfg.mode !== 'worker' && cfg.mode !== 'cli') {
+        errors.push(`INVALID_MODE(${cfg.mode})`);
+    }
+    if (!cfg.before) {
+        errors.push('MISSING_BASELINE(--before)');
+    } else if (checkFilesExist && !fs.existsSync(cfg.before)) {
+        errors.push(`MISSING_BASELINE(${cfg.before})`);
+    }
+    if (!cfg.after) {
+        errors.push('MISSING_BASELINE(--after)');
+    } else if (checkFilesExist && !fs.existsSync(cfg.after)) {
+        errors.push(`MISSING_BASELINE(${cfg.after})`);
+    }
+    if (!Array.isArray(cfg.cases) || cfg.cases.length === 0) {
+        errors.push('ZERO_CASES');
+    }
+    const positiveInts = [
+        ['aaRounds', cfg.aaRounds],
+        ['abRounds', cfg.abRounds],
+        ['batch', cfg.batch],
+        ['samplesPerRound', cfg.samplesPerRound],
+    ];
+    for (const [name, value] of positiveInts) {
+        if (!Number.isInteger(value) || value < 1) {
+            errors.push(`INVALID_NUMERIC(${name}=${value})`);
+        }
+    }
+    if (!Number.isInteger(cfg.warmup) || cfg.warmup < 0) {
+        errors.push(`INVALID_NUMERIC(warmup=${cfg.warmup})`);
+    }
+    const finiteNonNeg = [
+        ['minRegressionPct', cfg.minRegressionPct],
+        ['maxFuelRegressionPct', cfg.maxFuelRegressionPct],
+        ['maxMemRegressionPct', cfg.maxMemRegressionPct],
+        ['maxRssRegressionPct', cfg.maxRssRegressionPct],
+        ['rssAbsFloorBytes', cfg.rssAbsFloorBytes],
+        ['injectRegressionPct', cfg.injectRegressionPct],
+    ];
+    for (const [name, value] of finiteNonNeg) {
+        if (!Number.isFinite(value) || value < 0) {
+            errors.push(`INVALID_NUMERIC(${name}=${value})`);
+        }
+    }
+    return errors;
+}
+
 function parseWorkerCase(spec) {
     const parts = spec.split(':');
     const name = parts[0];
     const size = Number(parts[1]);
     const engine = parts[2] || 'micro';
-    if (!name || !Number.isFinite(size)) throw new Error(`invalid worker case spec: ${spec}`);
+    if (!name || !Number.isFinite(size) || size <= 0) {
+        throw new Error(`invalid worker case spec: ${spec}`);
+    }
     return { id: `${name}/${size}/${engine}`, name, size, engine };
 }
 
+function parseWorkerOutput(stdout, cfg, isAfter = false) {
+    const lines = String(stdout || '').trim().split(/\r?\n/).filter(Boolean);
+    const measured = [];
+    for (const line of lines) {
+        const cols = line.split(',');
+        if (cols.length < 7) {
+            measured.push({
+                invalid: `MALFORMED_ROW(${cols.length} cols)`,
+                us: Number.NaN,
+                digest: '',
+                fuel: Number.NaN,
+                peakLogicalBytes: Number.NaN,
+                backend: 'unknown',
+                metered: 'unknown',
+                rssBytes: Number.NaN,
+            });
+            continue;
+        }
+        const trial = Number(cols[0]);
+        if (!Number.isInteger(trial) || trial < 0) {
+            measured.push({
+                invalid: `INVALID_TRIAL(${cols[0]})`,
+                us: Number.NaN,
+                digest: '',
+                fuel: Number.NaN,
+                peakLogicalBytes: Number.NaN,
+                backend: 'unknown',
+                metered: 'unknown',
+                rssBytes: Number.NaN,
+            });
+            continue;
+        }
+        if (trial < cfg.warmup) continue;
+        let usPerCall = Number(cols[1]) / cfg.batch / 1000;
+        if (isAfter && cfg.injectRegressionPct > 0) {
+            usPerCall *= 1 + cfg.injectRegressionPct / 100;
+        }
+        const rssRaw = cols[7] !== undefined && cols[7] !== '' ? Number(cols[7]) : 0;
+        measured.push({
+            us: usPerCall,
+            digest: String(cols[2] || '').trim(),
+            fuel: Number(cols[3]) / cfg.batch,
+            peakLogicalBytes: Number(cols[4]),
+            backend: String(cols[5] || '').trim() || 'unknown',
+            metered: String(cols[6] || '').trim() || 'unknown',
+            rssBytes: rssRaw,
+        });
+    }
+    return measured;
+}
+
+function parseCliOutput(stdout, elapsedNs, cfg, isAfter = false) {
+    const parsed = JSON.parse(stdout);
+    let us = elapsedNs / 1000;
+    if (isAfter && cfg.injectRegressionPct > 0) {
+        us *= 1 + cfg.injectRegressionPct / 100;
+    }
+    const resultPayload = parsed.result !== undefined ? parsed.result : parsed.value;
+    const diagnosticsPayload = parsed.diagnostics !== undefined ? parsed.diagnostics : parsed.error;
+    const digest = sha256Text(JSON.stringify({
+        ok: parsed.ok,
+        exitCode: parsed.exitCode ?? (parsed.ok ? 0 : 1),
+        result: resultPayload ?? null,
+        resultType: parsed.resultType ?? null,
+        stdout: parsed.stdout ?? '',
+        diagnostics: diagnosticsPayload ?? [],
+    }));
+    const stats = parsed.stats || {};
+    const backend = typeof stats.backend === 'string' && stats.backend.trim()
+        ? stats.backend.trim()
+        : 'unknown';
+    const metered = typeof stats.metered === 'boolean'
+        ? (stats.metered ? 'yes' : 'no')
+        : (stats.accounted === false ? 'no' : 'yes');
+    return [{
+        ok: parsed.ok === true,
+        us,
+        digest,
+        fuel: Number(stats.fuelUsed ?? parsed.fuelUsed ?? Number.NaN),
+        steps: Number(stats.steps ?? 0),
+        peakLogicalBytes: Number(stats.peakLogicalMemoryBytes ?? parsed.peakLogicalMemoryBytes ?? Number.NaN),
+        backend,
+        metered,
+        rssBytes: 0,
+    }];
+}
+
 function runWorkerOnce(exe, item, cfg, isAfter = false) {
-    const env = cleanEnv({ UCELL_REPORT_RSS: '1' });
+    const env = cleanEnv({ CEL_REPORT_RSS: '1' });
     const res = runCmd(exe, [
         item.engine,
         item.name,
@@ -175,52 +365,221 @@ function runWorkerOnce(exe, item, cfg, isAfter = false) {
         cfg.warmup,
         cfg.samplesPerRound,
     ], { env });
-    const lines = res.stdout.trim().split(/\r?\n/).filter(Boolean);
-    const measured = [];
-    for (const line of lines) {
-        const cols = line.split(',');
-        const trial = Number(cols[0]);
-        if (trial < cfg.warmup) continue;
-        let usPerCall = Number(cols[1]) / cfg.batch / 1000;
-        if (isAfter && cfg.injectRegressionPct > 0) {
-            usPerCall *= 1 + cfg.injectRegressionPct / 100;
-        }
-        measured.push({
-            us: usPerCall,
-            digest: cols[2],
-            fuel: Number(cols[3]) / cfg.batch,
-            peakLogicalBytes: Number(cols[4]),
-            backend: cols[5] || 'unknown',
-            metered: cols[6] || 'unknown',
-            rssBytes: cols[7] ? Number(cols[7]) : 0,
-        });
-    }
-    return measured;
+    return parseWorkerOutput(res.stdout, cfg, isAfter);
 }
 
 function runCliOnce(exe, cerPath, cfg, isAfter = false) {
-    const env = cleanEnv();
+    const env = cleanEnv({ CEL_BACKEND_OBSERVABILITY: '1' });
     const res = runCmd(exe, ['run', '--json', cerPath], { env });
-    const parsed = JSON.parse(res.stdout);
-    let us = res.ns / 1000;
-    if (isAfter && cfg.injectRegressionPct > 0) {
-        us *= 1 + cfg.injectRegressionPct / 100;
+    return parseCliOutput(res.stdout, res.ns, cfg, isAfter);
+}
+
+function validateSample(sample) {
+    if (!sample || typeof sample !== 'object') return ['INVALID_SAMPLE'];
+    const issues = [];
+    if (sample.invalid) issues.push(`INVALID_NUMERIC(${sample.invalid})`);
+    if (sample.ok === false) issues.push('CLI_EXECUTION_FAILED');
+    if (!Number.isFinite(sample.us) || sample.us <= 0) issues.push(`INVALID_NUMERIC(us=${sample.us})`);
+    if (!Number.isFinite(sample.fuel) || sample.fuel < 0) issues.push(`INVALID_NUMERIC(fuel=${sample.fuel})`);
+    if (!Number.isFinite(sample.peakLogicalBytes) || sample.peakLogicalBytes < 0) {
+        issues.push(`INVALID_NUMERIC(peakLogicalBytes=${sample.peakLogicalBytes})`);
     }
-    const digest = sha256Text(JSON.stringify({
-        ok: parsed.ok,
-        value: parsed.value,
-        stdout: parsed.stdout,
-        error: parsed.error,
-    }));
-    return [{
-        us,
-        digest,
-        fuel: Number(parsed.stats?.fuelUsed ?? parsed.fuelUsed ?? 0),
-        peakLogicalBytes: Number(parsed.stats?.peakLogicalMemoryBytes ?? parsed.peakLogicalMemoryBytes ?? 0),
-        backend: 'cli',
-        metered: 'yes',
-        rssBytes: 0,
-    }];
+    if (!Number.isFinite(sample.rssBytes) || sample.rssBytes < 0) {
+        issues.push(`INVALID_NUMERIC(rssBytes=${sample.rssBytes})`);
+    }
+    if (!sample.digest || typeof sample.digest !== 'string') issues.push('ORACLE_MISMATCH(empty_digest)');
+    return issues;
+}
+
+function evaluateCaseSamples({
+    caseId,
+    expectedBackend = null,
+    aaLeftSamples,
+    aaRightSamples,
+    beforeSamples,
+    afterSamples,
+    expectedAaSamplesPerSide,
+    expectedAbSamplesPerSide,
+    cfg,
+}) {
+    const reasons = [];
+    const addReason = r => {
+        if (!reasons.includes(r)) reasons.push(r);
+    };
+
+    if (aaLeftSamples.length < expectedAaSamplesPerSide || aaRightSamples.length < expectedAaSamplesPerSide) {
+        addReason(
+            `MISSING_SAMPLES(aa=${aaLeftSamples.length}/${aaRightSamples.length},expected=${expectedAaSamplesPerSide})`
+        );
+    }
+    if (beforeSamples.length < expectedAbSamplesPerSide || afterSamples.length < expectedAbSamplesPerSide) {
+        addReason(
+            `MISSING_SAMPLES(ab=${beforeSamples.length}/${afterSamples.length},expected=${expectedAbSamplesPerSide})`
+        );
+    }
+
+    for (const sample of [...aaLeftSamples, ...aaRightSamples, ...beforeSamples, ...afterSamples]) {
+        for (const issue of validateSample(sample)) addReason(issue);
+    }
+
+    const beforeBackends = [...new Set(beforeSamples.map(s => s.backend || 'unknown'))];
+    const afterBackends = [...new Set(afterSamples.map(s => s.backend || 'unknown'))];
+    const backendBefore = beforeBackends.length === 1 ? beforeBackends[0] : beforeBackends.join('|') || 'missing';
+    const backendAfter = afterBackends.length === 1 ? afterBackends[0] : afterBackends.join('|') || 'missing';
+
+    if (beforeBackends.length !== 1 || afterBackends.length !== 1) {
+        addReason(`BACKEND_MISMATCH(inconsistent:${backendBefore}->${backendAfter})`);
+    }
+    if (beforeBackends.includes('unknown') || afterBackends.includes('unknown')) {
+        addReason(`BACKEND_MISMATCH(unknown:${backendBefore}->${backendAfter})`);
+    }
+    if (backendBefore !== backendAfter) {
+        addReason(`BACKEND_MISMATCH(drift:${backendBefore}->${backendAfter})`);
+    }
+    if (expectedBackend && (backendBefore !== expectedBackend || backendAfter !== expectedBackend)) {
+        addReason(`BACKEND_MISMATCH(expected=${expectedBackend},before=${backendBefore},after=${backendAfter})`);
+    }
+
+    const meteredBefore = [...new Set(beforeSamples.map(s => s.metered || 'unknown'))].join('|') || 'missing';
+    const meteredAfter = [...new Set(afterSamples.map(s => s.metered || 'unknown'))].join('|') || 'missing';
+    if (meteredBefore !== meteredAfter) {
+        addReason(`METERING_MISMATCH(${meteredBefore}->${meteredAfter})`);
+    }
+
+    const bDigest = beforeSamples[0]?.digest;
+    const aDigest = afterSamples[0]?.digest;
+    const functionalOk =
+        beforeSamples.length > 0 &&
+        afterSamples.length > 0 &&
+        Boolean(bDigest) &&
+        Boolean(aDigest) &&
+        beforeSamples.every(s => s.digest === bDigest) &&
+        afterSamples.every(s => s.digest === aDigest) &&
+        bDigest === aDigest;
+    if (!functionalOk) addReason('ORACLE_MISMATCH');
+
+    const aaLeftUs = aaLeftSamples.map(s => s.us);
+    const aaRightUs = aaRightSamples.map(s => s.us);
+    const aaLeftFuel = aaLeftSamples.map(s => s.fuel);
+    const aaRightFuel = aaRightSamples.map(s => s.fuel);
+
+    const aaMed1 = median(aaLeftUs);
+    const aaMed2 = median(aaRightUs);
+    const aaDeltaPct = (Number.isFinite(aaMed1) && aaMed1 > 0 && Number.isFinite(aaMed2))
+        ? ((aaMed2 - aaMed1) / aaMed1) * 100
+        : Number.NaN;
+    const aaMad = Math.max(madPct(aaLeftUs), madPct(aaRightUs));
+    const noiseBandPct = (Number.isFinite(aaDeltaPct) && Number.isFinite(aaMad))
+        ? Math.max(cfg.minRegressionPct, Number((2.5 * Math.abs(aaDeltaPct) + 1.5 * aaMad).toFixed(2)))
+        : Number.NaN;
+
+    const aaFuel1 = median(aaLeftFuel);
+    const aaFuel2 = median(aaRightFuel);
+    const aaFuelDeltaPct = (Number.isFinite(aaFuel1) && aaFuel1 > 0 && Number.isFinite(aaFuel2))
+        ? Math.abs(((aaFuel2 - aaFuel1) / aaFuel1) * 100)
+        : 0;
+    const aaFuelSpreadPct = Math.max(
+        Number.isFinite(madPct(aaLeftFuel)) ? madPct(aaLeftFuel) : 0,
+        Number.isFinite(madPct(aaRightFuel)) ? madPct(aaRightFuel) : 0
+    );
+    const fuelTolerancePct = Math.max(cfg.maxFuelRegressionPct, 3.0 * aaFuelDeltaPct + 3.0 * aaFuelSpreadPct);
+
+    const bUs = beforeSamples.map(s => s.us);
+    const aUs = afterSamples.map(s => s.us);
+    const bMed = median(bUs);
+    const aMed = median(aUs);
+    const abDeltaPct = (Number.isFinite(bMed) && bMed > 0 && Number.isFinite(aMed))
+        ? ((aMed - bMed) / bMed) * 100
+        : Number.NaN;
+
+    if (!Number.isFinite(aaDeltaPct) || !Number.isFinite(noiseBandPct) || !Number.isFinite(abDeltaPct)) {
+        addReason('INVALID_NUMERIC(latency_stats)');
+    }
+
+    const bFuel = median(beforeSamples.map(s => s.fuel));
+    const aFuel = median(afterSamples.map(s => s.fuel));
+    const fuelDeltaPct = (Number.isFinite(bFuel) && bFuel > 0 && Number.isFinite(aFuel))
+        ? ((aFuel - bFuel) / bFuel) * 100
+        : (Number.isFinite(bFuel) && Number.isFinite(aFuel) ? 0 : Number.NaN);
+    if (!Number.isFinite(fuelDeltaPct)) {
+        addReason('INVALID_NUMERIC(fuel_stats)');
+    } else if (fuelDeltaPct > fuelTolerancePct + 1e-9) {
+        addReason(`FUEL_REGRESSED(+${fuelDeltaPct.toFixed(2)}%)`);
+    }
+
+    const bMem = beforeSamples.length ? Math.max(...beforeSamples.map(s => s.peakLogicalBytes)) : Number.NaN;
+    const aMem = afterSamples.length ? Math.max(...afterSamples.map(s => s.peakLogicalBytes)) : Number.NaN;
+    const memDeltaPct = (Number.isFinite(bMem) && bMem > 0 && Number.isFinite(aMem))
+        ? ((aMem - bMem) / bMem) * 100
+        : (Number.isFinite(bMem) && Number.isFinite(aMem) ? 0 : Number.NaN);
+    if (!Number.isFinite(memDeltaPct)) {
+        addReason('INVALID_NUMERIC(mem_stats)');
+    } else if (memDeltaPct > cfg.maxMemRegressionPct + 1e-9) {
+        addReason(`LOGICAL_MEM_REGRESSED(+${memDeltaPct.toFixed(2)}%)`);
+    }
+
+    const bRss = beforeSamples.length ? Math.max(...beforeSamples.map(s => s.rssBytes)) : Number.NaN;
+    const aRss = afterSamples.length ? Math.max(...afterSamples.map(s => s.rssBytes)) : Number.NaN;
+    const rssDeltaBytes = aRss - bRss;
+    const rssDeltaPct = (Number.isFinite(bRss) && bRss > 0 && Number.isFinite(aRss))
+        ? (rssDeltaBytes / bRss) * 100
+        : (Number.isFinite(bRss) && Number.isFinite(aRss) ? 0 : Number.NaN);
+    const rssOk = Number.isFinite(rssDeltaPct) && (
+        bRss === 0 ||
+        rssDeltaBytes <= cfg.rssAbsFloorBytes ||
+        rssDeltaPct <= cfg.maxRssRegressionPct
+    );
+    if (!Number.isFinite(rssDeltaPct)) {
+        addReason('INVALID_NUMERIC(rss_stats)');
+    } else if (!rssOk) {
+        addReason(`RSS_REGRESSED(+${rssDeltaPct.toFixed(2)}%)`);
+    }
+
+    let latencyStatus = 'INVALID';
+    if (Number.isFinite(abDeltaPct) && Number.isFinite(noiseBandPct)) {
+        latencyStatus = 'NOISE';
+        if (abDeltaPct > noiseBandPct) latencyStatus = 'REGRESSED';
+        else if (abDeltaPct < -noiseBandPct) latencyStatus = 'IMPROVED';
+    }
+    if (latencyStatus === 'REGRESSED') {
+        addReason(`LATENCY_REGRESSED(+${abDeltaPct.toFixed(2)}% > +${noiseBandPct.toFixed(2)}%)`);
+    }
+
+    const pass = reasons.length === 0;
+    const round = (v, digits = 2) => (Number.isFinite(v) ? Number(v.toFixed(digits)) : null);
+
+    return {
+        pass,
+        summary: {
+            case: caseId,
+            backend_before: backendBefore,
+            backend_after: backendAfter,
+            metered_before: meteredBefore,
+            metered_after: meteredAfter,
+            samples_expected: expectedAbSamplesPerSide,
+            samples_before: beforeSamples.length,
+            samples_after: afterSamples.length,
+            aa_delta_pct: round(aaDeltaPct, 2),
+            aa_mad_pct: round(aaMad, 2),
+            noise_band_pct: round(noiseBandPct, 2),
+            before_p50_us: round(bMed, 3),
+            after_p50_us: round(aMed, 3),
+            before_p95_us: round(percentile(bUs, 95), 3),
+            after_p95_us: round(percentile(aUs, 95), 3),
+            ab_delta_pct: round(abDeltaPct, 2),
+            latency_status: latencyStatus,
+            fuel_before: round(bFuel, 1),
+            fuel_after: round(aFuel, 1),
+            fuel_delta_pct: round(fuelDeltaPct, 2),
+            peak_logical_before: Number.isFinite(bMem) ? bMem : null,
+            peak_logical_after: Number.isFinite(aMem) ? aMem : null,
+            rss_peak_before: Number.isFinite(bRss) ? bRss : null,
+            rss_peak_after: Number.isFinite(aRss) ? aRss : null,
+            rss_delta_pct: round(rssDeltaPct, 2),
+            verdict: pass ? 'PASS' : 'FAIL',
+            reasons: reasons.join(';'),
+        },
+    };
 }
 
 function emitIrDigest(exe, outDir, label) {
@@ -238,21 +597,22 @@ function emitIrDigest(exe, outDir, label) {
     };
 }
 
-function main() {
-    const cfg = parseArgs(process.argv.slice(2));
+function main(argv = process.argv.slice(2)) {
+    const cfg = parseArgs(argv);
     if (cfg.buildWorkerTo) {
         const built = buildWorker(cfg.buildWorkerTo);
         console.log(`Built worker: ${built}`);
         if (!cfg.before && !cfg.after) return;
     }
-    if (!cfg.before || !cfg.after) {
-        throw new Error('both --before and --after are required');
+    if (!cfg.cases.length && cfg.mode === 'worker') {
+        cfg.cases = ['integer_branch:8192:micro-bytecode-stack', 'bitmix:8192:micro-mir', 'map_updates:2048:micro-mir'];
     }
-    if (!cfg.cases.length) {
-        cfg.cases = cfg.mode === 'worker'
-            ? ['integer_branch:8192:micro-bytecode-stack', 'bitmix:8192:micro-mir', 'map_updates:2048:micro-mir']
-            : [];
+    const configErrors = validateConfig(cfg, { checkFilesExist: true });
+    if (configErrors.length) {
+        console.error(`Gate configuration error: ${configErrors.join('; ')}`);
+        process.exit(2);
     }
+
     fs.mkdirSync(cfg.output, { recursive: true });
 
     const aaRows = [];
@@ -263,13 +623,13 @@ function main() {
     for (const rawSpec of cfg.cases) {
         const item = cfg.mode === 'worker'
             ? parseWorkerCase(rawSpec)
-            : { id: path.basename(rawSpec), path: path.resolve(rawSpec) };
+            : { id: path.basename(rawSpec), path: path.resolve(rawSpec), engine: 'cli' };
+        const samplesPerRun = cfg.mode === 'worker' ? cfg.samplesPerRound : 1;
+        const expectedAaSamplesPerSide = cfg.aaRounds * samplesPerRun;
+        const expectedAbSamplesPerSide = cfg.abRounds * samplesPerRun;
 
-        // 1. A/A Noise Floor
-        const aaLeft = [];
-        const aaRight = [];
-        const aaLeftFuel = [];
-        const aaRightFuel = [];
+        const aaLeftSamples = [];
+        const aaRightSamples = [];
         for (let r = 0; r < cfg.aaRounds; r++) {
             const first = r % 2 === 0 ? 'A1' : 'A2';
             const second = r % 2 === 0 ? 'A2' : 'A1';
@@ -279,31 +639,11 @@ function main() {
                     : runCliOnce(cfg.before, item.path, cfg, false);
                 for (const s of samples) {
                     aaRows.push({ case: item.id, round: r, side: slot, ...s });
-                    if (slot === 'A1') {
-                        aaLeft.push(s.us);
-                        aaLeftFuel.push(s.fuel);
-                    } else {
-                        aaRight.push(s.us);
-                        aaRightFuel.push(s.fuel);
-                    }
+                    (slot === 'A1' ? aaLeftSamples : aaRightSamples).push(s);
                 }
             }
         }
-        const aaMed1 = median(aaLeft);
-        const aaMed2 = median(aaRight);
-        const aaDeltaPct = ((aaMed2 - aaMed1) / aaMed1) * 100;
-        const aaMad = Math.max(madPct(aaLeft), madPct(aaRight));
-        const noiseBandPct = Math.max(
-            cfg.minRegressionPct,
-            Number((2.5 * Math.abs(aaDeltaPct) + 1.5 * aaMad).toFixed(2))
-        );
-        const aaFuel1 = median(aaLeftFuel);
-        const aaFuel2 = median(aaRightFuel);
-        const aaFuelDeltaPct = aaFuel1 > 0 ? Math.abs(((aaFuel2 - aaFuel1) / aaFuel1) * 100) : 0;
-        const aaFuelSpreadPct = Math.max(madPct(aaLeftFuel), madPct(aaRightFuel));
-        const fuelTolerancePct = Math.max(cfg.maxFuelRegressionPct, 3.0 * aaFuelDeltaPct + 3.0 * aaFuelSpreadPct);
 
-        // 2. Alternating A/B
         const beforeSamples = [];
         const afterSamples = [];
         for (let r = 0; r < cfg.abRounds; r++) {
@@ -320,75 +660,19 @@ function main() {
             }
         }
 
-        // 3. Four-Pillar Verdict
-        const bUs = beforeSamples.map(s => s.us);
-        const aUs = afterSamples.map(s => s.us);
-        const bMed = median(bUs);
-        const aMed = median(aUs);
-        const abDeltaPct = ((aMed - bMed) / bMed) * 100;
-
-        const bDigest = beforeSamples[0].digest;
-        const aDigest = afterSamples[0].digest;
-        const functionalOk =
-            beforeSamples.every(s => s.digest === bDigest) &&
-            afterSamples.every(s => s.digest === aDigest) &&
-            bDigest === aDigest;
-
-        const bFuel = median(beforeSamples.map(s => s.fuel));
-        const aFuel = median(afterSamples.map(s => s.fuel));
-        const fuelDeltaPct = bFuel > 0 ? ((aFuel - bFuel) / bFuel) * 100 : 0;
-        const fuelOk = fuelDeltaPct <= fuelTolerancePct + 1e-9;
-
-        const bMem = Math.max(...beforeSamples.map(s => s.peakLogicalBytes));
-        const aMem = Math.max(...afterSamples.map(s => s.peakLogicalBytes));
-        const memDeltaPct = bMem > 0 ? ((aMem - bMem) / bMem) * 100 : 0;
-        const memOk = memDeltaPct <= cfg.maxMemRegressionPct + 1e-9;
-
-        const bRss = Math.max(...beforeSamples.map(s => s.rssBytes));
-        const aRss = Math.max(...afterSamples.map(s => s.rssBytes));
-        const rssDeltaBytes = aRss - bRss;
-        const rssDeltaPct = bRss > 0 ? (rssDeltaBytes / bRss) * 100 : 0;
-        const rssOk = bRss === 0 || rssDeltaBytes <= cfg.rssAbsFloorBytes || rssDeltaPct <= cfg.maxRssRegressionPct;
-
-        let latencyStatus = 'NOISE';
-        if (abDeltaPct > noiseBandPct) latencyStatus = 'REGRESSED';
-        else if (abDeltaPct < -noiseBandPct) latencyStatus = 'IMPROVED';
-
-        const reasons = [];
-        if (!functionalOk) reasons.push('ORACLE_MISMATCH');
-        if (!fuelOk) reasons.push(`FUEL_REGRESSED(+${fuelDeltaPct.toFixed(2)}%)`);
-        if (!memOk) reasons.push(`LOGICAL_MEM_REGRESSED(+${memDeltaPct.toFixed(2)}%)`);
-        if (!rssOk) reasons.push(`RSS_REGRESSED(+${rssDeltaPct.toFixed(2)}%)`);
-        if (latencyStatus === 'REGRESSED') reasons.push(`LATENCY_REGRESSED(+${abDeltaPct.toFixed(2)}% > +${noiseBandPct.toFixed(2)}%)`);
-
-        const pass = reasons.length === 0;
-        if (!pass) overallPass = false;
-
-        summaryRows.push({
-            case: item.id,
-            backend_before: beforeSamples[0].backend,
-            backend_after: afterSamples[0].backend,
-            metered_after: afterSamples[0].metered,
-            aa_delta_pct: Number(aaDeltaPct.toFixed(2)),
-            aa_mad_pct: Number(aaMad.toFixed(2)),
-            noise_band_pct: Number(noiseBandPct.toFixed(2)),
-            before_p50_us: Number(bMed.toFixed(3)),
-            after_p50_us: Number(aMed.toFixed(3)),
-            before_p95_us: Number(percentile(bUs, 95).toFixed(3)),
-            after_p95_us: Number(percentile(aUs, 95).toFixed(3)),
-            ab_delta_pct: Number(abDeltaPct.toFixed(2)),
-            latency_status: latencyStatus,
-            fuel_before: Number(bFuel.toFixed(1)),
-            fuel_after: Number(aFuel.toFixed(1)),
-            fuel_delta_pct: Number(fuelDeltaPct.toFixed(2)),
-            peak_logical_before: bMem,
-            peak_logical_after: aMem,
-            rss_peak_before: bRss,
-            rss_peak_after: aRss,
-            rss_delta_pct: Number(rssDeltaPct.toFixed(2)),
-            verdict: pass ? 'PASS' : 'FAIL',
-            reasons: reasons.join(';'),
+        const evaluated = evaluateCaseSamples({
+            caseId: item.id,
+            expectedBackend: expectedBackendForEngine(item.engine, cfg.expectedBackend),
+            aaLeftSamples,
+            aaRightSamples,
+            beforeSamples,
+            afterSamples,
+            expectedAaSamplesPerSide,
+            expectedAbSamplesPerSide,
+            cfg,
         });
+        if (!evaluated.pass) overallPass = false;
+        summaryRows.push(evaluated.summary);
     }
 
     let irAttribution = null;
@@ -410,12 +694,14 @@ function main() {
 
     const report = {
         timestamp: new Date().toISOString(),
+        gitCommit: gitCommit(),
         host: { platform: process.platform, arch: process.arch, cpus: os.cpus().length, cpuModel: os.cpus()[0]?.model },
-        env: { UCELL_JIT: 'unset', UCELL_JIT_POLL: 'unset' },
+        env: { CEL_JIT: 'unset', CEL_JIT_POLL: 'unset' },
         before: { path: cfg.before, sha256: sha256File(cfg.before) },
         after: { path: cfg.after, sha256: sha256File(cfg.after) },
         config: {
             mode: cfg.mode,
+            expectedBackend: cfg.expectedBackend,
             aaRounds: cfg.aaRounds,
             abRounds: cfg.abRounds,
             batch: cfg.batch,
@@ -430,15 +716,20 @@ function main() {
         irAttribution,
         overallVerdict: overallPass ? 'PASS' : 'FAIL',
         cases: summaryRows,
+        rawSamples: {
+            aa: aaRows,
+            ab: abRows,
+        },
     };
     fs.writeFileSync(path.join(cfg.output, 'gate-report.json'), JSON.stringify(report, null, 2) + '\n');
 
     console.table(summaryRows.map(r => ({
         case: r.case,
-        aa_band: `±${r.noise_band_pct}%`,
+        backend: `${r.backend_before}->${r.backend_after}`,
+        aa_band: r.noise_band_pct !== null ? `±${r.noise_band_pct}%` : 'n/a',
         before_us: r.before_p50_us,
         after_us: r.after_p50_us,
-        delta: `${r.ab_delta_pct >= 0 ? '+' : ''}${r.ab_delta_pct}%`,
+        delta: r.ab_delta_pct !== null ? `${r.ab_delta_pct >= 0 ? '+' : ''}${r.ab_delta_pct}%` : 'n/a',
         rss_mb: r.rss_peak_after ? (r.rss_peak_after / 1048576).toFixed(1) : 'n/a',
         verdict: r.verdict,
         reasons: r.reasons,
@@ -447,4 +738,18 @@ function main() {
     process.exit(overallPass ? 0 : 1);
 }
 
-main();
+module.exports = {
+    ENGINE_EXPECTED_BACKEND,
+    expectedBackendForEngine,
+    parseArgs,
+    validateConfig,
+    parseWorkerCase,
+    parseWorkerOutput,
+    parseCliOutput,
+    validateSample,
+    evaluateCaseSamples,
+};
+
+if (require.main === module) {
+    main();
+}

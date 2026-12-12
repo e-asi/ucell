@@ -1,0 +1,18 @@
+{
+  "name": "cel-language-website",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "api:sync": "node scripts/sync-api.mjs",
+    "api:check": "node scripts/check-api.mjs",
+    "docs:sync": "node scripts/sync-docs.mjs",
+    "build": "tsc --project tsconfig.json",
+    "check": "tsc --project tsconfig.json --noEmit",
+    "start": "node serve.mjs"
+  },
+  "devDependencies": {
+    "github-slugger": "2.0.0",
+    "markdown-it": "15.0.3",
+    "typescript": "6.0.3"
+  }
+}

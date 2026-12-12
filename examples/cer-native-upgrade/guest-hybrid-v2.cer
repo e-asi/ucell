@@ -1,24 +1,21 @@
-lookup(value: u64) -> u64 { return value; }
-confirm() -> bool { return true; }
+lookup(value: u64): u64 -> value.
+confirm(): bool -> true.
 
 actor Checkpoint version 2 {
-    state { enabled: bool = false, touched: bool = false }
-    Set(value: u64) -> u64 { state.enabled = value > 0; return value + 100; }
-    Read() -> u64 {
-        if state.enabled -> return 100; end
-        return 0;
-    }
-    async ReadLater(extra: u64) -> u64 {
-        next = extra;
-        if state.enabled -> next += 100 end
-        value: u64 = await lookup(next);
-        return value;
-    }
-    async Mark() -> bool {
-        value: bool = await confirm();
-        state.touched = value;
-        return value;
-    }
+    state { reserved, touched: bool = false, enabled: bool = false }
+    Set(value: u64): u64 -> state.enabled = value > 0, value + 100.
+    Read(): u64 ->
+        if state.enabled -> return 100; end,
+        0.
+    async ReadLater(extra: u64): u64 ->
+        next = extra,
+        if state.enabled -> next += 100 end,
+        value: u64 = await lookup(next),
+        value.
+    async Mark(): bool ->
+        value: bool = await confirm(),
+        state.touched = value,
+        value.
     code_change(1, old) ->
         if old.count >= 50 -> Err("count rejected");
            _ -> Ok(State { enabled: old.count > 0, touched: old.touched })

@@ -1,25 +1,22 @@
-module modern;
+module modern.
 
-double(n: i64) -> i64 {
-    n * 2
-}
+double(n: i64): i64 ->
+    n * 2.
 
-sum_to(n: i64) -> i64 {
-    total: i64 = 0;
-    i: i64 = 0;
+sum_to(n: i64): i64 ->
+    total: i64 = 0,
+    i: i64 = 0,
     while i < n {
         total += i;
         i += 1;
-    }
-    total
-}
+    },
+    total.
 
-main() -> i64 {
-    print("double(21) = ");
-    print_i64(double(21));
-    print("\n");
-    print("sum_to(10) = ");
-    print_i64(sum_to(10));
-    print("\n");
-    0
-}
+main(): i64 ->
+    print("double(21) = "),
+    print_i64(double(21)),
+    print("\n"),
+    print("sum_to(10) = "),
+    print_i64(sum_to(10)),
+    print("\n"),
+    0.

@@ -1,0 +1,124 @@
+{
+  "workload": "Descending insertion deadlines in one L1 bucket. Cancels traverse handles in reverse. Expiry advances simulated time and delivers one timer per call.",
+  "operation": "cancel",
+  "reuse_slots": false,
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.1\nLLVM version: 23.1.5",
+  "flags": [
+    "--edition=2021",
+    "-C",
+    "opt-level=3",
+    "-C",
+    "codegen-units=1",
+    "-C",
+    "lto=thin"
+  ],
+  "driver_sha256": "FCBCBDC2A20EA672A706FC2030FA3C5E8D64E67C62BDDDE1FF41D1E9B069458E",
+  "binaries": {
+    "before": {
+      "source_sha256": "8697772D733D5DC7B19C8F2A93388A2B96D2FFA5709DF590B2E19470A39575C3",
+      "exe_sha256": "C452DA9F8348639AF8236BBBD7F818B43DEB3C61C6C0BAB4893030B24ED8C624"
+    },
+    "after": {
+      "source_sha256": "213927A140338EC0253FF563A7BD4F729EFF80DDDB8D2C5FC3C600A93EF80414",
+      "exe_sha256": "604CCB624782A881A7A081AB3DEE21D76C237BD4E9970894033AD8999165724F"
+    }
+  },
+  "samples": [
+    {
+      "cpu": 16,
+      "operation": "cancel",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 25500,
+      "timer_control_ns": 0,
+      "ns_per_request": 12.75,
+      "verified": true,
+      "variant": "before",
+      "trial": 1
+    },
+    {
+      "cpu": 16,
+      "operation": "cancel",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 24400,
+      "timer_control_ns": 0,
+      "ns_per_request": 12.2,
+      "verified": true,
+      "variant": "after",
+      "trial": 1
+    },
+    {
+      "cpu": 16,
+      "operation": "cancel",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 27100,
+      "timer_control_ns": 0,
+      "ns_per_request": 13.55,
+      "verified": true,
+      "variant": "after",
+      "trial": 2
+    },
+    {
+      "cpu": 16,
+      "operation": "cancel",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 25700,
+      "timer_control_ns": 0,
+      "ns_per_request": 12.85,
+      "verified": true,
+      "variant": "before",
+      "trial": 2
+    },
+    {
+      "cpu": 16,
+      "operation": "cancel",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 26800,
+      "timer_control_ns": 0,
+      "ns_per_request": 13.4,
+      "verified": true,
+      "variant": "before",
+      "trial": 3
+    },
+    {
+      "cpu": 16,
+      "operation": "cancel",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 26500,
+      "timer_control_ns": 0,
+      "ns_per_request": 13.25,
+      "verified": true,
+      "variant": "after",
+      "trial": 3
+    },
+    {
+      "cpu": 16,
+      "operation": "cancel",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 20500,
+      "timer_control_ns": 0,
+      "ns_per_request": 10.25,
+      "verified": true,
+      "variant": "after",
+      "trial": 4
+    },
+    {
+      "cpu": 16,
+      "operation": "cancel",
+      "reuse_slots": false,
+      "requests": 2000,
+      "wall_ns": 29600,
+      "timer_control_ns": 0,
+      "ns_per_request": 14.8,
+      "verified": true,
+      "variant": "before",
+      "trial": 4
+    }
+  ]
+}

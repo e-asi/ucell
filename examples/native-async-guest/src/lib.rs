@@ -3,20 +3,20 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::panic::{catch_unwind,AssertUnwindSafe};
-use ucell_abi::{
+use cel_abi::{
  ActorHandle,ByteSpan,MutableByteSpan,GuestStatus,GuestV1,GuestAsyncV1,
  NativeAsyncEvent,NativeAsyncOutcome,
- UCELL_ABI_MAGIC,UCELL_ABI_MAJOR,UCELL_ABI_MINOR,
- UCELL_ASYNC_MAGIC,UCELL_ASYNC_MAJOR,UCELL_ASYNC_MINOR,
+ CEL_ABI_MAGIC,CEL_ABI_MAJOR,CEL_ABI_MINOR,
+ CEL_ASYNC_MAGIC,CEL_ASYNC_MAJOR,CEL_ASYNC_MINOR,
  ASYNC_EVENT_START,ASYNC_EVENT_REPLY,ASYNC_EVENT_TIMEOUT,
  ASYNC_STEP_WAITING,ASYNC_STEP_COMPLETE,ASYNC_STEP_FAILED,
 };
-use ucell_schema::{decode,encode,Value};
+use cel_schema::{decode,encode,Value};
 const TYPE_ID:u128=4444;
 const STATE_VERSION:u32=1;
 fn read(span:ByteSpan)->Result<Vec<u8>,()>{
  if span.len==0{return Ok(Vec::new());}
- if span.ptr.is_null()||span.len>ucell_schema::MAX_BYTES{return Err(());}
+ if span.ptr.is_null(){return Err(());}
  Ok(unsafe{std::slice::from_raw_parts(span.ptr,span.len).to_vec()})
 }
 fn effect(callee:&str,args:Vec<Value>)->Vec<u8>{
@@ -109,7 +109,7 @@ unsafe extern "C" fn synchronous_stub(
 struct SafeSync(GuestV1);
 unsafe impl Sync for SafeSync {}
 static SYNC:SafeSync=SafeSync(GuestV1{
- magic:UCELL_ABI_MAGIC,abi_major:UCELL_ABI_MAJOR,abi_minor:UCELL_ABI_MINOR,
+ magic:CEL_ABI_MAGIC,abi_major:CEL_ABI_MAJOR,abi_minor:CEL_ABI_MINOR,
  state_schema:STATE_VERSION,reserved:0,
  state_type_lo:TYPE_ID as u64,state_type_hi:(TYPE_ID>>64) as u64,
  context:std::ptr::null_mut(),handle:Some(synchronous_stub),migrate:None,
@@ -117,12 +117,12 @@ static SYNC:SafeSync=SafeSync(GuestV1{
 struct SafeAsync(GuestAsyncV1);
 unsafe impl Sync for SafeAsync {}
 static ASYNC:SafeAsync=SafeAsync(GuestAsyncV1{
- magic:UCELL_ASYNC_MAGIC,abi_major:UCELL_ASYNC_MAJOR,abi_minor:UCELL_ASYNC_MINOR,
+ magic:CEL_ASYNC_MAGIC,abi_major:CEL_ASYNC_MAJOR,abi_minor:CEL_ASYNC_MINOR,
  state_schema:STATE_VERSION,reserved:0,
  state_type_lo:TYPE_ID as u64,state_type_hi:(TYPE_ID>>64) as u64,
  context:std::ptr::null_mut(),resume:Some(guest_resume),
 });
 #[no_mangle]
-pub extern "C" fn ucell_guest_v1()->*const GuestV1{&SYNC.0}
+pub extern "C" fn cel_guest_v1()->*const GuestV1{&SYNC.0}
 #[no_mangle]
-pub extern "C" fn ucell_guest_async_v1()->*const GuestAsyncV1{&ASYNC.0}
+pub extern "C" fn cel_guest_async_v1()->*const GuestAsyncV1{&ASYNC.0}

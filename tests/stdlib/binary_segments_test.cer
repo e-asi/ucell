@@ -322,3 +322,25 @@ test_float_pattern_rounds_at_segment_width(): bool ->
     matches_rounded_f32(<<63, 128, 0, 1>>)
         andalso matches_rounded_f32(<<1.000000059604644775390626:32/float>>)
         andalso (not matches_rounded_f32(<<63, 128, 0, 0>>)).
+
+test_pack_signed_and_unsigned_words(): bool ->
+    signed: i64 = -2,
+    unsigned: u64 = 0xffeeddccbbaa9988,
+    be = case <<signed:64/big>> of <<255,255,255,255,255,255,255,254>> -> true; _ -> false end,
+    le = case <<signed:64/little-signed>> of <<254,255,255,255,255,255,255,255>> -> true; _ -> false end,
+    hi = case <<unsigned:64/big-signed>> of <<255,238,221,204,187,170,153,136>> -> true; _ -> false end,
+    rev = case <<unsigned:64/little>> of <<136,153,170,187,204,221,238,255>> -> true; _ -> false end,
+    be andalso le andalso hi andalso rev.
+
+whole_u64(bytes:Binary): bool ->
+    case bytes of
+        <<n:64/big>> -> n == 0xffeeddccbbaa9988;
+        _ -> false
+    end.
+
+test_exact_unsigned_word_preserves_high_bit_and_length_guard(): bool ->
+    bytes=<<255,238,221,204,187,170,153,136>>,
+    <<little:64/little>> = clone(bytes),
+    whole_u64(clone(bytes)) andalso little==0x8899aabbccddeeff
+        andalso (not whole_u64(<<255,238,221,204,187,170,153>>))
+        andalso (not whole_u64(<<255,238,221,204,187,170,153,136,0>>)).

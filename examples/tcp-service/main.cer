@@ -2,13 +2,13 @@
 // One request is one unsigned byte; reply is the shared sum as 8 LE bytes.
 actor Counter {
     state { total:u64=0 }
-    Add(value:u64)->u64 { state.total+=value;return state.total; }
-    Total()->u64 { return state.total; }
+    Add(value:u64): u64 -> state.total+=value, state.total.
+    Total(): u64 -> state.total.
 }
 actor Worker {
     state { requests:u64=0 }
-    Run(listener:u64,counter:ActorRef<Counter>,connections:u64) {
-        accepted:u64=0;
+    Run(listener:u64,counter:ActorRef<Counter>,connections:u64) ->
+        accepted:u64=0,
         while connections==0 orelse accepted<connections {
             socket:u64=0;
             case std::net::tcp_accept(listener) of
@@ -37,37 +37,34 @@ actor Worker {
                 end
             }
             std::net::tcp_close(socket);
-        }
-    }
-    Done()->u64 { return state.requests; }
+        }.
+    Done(): u64 -> state.requests.
 }
 actor Server {
-    Run(address:String,connections_per_worker:u64)->Result<u64,String> {
-        listener:u64=0;
+    Run(address:String,connections_per_worker:u64): Result<u64,String> ->
+        listener:u64=0,
         case std::net::tcp_listen(address) of
             Ok(value) -> listener=value;
             Err(error) -> return Err(error);
-        end
-        counter:ActorRef<Counter>=spawn(Counter);
-        workers:Vec<ActorRef<Worker>>=vec_new();
-        index:u64=0;
+        end,
+        counter:ActorRef<Counter>=spawn(Counter),
+        workers:Vec<ActorRef<Worker>>=vec_new(),
+        index:u64=0,
         while index<2 {
             worker:ActorRef<Worker>=spawn(Worker);
             vec_push(workers,worker);
             send(worker,Worker::Run(listener,counter,connections_per_worker));
             index+=1;
-        }
+        },
         for worker in workers {
             call(worker,Worker::Done());
             stop(worker,Worker);
-        }
-        std::net::tcp_close(listener);
-        total:u64=call(counter,Counter::Total());
-        stop(counter,Counter);
-        return Ok(total);
-    }
+        },
+        std::net::tcp_close(listener),
+        total:u64=call(counter,Counter::Total()),
+        stop(counter,Counter),
+        Ok(total).
 }
-main()->Result<u64,String> {
-    server:ActorRef<Server>=spawn(Server);
-    return call(server,Server::Run("127.0.0.1:4050",0));
-}
+main(): Result<u64,String> ->
+    server:ActorRef<Server>=spawn(Server),
+    call(server,Server::Run("127.0.0.1:4050",0)).

@@ -1,0 +1,78 @@
+{
+  "struct Machine<S, E>": {
+    "description": {
+      "zh": "phase 是当前状态。generation 标识状态实例，用于识别已入队的旧超时消息。",
+      "en": "Holds the current state, postponed and ready events, and the timer generation."
+    }
+  },
+  "gen_statem:new/1": {
+    "description": {
+      "zh": "创建状态机，以显式类型标注给出状态和事件类型。",
+      "en": "Initializes a typed state machine in its first phase."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    machine: gen_statem::Machine<u64,u64> = gen_statem:new(0),\n    machine.phase.",
+      "execution": "online"
+    }
+  },
+  "gen_statem:postpone/2": {
+    "description": {
+      "zh": "暂存当前事件。下次实际改变状态时，同批事件按原顺序进入待处理队列。",
+      "en": "Queues an event for replay after the next state change."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    machine: gen_statem::Machine<u64,u64> = gen_statem:new(0),\n    queued = gen_statem:postpone(42, machine),\n    len(queued.deferred).",
+      "execution": "online"
+    }
+  },
+  "gen_statem:next_state/2": {
+    "description": {
+      "zh": "改变状态，取消旧定时器并使已排队的旧超时失效。相同状态保留推迟队列和计时器。",
+      "en": "Enters a new state, releasing postponed events and invalidating the previous timer when the state changes."
+    },
+    "example": {
+      "source": "main(): Option<u64> ->\n    machine: gen_statem::Machine<u64,u64> = gen_statem:new(0),\n    queued = gen_statem:postpone(42, machine),\n    ready = gen_statem:next_state(1, queued),\n    {event, _} = gen_statem:next_event(ready),\n    event.",
+      "execution": "online"
+    }
+  },
+  "gen_statem:next_event/1": {
+    "description": {
+      "zh": "每次消费一个已释放事件，返回事件和更新后的机器。None 表示当前没有可重放事件。",
+      "en": "Returns the next ready event and the updated machine. An empty queue returns None."
+    },
+    "example": {
+      "source": "main(): Option<u64> ->\n    machine: gen_statem::Machine<u64,u64> = gen_statem:new(0),\n    queued = gen_statem:postpone(42, machine),\n    ready = gen_statem:next_state(1, queued),\n    {event, _} = gen_statem:next_event(ready),\n    event.",
+      "execution": "online"
+    }
+  },
+  "gen_statem:arm_timeout/2": {
+    "description": {
+      "zh": "保存 send_after 返回的计时器引用；重设时取消旧计时器。\n消息应携带 timeout_generation(machine)；换状态后用 accepts_timeout 检查。",
+      "en": "Records the timer returned by send_after, cancelling the previous timer when replaced."
+    },
+    "example": {
+      "source": "actor Clock { Tick(): u64 -> 1. }\n\nmain(): u64 ->\n    machine: gen_statem::Machine<u64,u64> = gen_statem:new(0),\n    worker = spawn(Clock),\n    timer: u64 = send_after(1000, worker, Clock::Tick()),\n    machine = gen_statem:arm_timeout(timer, machine),\n    stop(worker, Clock),\n    gen_statem:timeout_generation(machine).",
+      "execution": "online"
+    }
+  },
+  "gen_statem:timeout_generation/1": {
+    "description": {
+      "zh": "调用 send_after 前取下次定时器代号；随后用 arm_timeout 提交返回的引用。",
+      "en": "Returns the generation to attach to the next timeout before calling arm_timeout."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    machine: gen_statem::Machine<u64,u64> = gen_statem:new(0),\n    gen_statem:timeout_generation(machine).",
+      "execution": "online"
+    }
+  },
+  "gen_statem:accepts_timeout/2": {
+    "description": {
+      "zh": "只接受与当前状态实例对应的超时。",
+      "en": "Checks that a timeout belongs to the currently armed generation."
+    },
+    "example": {
+      "source": "main(): bool ->\n    machine: gen_statem::Machine<u64,u64> = gen_statem:new(0),\n    gen_statem:accepts_timeout(0, machine).",
+      "execution": "online"
+    }
+  }
+}

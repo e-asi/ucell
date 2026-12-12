@@ -1,39 +1,36 @@
-module list_prefix_patterns;
-import std.list;
+module list_prefix_patterns.
+import list;
 
-classify(items: List<i64>) -> i64 {
-    return case items of
+classify(items: List<i64>): i64 ->
+    case items of
         [] -> 0;
         [a] -> a;
         [a, b] -> a + b;
         [a, b | _] -> a * b
-    end;
-}
+    end.
 
-pair() -> List<String> {
-    print("pair");
-    ["a", "b"]
-}
+pair(): List<String> ->
+    print("pair"),
+    ["a", "b"].
 
-main() -> i64 {
-    empty: List<i64> = [];
-    assert(classify(empty) == 0);
-    assert(classify([7]) == 7);
-    assert(classify([2, 3]) == 5);
-    assert(classify([2, 3, 9]) == 6);
+main(): i64 ->
+    empty: List<i64> = [],
+    assert(classify(empty) == 0),
+    assert(classify([7]) == 7),
+    assert(classify([2, 3]) == 5),
+    assert(classify([2, 3, 9]) == 6),
 
     text = case pair() of
         [a, b] -> str_concat(a, b);
         _ -> "unexpected"
-    end;
-    assert(str_eq(text, "ab"));
+    end,
+    assert(str_eq(text, "ab")),
 
     {first, second, tail} = case [1, 2, 3, 4] of
         [a, b | rest] -> {a, b, rest};
         _ -> {0, 0, [0 | []]}
-    end;
-    assert(first == 1 andalso second == 2);
-    assert(case tail of [a, b] -> a == 3 andalso b == 4; _ -> false end);
-    assert(case [1, 2] of [_, _ | rest] -> case rest of [] -> true; _ -> false end; _ -> false end);
-    42
-}
+    end,
+    assert(first == 1 andalso second == 2),
+    assert(case tail of [a, b] -> a == 3 andalso b == 4; _ -> false end),
+    assert(case [1, 2] of [_, _ | rest] -> case rest of [] -> true; _ -> false end; _ -> false end),
+    42.

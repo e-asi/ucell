@@ -11,7 +11,7 @@ async function scenario(native){
  const args=['run-project',__dirname,'app','--allow-io','--timeout-ms','12000','--json'];
  const directory=path.join(work,'native-artifacts');if(native)args.push('--native-segments',directory);
  args.push('--','127.0.0.1:'+p);
- const child=spawn(path.join(root,'target/debug/ucell.exe'),args,{cwd:root,windowsHide:true,stdio:['ignore','pipe','pipe']});children.push(child);
+ const child=spawn(path.join(root,'target/debug/cel.exe'),args,{cwd:root,windowsHide:true,stdio:['ignore','pipe','pipe']});children.push(child);
  child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);
  const ended=new Promise((resolve,reject)=>{child.on('error',reject);child.on('close',code=>{closed=true;fs.writeFileSync(path.join(work,name+'.stdout.log'),stdout);fs.writeFileSync(path.join(work,name+'.stderr.log'),stderr);resolve(code);});});
  const socket=await connect(p,()=>closed);let bytes=Buffer.alloc(0);

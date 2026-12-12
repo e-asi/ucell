@@ -1,9 +1,8 @@
 module app.main;
 import app.math;
 
-// Unqualified imports are unambiguous and only pub functions link.
-main() -> i64 {
-    increased: i64 = shifted(18);
-    answer: i64 = twice(increased);
-    return answer - 42;
-}
+// The imported module provides both shifted and twice.
+main(): i64 ->
+    increased: i64 = shifted(18),
+    answer: i64 = twice(increased),
+    answer - 42.

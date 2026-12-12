@@ -3,9 +3,8 @@ module app.model;
 struct Document { title:String, tags:Vec<String> }
 enum Event { Empty, Loaded(Document), Failed(String) }
 
-initial_tag()->String { "created" }
-document(title:String)->Document {
-    tags:Vec<String>=vec_new();
-    vec_push(tags,initial_tag());
-    Document{title:title,tags:tags}
-}
+initial_tag(): String -> "created".
+document(title:String): Document ->
+    tags:Vec<String>=vec_new(),
+    vec_push(tags,initial_tag()),
+    Document{title:title,tags:tags}.

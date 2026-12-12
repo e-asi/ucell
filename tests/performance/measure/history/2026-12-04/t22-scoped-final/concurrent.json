@@ -1,0 +1,186 @@
+{
+  "binary_sha256": "1DA2E903998B03442F824129A76CB37384C078FE9EE12277489AD5EEE175A9F7",
+  "filter": "concurrent::",
+  "runs": [
+    {
+      "threads": 1,
+      "trial": 1,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.13s"
+    },
+    {
+      "threads": 1,
+      "trial": 2,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.14s"
+    },
+    {
+      "threads": 1,
+      "trial": 3,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.13s"
+    },
+    {
+      "threads": 1,
+      "trial": 4,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.14s"
+    },
+    {
+      "threads": 1,
+      "trial": 5,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 1,
+      "trial": 6,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.13s"
+    },
+    {
+      "threads": 1,
+      "trial": 7,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.13s"
+    },
+    {
+      "threads": 1,
+      "trial": 8,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.14s"
+    },
+    {
+      "threads": 1,
+      "trial": 9,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.13s"
+    },
+    {
+      "threads": 1,
+      "trial": 10,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.12s"
+    },
+    {
+      "threads": 1,
+      "trial": 11,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.12s"
+    },
+    {
+      "threads": 1,
+      "trial": 12,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.13s"
+    },
+    {
+      "threads": 1,
+      "trial": 13,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.13s"
+    },
+    {
+      "threads": 1,
+      "trial": 14,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.13s"
+    },
+    {
+      "threads": 1,
+      "trial": 15,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.13s"
+    },
+    {
+      "threads": 8,
+      "trial": 1,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 8,
+      "trial": 2,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 3,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 4,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 5,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 8,
+      "trial": 6,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 7,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 8,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 9,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 10,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 11,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 12,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 13,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.11s"
+    },
+    {
+      "threads": 8,
+      "trial": 14,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.10s"
+    },
+    {
+      "threads": 8,
+      "trial": 15,
+      "passed": 17,
+      "result": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 489 filtered out; finished in 0.09s"
+    }
+  ]
+}

@@ -1,26 +1,23 @@
-main()->Result<Option<i64>,String> {
-    peer=spawn(Peer);
-    identity=make_ref();
-    result=request(peer,Peer::Protocol(identity));
-    return receive(result,Peer::Protocol,1000);
-}
+main(): Result<Option<i64>,String> ->
+    peer=spawn(Peer),
+    identity=make_ref(),
+    result=request(peer,Peer::Protocol(identity)),
+    receive(result,Peer::Protocol,1000).
 
 actor Peer {
     state { count:i64=0 }
-    Payload(value:i64)->i64 { return value; }
-    Protocol(identity:Ref)->i64 {
-        me=self(Peer);
-        post(me,identity,Peer::Payload(7));
-        post(me,identity,Peer::Payload(8));
-        first=receive(identity,Peer::Payload,0);
-        second=receive(identity,Peer::Payload,0);
-        return unpack(first)*10+unpack(second);
-    }
+    Payload(value:i64): i64 -> value.
+    Protocol(identity:Ref): i64 ->
+        me=self(Peer),
+        post(me,identity,Peer::Payload(7)),
+        post(me,identity,Peer::Payload(8)),
+        first=receive(identity,Peer::Payload,0),
+        second=receive(identity,Peer::Payload,0),
+        unpack(first)*10+unpack(second).
 }
 
-unpack(value:Result<Option<i64>,String>)->i64 {
+unpack(value:Result<Option<i64>,String>): i64 ->
     case value of
         Ok(item) -> begin case item of Some(number) -> return number; None -> return 0; end end;
         Err(error) -> return -1;
-    end
-}
+    end.

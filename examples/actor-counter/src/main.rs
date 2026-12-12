@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
-use ucell_runtime::{ActorDecision, Runtime, SendError};
+use cel_runtime::{ActorDecision, Runtime, SendError};
 
 fn main() {
     let workers = thread::available_parallelism().map(|n| n.get()).unwrap_or(2);

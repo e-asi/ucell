@@ -1,0 +1,275 @@
+{
+  "struct HashState": {
+    "description": {
+      "zh": "固定大小的增量摘要状态。clone 可从同一前缀开始计算不同摘要。",
+      "en": "Fixed-size incremental digest state. Clone it to calculate different digests from a shared prefix."
+    }
+  },
+  "crypto:hash/2": {
+    "description": {
+      "zh": "计算摘要（支持 `\"sha256\"` / `\"sha384\"` / `\"sha512\"` / `\"sha1\"`），对应 Erlang `crypto:hash/2`。",
+      "en": "Compute a SHA-1, SHA-256, SHA-384 or SHA-512 digest of the bytes."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    crypto:hash(\"sha256\", <<\"hello\">>).\n",
+      "previousDefault": "1q61p9p",
+      "execution": "online"
+    }
+  },
+  "crypto:mac/3": {
+    "description": {
+      "zh": "计算 HMAC（支持 `\"sha256\"` / `\"sha384\"` / `\"sha512\"` / `\"sha1\"` 及 `hmac_*` 前缀），对应 Erlang `crypto:mac/3`。",
+      "en": "Compute an HMAC with SHA-1, SHA-256, SHA-384 or SHA-512. The algorithm name can also use the hmac_ prefix."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    crypto:mac(\"sha256\", <<\"sample-key\">>, <<\"hello\">>).\n",
+      "previousDefault": "1dqseqi",
+      "execution": "online"
+    }
+  },
+  "crypto:hmac/3": {
+    "description": {
+      "zh": "`mac/3` 别名，兼容 Erlang 历史 `crypto:hmac/3`。",
+      "en": "Compute the HMAC of the input with the supplied key. This is an alias of mac/3."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    crypto:hmac(\"sha256\", <<\"sample-key\">>, <<\"hello\">>).\n",
+      "previousDefault": "ru82m8",
+      "execution": "online"
+    }
+  },
+  "crypto:hash_equals/2": {
+    "description": {
+      "zh": "常量时间字节串比较，防止时序侧信道攻击，对应 Erlang `crypto:hash_equals/2`。",
+      "en": "Compare the two byte strings using a constant-time comparison."
+    },
+    "example": {
+      "source": "main(): bool ->\n    crypto:hash_equals(<<\"hello\">>, <<\"hello\">>).\n",
+      "previousDefault": "1qu6g9f",
+      "execution": "online"
+    }
+  },
+  "crypto:sha256/1": {
+    "description": {
+      "zh": "SHA-256 便捷函数。",
+      "en": "Compute the SHA-256 digest of the input bytes."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    crypto:sha256(<<\"hello\">>).\n",
+      "previousDefault": "jxvlzt",
+      "execution": "online"
+    }
+  },
+  "crypto:sha384/1": {
+    "description": {
+      "zh": "SHA-384 便捷函数。",
+      "en": "Compute the SHA-384 digest of the input bytes."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    crypto:sha384(<<\"hello\">>).\n",
+      "previousDefault": "1bwr8m1",
+      "execution": "online"
+    }
+  },
+  "crypto:sha512/1": {
+    "description": {
+      "zh": "SHA-512 便捷函数。",
+      "en": "Compute the SHA-512 digest of the input bytes."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    crypto:sha512(<<\"hello\">>).\n",
+      "previousDefault": "hr0w2m",
+      "execution": "online"
+    }
+  },
+  "crypto:hmac_sha256/2": {
+    "description": {
+      "zh": "HMAC-SHA256 便捷函数。",
+      "en": "Compute the HMAC-SHA256 tag with the supplied key."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    crypto:hmac_sha256(<<\"sample-key\">>, <<\"hello\">>).\n",
+      "previousDefault": "nkwpt3",
+      "execution": "online"
+    }
+  },
+  "crypto:crypto_one_time_aead_encrypt/5": {
+    "description": {
+      "zh": "AEAD 认证加密（支持 `\"aes_128_gcm\"` / `\"aes_256_gcm\"` / `\"chacha20_poly1305\"`），\n返回 `{密文, 16字节认证标签}`，对应 Erlang `crypto:crypto_one_time_aead/6`。",
+      "en": "Encrypt the bytes and authenticate the associated data. Return ciphertext and tag. Supported algorithms are AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305."
+    },
+    "example": {
+      "source": "main(): Result<{Binary, Binary}, String> ->\n    key = crypto:strong_rand_bytes(32)?,\n    nonce = crypto:strong_rand_bytes(12)?,\n    crypto:crypto_one_time_aead_encrypt(\"aes_256_gcm\", clone(key), clone(nonce), <<\"hello\">>, <<\"sample\">>).\n",
+      "previousDefault": "13rscc4",
+      "execution": "local",
+      "note": {
+        "zh": "本机运行。每次从操作系统为此示例生成一次性密钥和 nonce。",
+        "en": "Run locally. Each run creates a fresh example key and nonce using the operating system random source."
+      }
+    }
+  },
+  "crypto:crypto_one_time_aead_decrypt/6": {
+    "description": {
+      "zh": "AEAD 认证解密，标签校验失败返回 `Err`，对应 Erlang `crypto:crypto_one_time_aead/7`。",
+      "en": "Authenticate the ciphertext and associated data and return plaintext. A failed tag check returns Err."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    key = crypto:strong_rand_bytes(32)?,\n    nonce = crypto:strong_rand_bytes(12)?,\n    {ciphertext, tag} = crypto:crypto_one_time_aead_encrypt(\"aes_256_gcm\", clone(key), clone(nonce), <<\"hello\">>, <<\"sample\">>)?,\n    crypto:crypto_one_time_aead_decrypt(\"aes_256_gcm\", clone(key), clone(nonce), ciphertext, <<\"sample\">>, tag).\n",
+      "previousDefault": "xewhgz",
+      "execution": "local",
+      "note": {
+        "zh": "本机运行。每次从操作系统为此示例生成一次性密钥和 nonce。",
+        "en": "Run locally. Each run creates a fresh example key and nonce using the operating system random source."
+      }
+    }
+  },
+  "crypto:aes_256_gcm_encrypt/4": {
+    "description": {
+      "zh": "AES-256-GCM 加密便捷函数（32 字节密钥，12 字节 IV）。",
+      "en": "Encrypt with AES-256-GCM using a 32-byte key and 12-byte nonce. Return ciphertext and its authentication tag."
+    },
+    "example": {
+      "source": "main(): Result<{Binary, Binary}, String> ->\n    key = crypto:strong_rand_bytes(32)?,\n    nonce = crypto:strong_rand_bytes(12)?,\n    crypto:aes_256_gcm_encrypt(clone(key), clone(nonce), <<\"hello\">>, <<\"sample\">>).\n",
+      "previousDefault": "oq2bro",
+      "execution": "local",
+      "note": {
+        "zh": "本机运行。每次从操作系统为此示例生成一次性密钥和 nonce。",
+        "en": "Run locally. Each run creates a fresh example key and nonce using the operating system random source."
+      }
+    }
+  },
+  "crypto:aes_256_gcm_decrypt/5": {
+    "description": {
+      "zh": "AES-256-GCM 解密便捷函数。",
+      "en": "Decrypt with AES-256-GCM using a 32-byte key and 12-byte nonce. A failed authentication-tag check returns Err."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    key = crypto:strong_rand_bytes(32)?,\n    nonce = crypto:strong_rand_bytes(12)?,\n    {ciphertext, tag} = crypto:aes_256_gcm_encrypt(clone(key), clone(nonce), <<\"hello\">>, <<\"sample\">>)?,\n    crypto:aes_256_gcm_decrypt(clone(key), clone(nonce), ciphertext, <<\"sample\">>, tag).\n",
+      "previousDefault": "itozwf",
+      "execution": "local",
+      "note": {
+        "zh": "本机运行。每次从操作系统为此示例生成一次性密钥和 nonce。",
+        "en": "Run locally. Each run creates a fresh example key and nonce using the operating system random source."
+      }
+    }
+  },
+  "crypto:aes_128_gcm_encrypt/4": {
+    "description": {
+      "zh": "AES-128-GCM 加密便捷函数（16 字节密钥，12 字节 IV）。",
+      "en": "Encrypt with AES-128-GCM using a 16-byte key and 12-byte nonce. Return ciphertext and its authentication tag."
+    },
+    "example": {
+      "source": "main(): Result<{Binary, Binary}, String> ->\n    key = crypto:strong_rand_bytes(16)?,\n    nonce = crypto:strong_rand_bytes(12)?,\n    crypto:aes_128_gcm_encrypt(clone(key), clone(nonce), <<\"hello\">>, <<\"sample\">>).\n",
+      "previousDefault": "13l75nm",
+      "execution": "local",
+      "note": {
+        "zh": "本机运行。每次从操作系统为此示例生成一次性密钥和 nonce。",
+        "en": "Run locally. Each run creates a fresh example key and nonce using the operating system random source."
+      }
+    }
+  },
+  "crypto:aes_128_gcm_decrypt/5": {
+    "description": {
+      "zh": "AES-128-GCM 解密便捷函数。",
+      "en": "Decrypt with AES-128-GCM using a 16-byte key and 12-byte nonce. A failed authentication-tag check returns Err."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    key = crypto:strong_rand_bytes(16)?,\n    nonce = crypto:strong_rand_bytes(12)?,\n    {ciphertext, tag} = crypto:aes_128_gcm_encrypt(clone(key), clone(nonce), <<\"hello\">>, <<\"sample\">>)?,\n    crypto:aes_128_gcm_decrypt(clone(key), clone(nonce), ciphertext, <<\"sample\">>, tag).\n",
+      "previousDefault": "9lfw55",
+      "execution": "local",
+      "note": {
+        "zh": "本机运行。每次从操作系统为此示例生成一次性密钥和 nonce。",
+        "en": "Run locally. Each run creates a fresh example key and nonce using the operating system random source."
+      }
+    }
+  },
+  "crypto:chacha20_poly1305_encrypt/4": {
+    "description": {
+      "zh": "ChaCha20-Poly1305 加密便捷函数（32 字节密钥，12 字节 IV）。",
+      "en": "Encrypt with ChaCha20-Poly1305 using a 32-byte key and 12-byte nonce. Return ciphertext and its authentication tag."
+    },
+    "example": {
+      "source": "main(): Result<{Binary, Binary}, String> ->\n    key = crypto:strong_rand_bytes(32)?,\n    nonce = crypto:strong_rand_bytes(12)?,\n    crypto:chacha20_poly1305_encrypt(clone(key), clone(nonce), <<\"hello\">>, <<\"sample\">>).\n",
+      "previousDefault": "vqlbbr",
+      "execution": "local",
+      "note": {
+        "zh": "本机运行。每次从操作系统为此示例生成一次性密钥和 nonce。",
+        "en": "Run locally. Each run creates a fresh example key and nonce using the operating system random source."
+      }
+    }
+  },
+  "crypto:chacha20_poly1305_decrypt/5": {
+    "description": {
+      "zh": "ChaCha20-Poly1305 解密便捷函数。",
+      "en": "Decrypt with ChaCha20-Poly1305 using a 32-byte key and 12-byte nonce. A failed authentication-tag check returns Err."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    key = crypto:strong_rand_bytes(32)?,\n    nonce = crypto:strong_rand_bytes(12)?,\n    {ciphertext, tag} = crypto:chacha20_poly1305_encrypt(clone(key), clone(nonce), <<\"hello\">>, <<\"sample\">>)?,\n    crypto:chacha20_poly1305_decrypt(clone(key), clone(nonce), ciphertext, <<\"sample\">>, tag).\n",
+      "previousDefault": "1u9yqx1",
+      "execution": "local",
+      "note": {
+        "zh": "本机运行。每次从操作系统为此示例生成一次性密钥和 nonce。",
+        "en": "Run locally. Each run creates a fresh example key and nonce using the operating system random source."
+      }
+    }
+  },
+  "crypto:pbkdf2_hmac/5": {
+    "description": {
+      "zh": "PBKDF2-HMAC 密钥派生（要求正迭代次数与正输出长度），对应 Erlang `crypto:pbkdf2_hmac/5`。",
+      "en": "Derive a key with PBKDF2-HMAC. The iteration count and requested output length in bytes must both be positive."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    crypto:pbkdf2_hmac(\"sha256\", <<\"sample-passphrase\">>, <<\"sample-salt-for-demo\">>, 10000, 32).\n",
+      "previousDefault": "1pie20g",
+      "execution": "online"
+    }
+  },
+  "crypto:strong_rand_bytes/1": {
+    "description": {
+      "zh": "从操作系统密码学随机源取得 count 字节，受宿主单次 I/O 字节上限约束。",
+      "en": "Read count bytes from the operating system’s cryptographic random source, subject to the host’s per-operation byte limit."
+    },
+    "example": {
+      "source": "main(): Result<u64,String> ->\n    sample = crypto:strong_rand_bytes(16)?,\n    Ok(binary:length(sample)).\n",
+      "previousDefault": "1plsdfc",
+      "execution": "local",
+      "note": {
+        "zh": "本机运行，使用操作系统随机源。",
+        "en": "Run locally to use the operating system random source."
+      }
+    }
+  },
+  "crypto:hash_init/1": {
+    "description": {
+      "zh": "初始化与 hash/2 相同算法的状态，无需保存输入数据。",
+      "en": "Initialize a digest state for an algorithm supported by hash/2. The state does not retain the input stream."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    state = crypto:hash_init(\"sha256\")?,\n    updated = crypto:hash_update(state, <<\"hello\">>)?,\n    crypto:hash_final(updated).\n",
+      "previousDefault": "2mjc1f",
+      "execution": "online"
+    }
+  },
+  "crypto:hash_update/2": {
+    "description": {
+      "zh": "合入下一段字节并返回新状态，空段保留原摘要。",
+      "en": "Absorb the next segment into a new digest state. An empty segment preserves the digest."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    state = crypto:hash_init(\"sha256\")?,\n    updated = crypto:hash_update(state, <<\"hello\">>)?,\n    crypto:hash_final(updated).\n",
+      "previousDefault": "2mjc1f",
+      "execution": "online"
+    }
+  },
+  "crypto:hash_final/1": {
+    "description": {
+      "zh": "生成与一次性 hash/2 相同的摘要。",
+      "en": "Finish the incremental digest. The result equals hash/2 applied to the concatenated segments."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    state = crypto:hash_init(\"sha256\")?,\n    updated = crypto:hash_update(state, <<\"hello\">>)?,\n    crypto:hash_final(updated).\n",
+      "previousDefault": "2mjc1f",
+      "execution": "online"
+    }
+  }
+}

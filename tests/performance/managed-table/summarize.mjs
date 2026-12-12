@@ -1,0 +1,18 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {gunzipSync} from 'node:zlib';
+import {createHash} from 'node:crypto';
+import assert from 'node:assert/strict';
+import {extract,summarize,key,repeat} from './stats.mjs';
+const dir=process.argv[2],read=n=>fs.readFileSync(path.join(dir,n));
+const m=JSON.parse(read('manifest.json')),raw=read('histograms.ndjson.gz');
+assert.equal(createHash('sha256').update(raw).digest('hex'),m.histograms_sha256);
+const rows=gunzipSync(raw).toString().trimEnd().split('\n').map(s=>extract(JSON.parse(s)));
+assert.equal(rows.length,m.samples);
+rows.forEach(r=>{assert.deepEqual(r.cpus,m.cpus.slice(0,r.cores));assert.equal(r.table??'set',m.table??'set');});
+const initial=summarize(rows.filter(r=>r.trial<=8));assert.equal(initial.length,32);
+const expected=initial.filter(repeat).map(s=>s.key).sort();assert.deepEqual(expected,[...m.repeat_cells].sort());
+const result=summarize(rows);for(const s of result)assert.equal(s.pairs,expected.includes(s.key)?16:8);
+fs.writeFileSync(path.join(dir,'trials.ndjson'),rows.map(r=>JSON.stringify(r)).join('\n')+'\n');
+fs.writeFileSync(path.join(dir,'summary.json'),JSON.stringify(result,null,2)+'\n');
+console.log(`Verified ${rows.length} samples, ${rows.reduce((n,r)=>n+r.reads+r.writes,0)} individually timed requests, ${result.length} workloads`);

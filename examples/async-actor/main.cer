@@ -1,18 +1,16 @@
-sum(value:u64)->u64 {
-    if value==0  ->  return 0;  end
-    return value+sum(value-1);
-}
-decorate(text:String)->String { return str_concat(text,"!"); }
-fetch(key:String)->String { return key; }
+sum(value:u64): u64 ->
+    if value==0  ->  return 0;  end,
+    value+sum(value-1).
+decorate(text:String): String -> str_concat(text,"!").
+fetch(key:String): String -> key.
 
 actor Cache {
     state { value:String="" total:u64=0 }
-    Load(key:String)->String {
-        state.value="pending";
-        fetched:String=fetch(key);
-        state.value=decorate(fetched);
-        state.total+=sum(4);
-        return state.value;
-    }
-    Peek()->String { return state.value; }
+    Load(key:String): String ->
+        state.value="pending",
+        fetched:String=fetch(key),
+        state.value=decorate(fetched),
+        state.total+=sum(4),
+        state.value.
+    Peek(): String -> state.value.
 }

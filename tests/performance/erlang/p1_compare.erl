@@ -1,4 +1,4 @@
-%% P1 comparisons against the UCell VM.
+%% P1 comparisons against the cel VM.
 %%
 %% Rules this module follows, because the earlier table did not:
 %%   1. Pin the scheduler count to the VM worker count:
@@ -22,8 +22,8 @@ main() ->
         [Schedulers, clock_resolution()]
     ),
     bench_p1_preemption(Schedulers, 3),
-    bench_p1_large_payload(64 * 1024, 20000, 3),
-    bench_p1_large_payload(256 * 1024, 10000, 3),
+    bench_p1_large_payload(64 * 1024, 4000, 3),
+    bench_p1_large_payload(256 * 1024, 2000, 3),
     halt(0).
 
 clock_resolution() ->
@@ -168,10 +168,11 @@ run_large_payload(PayloadBytes, Iters) ->
     Parent = self(),
     T0 = erlang:monotonic_time(nanosecond),
     Relays = [spawn(fun() ->
-        _ = relay_loop(R, Buf, PerPair, 0),
-        Parent ! {relay_done, self()}
+        Sum = relay_loop(R, Buf, PerPair, 0),
+        Parent ! {relay_done, self(), Sum}
     end) || R <- Receivers],
-    lists:foreach(fun(P) -> receive {relay_done, P} -> ok end end, Relays),
+    Expected = PerPair * (PayloadBytes + 16#A5 + 16#A5),
+    lists:foreach(fun(P) -> receive {relay_done, P, Expected} -> ok; {relay_done, P, Other} -> error({relay_total_mismatch, Other}) after 30000 -> error(relay_timeout) end end, Relays),
     T1 = erlang:monotonic_time(nanosecond),
     MemAfter = erlang:memory(total),
     lists:foreach(fun(R) -> R ! stop end, Receivers),
@@ -187,7 +188,7 @@ bench_p1_large_payload(PayloadBytes, Iters, Reps) ->
     io:format(
         "{\"runtime\":\"erlang\",\"bench\":\"p1_large_payload_~pk\",\"payload_bytes\":~p,"
         "\"ops\":~p,\"reps\":~p,\"wall_ms\":~.3f,\"ops_per_sec\":~.1f,"
-        "\"us_per_roundtrip\":~.3f,\"payload_rate_mib_s\":~.1f,"
+        "\"aggregate_us_per_completed_op\":~.3f,\"payload_rate_mib_s\":~.1f,"
         "\"beam_memory_delta_bytes\":~p}~n",
         [PayloadBytes div 1024, PayloadBytes, Ops, Reps, WallSec * 1000.0,
          Ops / WallSec, WallSec * 1.0e6 / Ops,

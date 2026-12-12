@@ -3,9 +3,9 @@
 在仓库根目录执行：
 
 ```
-cargo build -p ucell -p ucellc --locked --offline
-target/debug/ucell.exe run examples/config-service/main.cer
-target/debug/ucellc.exe build examples/config-service/main.cer target/config-native.exe
+cargo build -p cel -p celc --locked --offline
+target/debug/cel.exe run examples/config-service/main.cer
+target/debug/celc.exe build examples/config-service/main.cer target/config-native.exe
 target/config-native.exe
 ```
 
@@ -15,4 +15,4 @@ target/config-native.exe
 - `log.level` 来自默认段，`log.debug` 缺失时回落到 `false`
 - `std::config::get` 命中整键，缺失键返回 `None`
 
-接口与边界见[配置库与 HTTP 协议](../../docs/architecture/services/服务配置与HTTP协议.md)。
+接口与边界见[配置库与 HTTP 协议](../../docs/services/network.md)。

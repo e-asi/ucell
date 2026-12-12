@@ -1,0 +1,337 @@
+//! TLS transport for persistent sockets.
+//!
+//! Only a bounded, explicit subset is exposed: one certificate chain and one
+//! private key on the server side, and either the compiled-in public root
+//! store or one caller-supplied trust anchor on the client side. No client
+//! certificates, no ALPN, no session resumption tuning, no 0-RTT.
+//!
+//! The caller owns the TCP socket and its readiness loop. Handshakes are lazy:
+//! they are driven by the first read or write, and a handshake that cannot make
+//! progress surfaces as `WouldBlock` so the ordinary poll loop keeps owning
+//! fairness and deadlines.
+use std::io::{self, Read, Write};
+use std::sync::{Arc, OnceLock};
+
+use rustls::crypto::ring;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConnection, RootCertStore, ServerConnection, StreamOwned};
+pub use rustls::{ClientConfig, ServerConfig};
+
+/// One established TLS session over an owned TCP stream.
+///
+/// Both directions are exposed through the plain `Read`/`Write` traits, which
+/// is what lets the socket reactor treat TLS and plaintext identically.
+pub enum TlsStream<S: Read + Write> {
+    Server(Box<StreamOwned<ServerConnection, S>>),
+    Client(Box<StreamOwned<ClientConnection, S>>),
+}
+
+impl<S: Read + Write> TlsStream<S> {
+    /// The underlying transport, for readiness registration and addresses.
+    pub fn tcp(&mut self) -> &mut S {
+        match self {
+            Self::Server(session) => &mut session.sock,
+            Self::Client(session) => &mut session.sock,
+        }
+    }
+
+    /// The underlying transport without touching session state.
+    pub fn transport(&self) -> &S {
+        match self {
+            Self::Server(session) => &session.sock,
+            Self::Client(session) => &session.sock,
+        }
+    }
+
+    /// True while the handshake still needs more bytes in either direction.
+    pub fn is_handshaking(&self) -> bool {
+        match self {
+            Self::Server(session) => session.conn.is_handshaking(),
+            Self::Client(session) => session.conn.is_handshaking(),
+        }
+    }
+
+    /// The negotiated protocol version once the handshake has completed.
+    pub fn protocol(&self) -> Option<&'static str> {
+        let version = match self {
+            Self::Server(session) => session.conn.protocol_version(),
+            Self::Client(session) => session.conn.protocol_version(),
+        }?;
+        Some(match version {
+            rustls::ProtocolVersion::TLSv1_2 => "TLSv1.2",
+            rustls::ProtocolVersion::TLSv1_3 => "TLSv1.3",
+            _ => "unknown",
+        })
+    }
+}
+
+impl<S: Read + Write> Read for TlsStream<S> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Server(session) => session.read(buffer),
+            Self::Client(session) => session.read(buffer),
+        }
+    }
+}
+
+impl<S: Read + Write> Write for TlsStream<S> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Server(session) => session.write(buffer),
+            Self::Client(session) => session.write(buffer),
+        }
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        const TLS_MAX_RECORD_PLAINTEXT: usize = 16 * 1024;
+        let mut iter = bufs.iter().filter(|b| !b.is_empty());
+        let Some(first) = iter.next() else {
+            return Ok(0);
+        };
+        let Some(second) = iter.next() else {
+            return self.write(first);
+        };
+        if first.len() >= TLS_MAX_RECORD_PLAINTEXT {
+            return self.write(first);
+        }
+        let mut coalesced = [0u8; TLS_MAX_RECORD_PLAINTEXT];
+        let mut filled = 0usize;
+        for slice in std::iter::once(first).chain(std::iter::once(second)).chain(iter) {
+            let take = slice.len().min(TLS_MAX_RECORD_PLAINTEXT - filled);
+            if take == 0 {
+                break;
+            }
+            coalesced[filled..filled + take].copy_from_slice(&slice[..take]);
+            filled += take;
+            if filled == TLS_MAX_RECORD_PLAINTEXT {
+                break;
+            }
+        }
+        self.write(&coalesced[..filled])
+    }
+
+    /// `flush` is where plaintext already accepted by the session is pushed
+    /// onto the wire, so a `WouldBlock` here is meaningful: the caller still
+    /// owes those bytes to the peer and retries instead of dropping them.
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Server(session) => session.flush(),
+            Self::Client(session) => session.flush(),
+        }
+    }
+}
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(ring::default_provider())
+}
+
+fn pem_certificates(pem: &[u8]) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
+    if pem.is_empty() {
+        return Err("certificate PEM is empty".into());
+    }
+    let certificates = rustls_pemfile::certs(&mut &pem[..])
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("invalid certificate PEM: {error}"))?;
+    if certificates.is_empty() {
+        return Err("certificate PEM contains no CERTIFICATE block".into());
+    }
+    Ok(certificates)
+}
+
+/// Builds one immutable server configuration from PEM text.
+pub fn server_config(certificate_pem: &[u8], key_pem: &[u8]) -> Result<Arc<ServerConfig>, String> {
+    if certificate_pem.is_empty() || key_pem.is_empty() {
+        return Err("TLS certificate and private key are both required".into());
+    }
+    let certificates = pem_certificates(certificate_pem)?;
+    let key = rustls_pemfile::private_key(&mut &key_pem[..])
+        .map_err(|error| format!("invalid TLS private key PEM: {error}"))?
+        .ok_or_else(|| "TLS key PEM contains no PRIVATE KEY block".to_owned())?;
+    let config = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("TLS protocol versions rejected: {error}"))?
+        .with_no_client_auth()
+        .with_single_cert(certificates, key)
+        .map_err(|error| format!("TLS certificate and key do not match: {error}"))?;
+    Ok(Arc::new(config))
+}
+
+/// Builds a mutual-TLS (mTLS) server configuration requiring client certificates
+/// signed by one of the CA anchors in `client_ca_pem`.
+pub fn server_config_mtls(
+    certificate_pem: &[u8],
+    key_pem: &[u8],
+    client_ca_pem: &[u8],
+) -> Result<Arc<ServerConfig>, String> {
+    if certificate_pem.is_empty() || key_pem.is_empty() || client_ca_pem.is_empty() {
+        return Err("mTLS requires server certificate, private key, and client CA PEM".into());
+    }
+    let certificates = pem_certificates(certificate_pem)?;
+    let key = rustls_pemfile::private_key(&mut &key_pem[..])
+        .map_err(|error| format!("invalid TLS private key PEM: {error}"))?
+        .ok_or_else(|| "TLS key PEM contains no PRIVATE KEY block".to_owned())?;
+    let mut client_roots = RootCertStore::empty();
+    for ca in pem_certificates(client_ca_pem)? {
+        client_roots
+            .add(ca)
+            .map_err(|error| format!("unusable client CA certificate: {error}"))?;
+    }
+    if client_roots.is_empty() {
+        return Err("mTLS client CA store is empty".into());
+    }
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(client_roots),
+        provider(),
+    )
+    .build()
+    .map_err(|error| format!("mTLS client verifier build failed: {error}"))?;
+    let config = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("TLS protocol versions rejected: {error}"))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certificates, key)
+        .map_err(|error| format!("TLS certificate and key do not match: {error}"))?;
+    Ok(Arc::new(config))
+}
+
+/// Builds a mutual-TLS (mTLS) client configuration trusting `ca_pem` and presenting
+/// `client_cert_pem` / `client_key_pem` during handshake.
+pub fn client_config_mtls(
+    ca_pem: &[u8],
+    client_cert_pem: &[u8],
+    client_key_pem: &[u8],
+) -> Result<Arc<ClientConfig>, String> {
+    if ca_pem.is_empty() || client_cert_pem.is_empty() || client_key_pem.is_empty() {
+        return Err("mTLS client requires CA PEM, client certificate, and client private key".into());
+    }
+    let mut roots = RootCertStore::empty();
+    for certificate in pem_certificates(ca_pem)? {
+        roots
+            .add(certificate)
+            .map_err(|error| format!("unusable CA certificate: {error}"))?;
+    }
+    if roots.is_empty() {
+        return Err("no trust anchors available: the TLS client cannot verify any server".into());
+    }
+    let client_certs = pem_certificates(client_cert_pem)?;
+    let client_key = rustls_pemfile::private_key(&mut &client_key_pem[..])
+        .map_err(|error| format!("invalid client private key PEM: {error}"))?
+        .ok_or_else(|| "client key PEM contains no PRIVATE KEY block".to_owned())?;
+    let config = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("TLS protocol versions rejected: {error}"))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(client_certs, client_key)
+        .map_err(|error| format!("client certificate and key do not match: {error}"))?;
+    Ok(Arc::new(config))
+}
+
+/// Wraps an accepted non-blocking stream. The handshake happens lazily on the
+/// first read or write, driven by the caller's ordinary readiness loop.
+pub fn accept<S: Read + Write>(config: &Arc<ServerConfig>, stream: S) -> Result<TlsStream<S>, String> {
+    let session = ServerConnection::new(Arc::clone(config)).map_err(|error| format!("TLS session setup failed: {error}"))?;
+    Ok(TlsStream::Server(Box::new(StreamOwned::new(session, stream))))
+}
+
+/// Client configuration trusting only the caller-supplied anchor certificates.
+pub fn client_config_with_ca(ca_pem: &[u8]) -> Result<Arc<ClientConfig>, String> {
+    let mut roots = RootCertStore::empty();
+    for certificate in pem_certificates(ca_pem)? {
+        roots.add(certificate).map_err(|error| format!("unusable CA certificate: {error}"))?;
+    }
+    build_client_config(roots)
+}
+
+/// Client configuration trusting the compiled-in public root store.
+///
+/// The store is built once per process: it is immutable, and rebuilding the
+/// parsed trust anchors on every connection would be pure overhead.
+pub fn client_config_public() -> Result<Arc<ClientConfig>, String> {
+    static CACHED: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            build_client_config(roots)
+        })
+        .clone()
+}
+
+fn build_client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, String> {
+    if roots.is_empty() {
+        return Err("no trust anchors available: the TLS client cannot verify any server".into());
+    }
+    let config = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("TLS protocol versions rejected: {error}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// Validates the name used for both certificate checking and SNI.
+///
+/// This has to be the name the peer's certificate is issued for, not simply the
+/// address the socket dialled.
+pub fn server_name(name: &str) -> Result<ServerName<'static>, String> {
+    ServerName::try_from(name.trim().to_owned()).map_err(|_| format!("invalid TLS server name '{name}': expected a DNS name or IP literal"))
+}
+
+/// Wraps a connected non-blocking stream for the client side.
+pub fn connect<S: Read + Write>(config: &Arc<ClientConfig>, name: &str, stream: S) -> Result<TlsStream<S>, String> {
+    let name = server_name(name)?;
+    let session = ClientConnection::new(Arc::clone(config), name).map_err(|error| format!("TLS client session setup failed: {error}"))?;
+    Ok(TlsStream::Client(Box::new(StreamOwned::new(session, stream))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CERT: &[u8] = include_bytes!("../../../examples/http-service/tls/cert.pem");
+    const KEY: &[u8] = include_bytes!("../../../examples/http-service/tls/key.pem");
+
+    #[test]
+    fn server_configuration_requires_both_halves() {
+        assert!(server_config(b"", KEY).is_err());
+        assert!(server_config(CERT, b"").is_err());
+        assert!(server_config(b"not a certificate", KEY).is_err());
+        assert!(server_config(CERT, CERT).unwrap_err().contains("PRIVATE KEY"));
+        assert!(server_config(CERT, KEY).is_ok());
+    }
+
+    #[test]
+    fn client_configuration_refuses_an_empty_or_unusable_trust_store() {
+        assert!(client_config_with_ca(b"").is_err());
+        assert!(client_config_with_ca(b"garbage").is_err());
+        assert!(client_config_with_ca(CERT).is_ok());
+        // The public store is compiled in and must never be empty.
+        assert!(client_config_public().is_ok());
+        assert!(Arc::ptr_eq(&client_config_public().unwrap(), &client_config_public().unwrap()), "the public root store must be built once");
+    }
+
+    #[test]
+    fn server_names_accept_dns_and_ip_literals_only() {
+        assert!(server_name("localhost").is_ok());
+        assert!(server_name("127.0.0.1").is_ok());
+        assert!(server_name(" example.test ").is_ok());
+        assert!(server_name("").is_err());
+        assert!(server_name("bad name.test").is_err());
+        assert!(server_name("https://example.test").is_err());
+    }
+}
+
+#[cfg(test)]
+mod mtls_validation_tests {
+    use super::*;
+
+    #[test]
+    fn mtls_builders_reject_empty_inputs() {
+        assert!(server_config_mtls(b"", b"k", b"ca").is_err());
+        assert!(server_config_mtls(b"c", b"", b"ca").is_err());
+        assert!(server_config_mtls(b"c", b"k", b"").is_err());
+        assert!(client_config_mtls(b"", b"c", b"k").is_err());
+        assert!(client_config_mtls(b"ca", b"", b"k").is_err());
+        assert!(client_config_mtls(b"ca", b"c", b"").is_err());
+    }
+}

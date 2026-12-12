@@ -4,25 +4,21 @@ module examples.actor.recursive_native;
 // Generates ONE GuestV1 cdylib with recursive SSA machine code linked
 // through byte-buffer C pointer ABI. Does not mutate Actor state.
 //
-// ucellc actor-nested-llvm-generate recursive-native-readonly.cer Inbox 1 ./out
-// ucellc actor-nested-llvm-build recursive-native-readonly.cer Inbox 1 ./out-build
+// celc actor-nested-llvm-generate recursive-native-readonly.cer Inbox 1 ./out
+// celc actor-nested-llvm-build recursive-native-readonly.cer Inbox 1 ./out-build
 actor Inbox {
     state {
         last:Option<Result<u64,bool>>=Some(Ok(18446744073709551615))
         enabled:bool=true
     }
 
-    Echo(message:Option<Result<u64,bool>>)
-        ->Option<Result<u64,bool>> {
-        return message;
-    }
+    Echo(message:Option<Result<u64,bool>>): Option<Result<u64,bool>> ->
+        message.
 
-    Current()->Option<Result<u64,bool>> {
-        return state.last;
-    }
+    Current(): Option<Result<u64,bool>> ->
+        state.last.
 
-    Inspect(value:Option<Result<u64,bool>>)
-        ->Option<Result<u64,bool>> {
+    Inspect(value:Option<Result<u64,bool>>): Option<Result<u64,bool>> ->
         case value of
             Some(inner) -> begin
                 case inner of
@@ -31,10 +27,8 @@ actor Inbox {
                 end
             end;
             None -> return state.last;
-        end
-    }
+        end.
 
-    Enabled(flag:bool)->bool {
-        return flag andalso state.enabled;
-    }
+    Enabled(flag:bool): bool ->
+        flag andalso state.enabled.
 }

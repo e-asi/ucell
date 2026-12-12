@@ -1,42 +1,41 @@
 // Source-first comprehensions example; runtime debugging is deferred.
 struct Document { title:String }
 
-main()->i64 {
-    source=[1,2,3,4];
-    doubled=[x*2 || x <- source, x>2];
-    pairs=[x+y || x <- source, y <- [10,20], y>10];
-    for value in doubled { print_i64(value);print(" "); }
-    print("\n");
-    for value in pairs { print_i64(value);print(" "); }
-    print("\n");
+main(): i64 ->
+    source=[1,2,3,4],
+    doubled=[x*2 || x <- source, x>2],
+    pairs=[x+y || x <- source, y <- [10,20], y>10],
+    for value in doubled { print_i64(value);print(" "); },
+    print("\n"),
+    for value in pairs { print_i64(value);print(" "); },
+    print("\n"),
 
-    names:Map<i64,String>=#{key => "value" || key <- source, key>1};
-    decorated=#{key => str_concat(value,"!") || key := value <- names, key!=3};
-    picked:Option<String>=map_get(decorated,2);
+    names:Map<i64,String>=#{key => "value" || key <- source, key>1},
+    decorated=#{key => str_concat(value,"!") || key := value <- names, key!=3},
+    picked:Option<String>=map_get(decorated,2),
     case picked of
         Some(value) -> print(value);
         None -> print("missing")
-    end
-    print("; entries=");print_u64(len(decorated));print("\n");
-    duplicates:Map<i64,String>=#{1 => "first",1 => "last"};
-    print_bool(map_has(duplicates,1));print("\n");
+    end,
+    print("; entries="), print_u64(len(decorated)), print("\n"),
+    duplicates:Map<i64,String>=#{1 => "first",1 => "last"},
+    print_bool(map_has(duplicates,1)), print("\n"),
 
-    bytes=<<0,1,2,255>>;
-    increased=<<byte+1 || <<byte>> <= bytes, byte<255>>;
-    unpacked=[byte || <<byte>> <= increased];
-    for byte in unpacked { print_u64(byte);print(" "); }
-    print("\n");
-    binary_map:Map<u64,u64>=#{byte => byte+1 || <<byte>> <= bytes, byte<255};
-    print_u64(len(binary_map));print("\n");
+    bytes=<<0,1,2,255>>,
+    increased=<<byte+1 || <<byte>> <= bytes, byte<255>>,
+    unpacked=[byte || <<byte>> <= increased],
+    for byte in unpacked { print_u64(byte);print(" "); },
+    print("\n"),
+    binary_map:Map<u64,u64>=#{byte => byte+1 || <<byte>> <= bytes, byte<255},
+    print_u64(len(binary_map)), print("\n"),
 
-    docs:Vec<Document>=vec_new();
-    vec_push(docs,Document{title:"owned"});
-    titles=[str_concat(doc.title," item") || doc <- docs];
-    for title in titles { print(title);print("\n"); }
-    print(docs[0].title);print("\n");
+    docs:Vec<Document>=vec_new(),
+    vec_push(docs,Document{title:"owned"}),
+    titles=[str_concat(doc.title," item") || doc <- docs],
+    for title in titles { print(title);print("\n"); },
+    print(docs[0].title), print("\n"),
 
-    once=[7 || true];
-    never=[9 || false];
-    print_u64(len(once));print_u64(len(never));print("\n");
-    return 0;
-}
+    once=[7 || true],
+    never=[9 || false],
+    print_u64(len(once)), print_u64(len(never)), print("\n"),
+    0.

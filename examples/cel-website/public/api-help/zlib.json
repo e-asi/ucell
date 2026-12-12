@@ -1,0 +1,82 @@
+{
+  "zlib:compress/1": {
+    "description": {
+      "zh": "RFC 1950 zlib 压缩（含头与 Adler-32 尾），对应 Erlang `zlib:compress/1`。",
+      "en": "Compress bytes in RFC 1950 zlib format with an Adler-32 trailer."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    zlib:compress(binary:from_utf8(\"Cel Cel Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "zlib:uncompress/1": {
+    "description": {
+      "zh": "RFC 1950 zlib 解压（校验 Adler-32 并受配置化的 codec 字节预算保护），对应 Erlang `zlib:uncompress/1`。",
+      "en": "Decompress a zlib stream, validating the Adler-32 checksum and observing the codec byte limit."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    zlib:uncompress(zlib:compress(binary:from_utf8(\"Cel Cel Cel\"))?).\n",
+      "execution": "online"
+    }
+  },
+  "zlib:gzip/1": {
+    "description": {
+      "zh": "RFC 1952 gzip 压缩，对应 Erlang `zlib:gzip/1`。",
+      "en": "Compress bytes into an RFC 1952 gzip stream."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    zlib:gzip(binary:from_utf8(\"Cel Cel Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "zlib:gunzip/1": {
+    "description": {
+      "zh": "RFC 1952 gunzip 解压（校验 CRC-32 与原始长度），对应 Erlang `zlib:gunzip/1`。",
+      "en": "Decompress gzip data and verify the CRC-32 and original size."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    zlib:gunzip(zlib:gzip(binary:from_utf8(\"Cel Cel Cel\"))?).\n",
+      "execution": "online"
+    }
+  },
+  "zlib:zip/1": {
+    "description": {
+      "zh": "RFC 1951 原始 DEFLATE 压缩，对应 Erlang `zlib:zip/1`。",
+      "en": "Compress bytes as a raw RFC 1951 DEFLATE stream."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    zlib:zip(binary:from_utf8(\"Cel Cel Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "zlib:unzip/1": {
+    "description": {
+      "zh": "RFC 1951 原始 INFLATE 解压，对应 Erlang `zlib:unzip/1`。",
+      "en": "Decompress a raw RFC 1951 DEFLATE stream."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    zlib:unzip(zlib:zip(binary:from_utf8(\"Cel Cel Cel\"))?).\n",
+      "execution": "online"
+    }
+  },
+  "zlib:crc32/1": {
+    "description": {
+      "zh": "计算 IEEE 802.3 CRC-32 校验和，对应 Erlang `zlib:crc32/1`。",
+      "en": "Compute the IEEE 802.3 CRC-32 checksum of the bytes."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    zlib:crc32(binary:from_utf8(\"Cel Cel Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "zlib:adler32/1": {
+    "description": {
+      "zh": "计算 Adler-32 校验和，对应 Erlang `zlib:adler32/1`。",
+      "en": "Compute the Adler-32 checksum of the bytes."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    zlib:adler32(binary:from_utf8(\"Cel Cel Cel\")).\n",
+      "execution": "online"
+    }
+  }
+}

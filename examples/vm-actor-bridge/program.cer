@@ -1,10 +1,8 @@
 actor Counter {
     state { count:u64=0 }
-    Put(next:u64)->u64 {
-        state.count=next;
-        return state.count;
-    }
-    Get()->u64 {
-        return state.count;
-    }
+    Put(next:u64): u64 ->
+        state.count=next,
+        state.count.
+    Get(): u64 ->
+        state.count.
 }

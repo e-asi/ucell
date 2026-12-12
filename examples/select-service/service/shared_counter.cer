@@ -1,15 +1,15 @@
 module service.shared_counter;
-export([new_counter/1, increment/2, counter_value/1, close_counter/1]).
+export [new_counter/1, increment/2, counter_value/1, close_counter/1].
 
-// Reusable ordinary helpers: callable from a .cer service or a live Shell.
-// The Shared operations suspend implicitly through private cell Actors.
-new_counter(initial:u64)->Result<Shared<u64>,String>{
-    return shared_new(initial);
-}
-increment(counter:Shared<u64>,delta:u64)->Result<u64,String>{
-    return shared_add(counter,delta);
-}
-counter_value(counter:Shared<u64>)->Result<u64,String>{
-    return shared_get(counter);
-}
-close_counter(counter:Shared<u64>){shared_close(counter);}
+new_counter(initial: u64): Result<u64, String> ->
+    std::atomic::new_u64(initial).
+
+increment(counter: u64, delta: u64): Result<u64, String> ->
+    previous = std::atomic::fetch_add_u64(counter, delta)?,
+    Ok(previous + delta).
+
+counter_value(counter: u64): Result<u64, String> ->
+    std::atomic::load_u64(counter).
+
+close_counter(counter: u64): Result<bool, String> ->
+    std::atomic::close(counter).

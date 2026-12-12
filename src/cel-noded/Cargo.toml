@@ -1,0 +1,9 @@
+[package]
+name = "cel-noded"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local cel node-port discovery daemon"
+
+[dependencies]
+cel-distributed = { path = "../cel-distributed" }

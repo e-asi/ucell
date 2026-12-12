@@ -1,10 +1,9 @@
-module main;
+module main.
 
 -define(a, 10).
 -define(a(value), {value}).
 -define(trace(value), {??value, value}).
 -define(here, {?MODULE, ?FUNC_NAME, ?LINE, ?FILE}).
 
-main() -> {i64, {i64}, {String, i64}, {atom, atom, i64, String}} {
-    {?a, ?a(42), ?trace(20 + 22), ?here}
-}
+main(): {i64, {i64}, {String, i64}, {atom, atom, i64, String}} ->
+    {?a, ?a(42), ?trace(20 + 22), ?here}.

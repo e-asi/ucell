@@ -54,9 +54,9 @@ local()->
 %% the peer's administrative boot/stop channel and is outside timed phases.
 remote()->
     BeamDir=filename:dirname(code:which(?MODULE)),
-    {ok,Peer,Node}=peer:start_link(#{name=>peer:random_name("ucell_compare"),
+    {ok,Peer,Node}=peer:start_link(#{name=>peer:random_name("cel_compare"),
         host=>"127.0.0.1",longnames=>true,
-        connection=>standard_io,args=>["-setcookie","ucell_comparison_only","-pa",BeamDir],
+        connection=>standard_io,args=>["-setcookie","cel_comparison_only","-pa",BeamDir],
         wait_boot=>20000}),
     try
         true=net_kernel:connect_node(Node),

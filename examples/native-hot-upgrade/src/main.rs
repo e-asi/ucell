@@ -11,10 +11,10 @@ use std::path::{Path,PathBuf};
 use std::thread;
 use std::time::Duration;
 use ed25519_dalek::SigningKey;
-use ucell_app::{self,VersionedActorRef};
-use ucell_arb::{sign,Bundle,Entry};
-use ucell_release::ReleaseManager;
-use ucell_schema::{Field,Kind,Schema,Value};
+use cel_app::{self,VersionedActorRef};
+use cel_arb::{sign,Bundle,Entry};
+use cel_release::ReleaseManager;
+use cel_schema::{Field,Kind,Schema,Value};
 
 type DemoResult<T> = Result<T,String>;
 
@@ -30,7 +30,7 @@ fn sign_native(library_file:&Path,version:u32,signing:&SigningKey,target:&str)
  let name=if cfg!(windows){"native/guest.dll"}else{"native/guest.so"};
  let contents=fs::read(library_file).map_err(|e|e.to_string())?;
  let bundle=Bundle{
-  manifest:format!("app=ucell-demo\nversion={version}\n").into_bytes(),
+  manifest:format!("app=cel-demo\nversion={version}\n").into_bytes(),
   target:target.to_string(),abi_major:1,
   entries:BTreeMap::from([(name.into(),Entry{kind:1,bytes:contents})]),
  };
@@ -80,7 +80,7 @@ fn go()->DemoResult<()> {
  }
  let key=SigningKey::from_bytes(&[41;32]);
  let target=format!("{}-{}",env::consts::ARCH,env::consts::OS);
- let private_cache:PathBuf=env::temp_dir().join(format!("ucell-spike-{}",std::process::id()));
+ let private_cache:PathBuf=env::temp_dir().join(format!("cel-spike-{}",std::process::id()));
  let trusted=HashMap::from([("EXAMPLE-ONLY-UNTRUSTED".into(),key.verifying_key())]);
  let manager=ReleaseManager::open(&private_cache,trusted,target.clone(),1,3)
   .map_err(|e|format!("release manager: {e:?}"))?;
@@ -89,8 +89,8 @@ fn go()->DemoResult<()> {
   if cfg!(windows){"native/guest.dll"}else{"native/guest.so"},1,schema(1))
   .map_err(|e|format!("prepare v1: {e:?}"))?;
  let program1=manager.activate(release1).map_err(|e|format!("activate v1: {e:?}"))?;
- let runtime=ucell_runtime::Runtime::new(2,32).map_err(|e|format!("{e:?}"))?;
- let actor=ucell_app::spawn(&runtime,1024,program1,
+ let runtime=cel_runtime::Runtime::new(2,32).map_err(|e|format!("{e:?}"))?;
+ let actor=cel_app::spawn(&runtime,1024,program1,
   Value::Record(BTreeMap::from([(1,Value::I64(0))])))
   .map_err(|e|format!("{e:?}"))?;
  let listener=TcpListener::bind("127.0.0.1:0").map_err(|e|e.to_string())?;

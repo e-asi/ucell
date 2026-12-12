@@ -3,11 +3,10 @@
 -define(here, {?FUNC_NAME, ?MODULE, ?FILE, ?LINE}).
 -define(spell(value), ??value).
 
-main() -> i64 {
-    {name, module_name, file, line} = ?here;
-    {value} = ?a(32);
+main(): i64 ->
+    {name, module_name, file, line} = ?here,
+    {value} = ?a(32),
     if name == 'main' andalso module_name == 'macros' andalso file == "macros.cer" andalso
         line == 7 andalso ?spell(1+2) == "1 + 2" -> ?a + value;
        _ -> 0
-    end
-}
+    end.

@@ -1,0 +1,222 @@
+{
+  "pg:start/1": {
+    "description": {
+      "zh": "启动命名作用域，可重复调用。默认作用域 'pg' 按需建立。",
+      "en": "Starts a named group scope. It is safe to start the same scope again."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    pg:start('demo').",
+      "execution": "online"
+    }
+  },
+  "pg:self_pid/0": {
+    "description": {
+      "zh": "返回当前 Actor 在进程组中的身份，包括节点实例号。",
+      "en": "Returns this actor’s node name, node incarnation and actor ID."
+    },
+    "example": {
+      "source": "main(): Result<{String, u64, u64}, String> ->\n    pg:self_pid().",
+      "execution": "online"
+    }
+  },
+  "pg:join/2": {
+    "description": {
+      "zh": "在默认作用域加入一次。",
+      "en": "Joins a live local actor to a group. Repeated joins count as separate memberships."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    id = sys:self_id()?,\n    pg:join(\"readers\", id).",
+      "execution": "online"
+    }
+  },
+  "pg:join/3": {
+    "description": {
+      "zh": "将存活的本地 Actor 加入组。重复加入会产生多个成员记录。",
+      "en": "Joins a live local actor to a group. Repeated joins count as separate memberships."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    _ = pg:start('demo')?,\n    id = sys:self_id()?,\n    pg:join('demo', \"readers\", id).",
+      "execution": "online"
+    }
+  },
+  "pg:leave/2": {
+    "description": {
+      "zh": "从默认组退出一次。",
+      "en": "Removes one membership and reports false if it was absent."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    id = sys:self_id()?,\n    _ = pg:join(\"readers\", id)?,\n    pg:leave(\"readers\", id).",
+      "execution": "online"
+    }
+  },
+  "pg:leave/3": {
+    "description": {
+      "zh": "仅撤销一次加入，未加入时返回 Ok(false)。最后一个成员退出后组消失。",
+      "en": "Removes one membership and reports false if it was absent."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    _ = pg:start('demo')?,\n    id = sys:self_id()?,\n    _ = pg:join('demo', \"readers\", id)?,\n    pg:leave('demo', \"readers\", id).",
+      "execution": "online"
+    }
+  },
+  "pg:get_members/1": {
+    "description": {
+      "zh": "查询默认作用域的成员。",
+      "en": "Lists member identities, including repeated memberships. A missing group has no members."
+    },
+    "example": {
+      "source": "main(): Result<Vec<{String, u64, u64}>, String> ->\n    id = sys:self_id()?,\n    _ = pg:join(\"readers\", id)?,\n    pg:get_members(\"readers\").",
+      "execution": "online"
+    }
+  },
+  "pg:get_members/2": {
+    "description": {
+      "zh": "查询命名作用域成员，结果保留重复项，缺组返回空向量。",
+      "en": "Lists member identities, including repeated memberships. A missing group has no members."
+    },
+    "example": {
+      "source": "main(): Result<Vec<{String, u64, u64}>, String> ->\n    _ = pg:start('demo')?,\n    id = sys:self_id()?,\n    _ = pg:join('demo', \"readers\", id)?,\n    pg:get_members('demo', \"readers\").",
+      "execution": "online"
+    }
+  },
+  "pg:which_groups/0": {
+    "description": {
+      "zh": "列出默认作用域的现有组。",
+      "en": "Lists nonempty groups in this scope."
+    },
+    "example": {
+      "source": "main(): Result<Vec<String>, String> ->\n    id = sys:self_id()?,\n    _ = pg:join(\"readers\", id)?,\n    pg:which_groups().",
+      "execution": "online"
+    }
+  },
+  "pg:which_groups/1": {
+    "description": {
+      "zh": "列出非空组名。",
+      "en": "Lists nonempty groups in this scope."
+    },
+    "example": {
+      "source": "main(): Result<Vec<String>, String> ->\n    _ = pg:start('demo')?,\n    id = sys:self_id()?,\n    _ = pg:join('demo', \"readers\", id)?,\n    pg:which_groups('demo').",
+      "execution": "online"
+    }
+  },
+  "pg:member_count/2": {
+    "description": {
+      "zh": "成员次数包含重复加入。",
+      "en": "Counts memberships including repeated joins."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    _ = pg:start('demo')?,\n    id = sys:self_id()?,\n    _ = pg:join('demo', \"readers\", id)?,\n    pg:member_count('demo', \"readers\").",
+      "execution": "online"
+    }
+  },
+  "pg:has_member/3": {
+    "description": {
+      "zh": "检查指定本地 Actor 是否至少加入一次。",
+      "en": "Checks whether the local actor has joined the group."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    _ = pg:start('demo')?,\n    id = sys:self_id()?,\n    _ = pg:join('demo', \"readers\", id)?,\n    pg:has_member('demo', \"readers\", id).",
+      "execution": "online"
+    }
+  },
+  "pg:monitor/2": {
+    "description": {
+      "zh": "在获取成员快照的同时订阅后续变更，返回监视句柄和快照。",
+      "en": "Takes a membership snapshot and subscribes to subsequent changes."
+    },
+    "example": {
+      "source": "main(): Result<{u64, Vec<{String, u64, u64}>}, String> ->\n    _ = pg:start('demo')?,\n    id = sys:self_id()?,\n    _ = pg:join('demo', \"readers\", id)?,\n    pg:monitor('demo', \"readers\").",
+      "execution": "online"
+    }
+  },
+  "pg:monitor_scope/1": {
+    "description": {
+      "zh": "获取整作用域的组快照，后续通知通过 poll/1 按顺序读取。",
+      "en": "Takes a snapshot of the scope and subscribes to further group changes."
+    },
+    "example": {
+      "source": "main(): Result<{u64, Vec<{String, Vec<{String, u64, u64}>}>}, String> ->\n    _ = pg:start('demo')?,\n    id = sys:self_id()?,\n    _ = pg:join('demo', \"readers\", id)?,\n    pg:monitor_scope('demo').",
+      "execution": "online"
+    }
+  },
+  "pg:poll/1": {
+    "description": {
+      "zh": "取一条通知 {join 或 leave, 组名, 成员身份, 次数}。无变更返回 None。\n监视者落后超过日志容量时返回 Err，此时应重新订阅并取新快照。",
+      "en": "Reads the next membership change or returns None. Resubscribe if the subscription falls behind the event log."
+    },
+    "example": {
+      "source": "main(): Result<Option<{String, String, {String, u64, u64}, u64}>, String> ->\n    {watch, _} = pg:monitor(\"readers\")?,\n    id = sys:self_id()?,\n    _ = pg:join(\"readers\", id)?,\n    pg:poll(watch).",
+      "execution": "online"
+    }
+  },
+  "pg:demonitor/1": {
+    "description": {
+      "zh": "取消当前 Actor 的订阅，监视者退出时自动取消。",
+      "en": "Cancels this actor’s subscription."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    {watch, _} = pg:monitor(\"readers\")?,\n    id = sys:self_id()?,\n    _ = pg:join(\"readers\", id)?,\n    pg:demonitor(watch).",
+      "execution": "online"
+    }
+  },
+  "pg:get_local_members/1": {
+    "description": {
+      "zh": "查询默认作用域中本节点的组成员。",
+      "en": "Lists local actor IDs in the group."
+    },
+    "example": {
+      "source": "main(): Result<Vec<u64>, String> ->\n    id = sys:self_id()?,\n    _ = pg:join(\"readers\", id)?,\n    pg:get_local_members(\"readers\").",
+      "execution": "online"
+    }
+  },
+  "pg:get_local_members/2": {
+    "description": {
+      "zh": "查询指定作用域中本节点的组成员。",
+      "en": "Lists local actor IDs in the group."
+    },
+    "example": {
+      "source": "main(): Result<Vec<u64>, String> ->\n    _ = pg:start('demo')?,\n    id = sys:self_id()?,\n    _ = pg:join('demo', \"readers\", id)?,\n    pg:get_local_members('demo', \"readers\").",
+      "execution": "online"
+    }
+  },
+  "pg:which_local_groups/0": {
+    "description": {
+      "zh": "列出默认作用域中有本地成员的组。",
+      "en": "Lists groups that have at least one member on this node."
+    },
+    "example": {
+      "source": "main(): Result<Vec<String>, String> ->\n    id = sys:self_id()?,\n    _ = pg:join(\"readers\", id)?,\n    pg:which_local_groups().",
+      "execution": "online"
+    }
+  },
+  "pg:which_local_groups/1": {
+    "description": {
+      "zh": "列出指定作用域中有本地成员的组。",
+      "en": "Lists groups that have at least one member on this node."
+    },
+    "example": {
+      "source": "main(): Result<Vec<String>, String> ->\n    _ = pg:start('demo')?,\n    id = sys:self_id()?,\n    _ = pg:join('demo', \"readers\", id)?,\n    pg:which_local_groups('demo').",
+      "execution": "online"
+    }
+  },
+  "pg:monitor/1": {
+    "description": {
+      "zh": "订阅默认作用域的一个组，同时取得成员快照。",
+      "en": "Takes a membership snapshot and subscribes to subsequent changes."
+    },
+    "example": {
+      "source": "main(): Result<{u64, Vec<{String, u64, u64}>}, String> ->\n    id = sys:self_id()?,\n    _ = pg:join(\"readers\", id)?,\n    pg:monitor(\"readers\").",
+      "execution": "online"
+    }
+  },
+  "pg:monitor_scope/0": {
+    "description": {
+      "zh": "订阅默认作用域，返回组快照和后续通知的句柄。",
+      "en": "Takes a snapshot of the scope and subscribes to further group changes."
+    },
+    "example": {
+      "source": "main(): Result<{u64, Vec<{String, Vec<{String, u64, u64}>}>}, String> ->\n    id = sys:self_id()?,\n    _ = pg:join(\"readers\", id)?,\n    pg:monitor_scope().",
+      "execution": "online"
+    }
+  }
+}

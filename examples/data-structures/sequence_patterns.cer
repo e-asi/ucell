@@ -1,27 +1,25 @@
-module sequence_patterns;
+module sequence_patterns.
 
-input() -> [u64; 2] {
-    print("once");
-    [20, 22]
-}
+input(): [u64; 2] ->
+    print("once"),
+    [20, 22].
 
-main() -> u64 {
-    xs = input();
-    [head | rest] = xs;
-    [last] = rest;
-    [] = rest[1..];
+main(): u64 ->
+    xs = input(),
+    [head | rest] = xs,
+    [last] = rest,
+    [] = rest[1..],
 
-    vector: Vec<u64> = vec_from(xs);
-    [first | suffix] = clone(vector);
-    vec_push(suffix, 1);
-    assert(first == head);
-    assert(len(suffix) == 2);
+    vector: Vec<u64> = vec_from(xs),
+    [first | suffix] = clone(vector),
+    vec_push(suffix, 1),
+    assert(first == head),
+    assert(len(suffix) == 2),
 
     total: u64 = case vector of
         [] -> 0;
         [a, b] -> a + b;
         [a | _] -> a
-    end;
-    assert(total == head + last);
-    total
-}
+    end,
+    assert(total == head + last),
+    total.

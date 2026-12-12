@@ -13,17 +13,17 @@ try {
     }
     if (Test-Path -LiteralPath $OutputDirectory) { throw 'Choose a new output directory to preserve previous measurements.' }
     $output=[IO.Directory]::CreateDirectory($OutputDirectory).FullName
-    & cargo build -p ucell-distributed --example rpc_bench -p ucell-eval --example actor_bench --release --locked --offline
+    & cargo build -p cel-distributed --example rpc_bench -p cel-eval --example actor_bench --release --locked --offline
     if ($LASTEXITCODE -ne 0) { throw 'Release benchmark build failed.' }
-    $sources=@('Cargo.lock','src/ucell-distributed/src/lib.rs','src/ucell-distributed/src/rpc.rs','src/ucell-distributed/src/rpc_io.rs','src/ucell-distributed/src/rpc_health.rs','src/ucell-distributed/src/rpc_credit.rs','src/ucell-distributed/src/rpc_wire.rs','src/ucell-distributed/src/transport_reactor.rs','src/ucell-eval/src/resident.rs','src/ucell-distributed/examples/rpc_bench.rs','src/ucell-distributed/examples/support/mod.rs','src/ucell-eval/examples/actor_bench.rs')
+    $sources=@('Cargo.lock','src/cel-distributed/src/lib.rs','src/cel-distributed/src/rpc.rs','src/cel-distributed/src/rpc_io.rs','src/cel-distributed/src/rpc_health.rs','src/cel-distributed/src/rpc_credit.rs','src/cel-distributed/src/rpc_wire.rs','src/cel-distributed/src/transport_reactor.rs','src/cel-eval/src/resident.rs','src/cel-distributed/examples/rpc_bench.rs','src/cel-distributed/examples/support/mod.rs','src/cel-eval/examples/actor_bench.rs')
     $hashes=@{}
     foreach ($source in $sources) { $hashes[$source]=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash }
     $metadata=@{
         startedUtc=[DateTime]::UtcNow.ToString('o')
-        cpu=(Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors)
-        os=(Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,TotalVisibleMemorySize)
+        cpu=(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors)
+        os=(Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object Caption,Version,TotalVisibleMemorySize)
         rustc=(& rustc --version | Out-String).Trim()
-        profile='release'; protocol='ucell-actor-tcp-v6'; authentication='cookie-handshake-only'
+        profile='release'; protocol='cel-actor-tcp-v6'; authentication='cookie-handshake-only'
         topology='same-process loopback; both endpoints and benchmark threads'
         durationMs=$DurationMs; warmupMs=$WarmupMs; trials=$Trials; sourceSha256=$hashes
         cpuAccounting='Win32 process time can under-account very short waits; use cycle counts as an auxiliary measure, not CPU percentage.'

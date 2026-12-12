@@ -1,5 +1,5 @@
 //! 仿 Erlang `calendar` 的纯 `.cer` 格里高利历法与时间戳换算模块（100% 走 Cranelift JIT）。
-module std_calendar.
+module calendar.
 export_all.
 
 /// 判断是否为闰年，对应 Erlang `calendar:is_leap_year/1`。
@@ -85,6 +85,7 @@ unix_seconds_to_datetime(secs: i64): {{i64, i64, i64}, {i64, i64, i64}} ->
 datetime_to_unix_seconds(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64): i64 ->
     datetime_to_gregorian_seconds(year, month, day, hour, minute, second) - 62167219200.
 
+/// 将十进制数字 0 到 9 转为对应的单字符字符串。
 digit_str(d: i64): String ->
     if
         d == 0 -> "0";
@@ -99,9 +100,11 @@ digit_str(d: i64): String ->
         _ -> "9"
     end.
 
+/// 将非负整数的末两位写成两位十进制数，不足两位时在左侧补零。
 pad2(v: i64): String ->
     str:concat(digit_str((v / 10) % 10), digit_str(v % 10)).
 
+/// 将非负整数的末四位写成四位十进制数，不足四位时在左侧补零。
 pad4(v: i64): String ->
     str:concat(pad2(v / 100), pad2(v % 100)).
 
@@ -115,3 +118,12 @@ rfc3339_format(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: 
 unix_seconds_to_rfc3339(secs: i64): String ->
     {{y, m, d}, {hh, mm, ss}} = unix_seconds_to_datetime(secs),
     rfc3339_format(y, m, d, hh, mm, ss).
+
+/// 解析带时区的 RFC 3339 时间，返回 Unix 秒数。
+rfc3339_to_system_time(text: String): Result<i64, String> -> rfc3339_to_system_time(text, 'second').
+
+/// 返回指定单位的时间戳，支持 second、millisecond、microsecond 和 nanosecond。
+rfc3339_to_system_time(text: String, unit: atom): Result<i64, String> -> std::calendar::parse_rfc3339(text, unit).
+
+/// 以 UTC 格式化指定单位的 Unix 时间戳，小数位数随单位确定。
+system_time_to_rfc3339(ticks: i64, unit: atom): Result<String, String> -> std::calendar::format_rfc3339(ticks, unit).

@@ -1,0 +1,48 @@
+{
+  "struct Stack<T>": {
+    "description": {
+      "zh": "基于动态向量实现的后进先出栈。",
+      "en": "A last-in, first-out stack backed by a growable vector."
+    }
+  },
+  "stack:new/0": {
+    "description": {
+      "zh": "创建一个空栈。",
+      "en": "Create an empty stack."
+    },
+    "example": {
+      "source": "main(): stack::Stack<i64> ->\n    stack:new().\n",
+      "execution": "online"
+    }
+  },
+  "stack:size/1": {
+    "description": {
+      "zh": "返回栈内当前元素个数。",
+      "en": "Count the items currently on the stack."
+    },
+    "example": {
+      "source": "main() -> u64 {\n    empty: stack::Stack<i64> = stack:new();\n    stacked = stack:push(empty, 12);\n    return stack:size(stacked);\n}\n",
+      "execution": "online"
+    }
+  },
+  "stack:push/2": {
+    "description": {
+      "zh": "将元素压入栈顶，返回更新后的栈。",
+      "en": "Place an element on top and return the updated stack."
+    },
+    "example": {
+      "source": "main() -> stack::Stack<i64> {\n    empty: stack::Stack<i64> = stack:new();\n    stacked = stack:push(empty, 12);\n    return stack:push(stacked, 24);\n}\n",
+      "execution": "online"
+    }
+  },
+  "stack:pop/1": {
+    "description": {
+      "zh": "弹出栈顶元素，返回 `{更新后的栈, Option<T>}`。",
+      "en": "Remove the top element and return the updated stack paired with the optional element."
+    },
+    "example": {
+      "source": "main() -> {stack::Stack<i64>, Option<i64>} {\n    empty: stack::Stack<i64> = stack:new();\n    stacked = stack:push(empty, 12);\n    return stack:pop(stacked);\n}\n",
+      "execution": "online"
+    }
+  }
+}

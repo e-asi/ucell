@@ -4,25 +4,25 @@ try {
     # Manual compiler gate. This checks Rust and textual LLVM emission;
     # it does not invoke clang or claim native execution/VM acceptance.
     $packages = @(
-        'ucellc', 'ucellc-lexer', 'ucellc-parser', 'ucellc-hir',
-        'ucellc-effects', 'ucellc-ownership', 'ucellc-project',
-        'ucellc-mir', 'ucellc-llvm', 'ucellc-continuation',
-        'ucellc-async-mir', 'ucellc-async-llvm', 'ucellc-native-async',
-        'ucellc-actor', 'ucellc-compat', 'ucellc-packager'
+        'celc', 'celc-lexer', 'celc-parser', 'celc-hir',
+        'celc-effects', 'celc-ownership', 'celc-project',
+        'celc-mir', 'celc-llvm', 'celc-continuation',
+        'celc-async-mir', 'celc-async-llvm', 'celc-native-async',
+        'celc-actor', 'celc-compat', 'celc-packager'
     )
     $testArgs = @('test', '--locked', '--no-fail-fast')
     foreach ($package in $packages) { $testArgs += @('-p', $package) }
     & cargo @testArgs
     if ($LASTEXITCODE -ne 0) { throw 'Compiler regression tests failed' }
 
-    & cargo build --locked -p ucellc
+    & cargo build --locked -p celc
     if ($LASTEXITCODE -ne 0) { throw 'Compiler build failed' }
 
     # cargo locates the executable even when CARGO_TARGET_DIR is configured.
     $metadataJson = & cargo metadata --locked --no-deps --format-version 1
     if ($LASTEXITCODE -ne 0) { throw 'Cannot locate compiler artifacts' }
     $metadata = $metadataJson | ConvertFrom-Json
-    $compiler = Join-Path $metadata.target_directory 'debug/ucellc.exe'
+    $compiler = Join-Path $metadata.target_directory 'debug/celc.exe'
     $output = Join-Path $metadata.target_directory 'compiler-smoke'
     New-Item -ItemType Directory -Force -Path $output | Out-Null
 

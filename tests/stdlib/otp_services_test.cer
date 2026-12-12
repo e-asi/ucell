@@ -1,0 +1,63 @@
+//! 从程序入口验证状态机、应用依赖及进程内 RPC。
+actor Counter {
+    state { n: u64 = 0 }
+    Add(n: u64): u64 -> state.n += n, state.n.
+}
+
+test_state_transitions(): bool ->
+    machine: gen_statem::Machine<u64,u64> = gen_statem:new(0),
+    machine = gen_statem:postpone(1,machine), machine = gen_statem:postpone(2,machine),
+    {early,machine} = gen_statem:next_event(gen_statem:next_state(0,machine)),
+    machine = gen_statem:next_state(1,machine),
+    machine = gen_statem:next_state(2,gen_statem:postpone(3,machine)),
+    {a,machine} = gen_statem:next_event(machine), {b,machine} = gen_statem:next_event(machine),
+    {c,_} = gen_statem:next_event(machine),
+    worker = spawn(Counter), gen_statem:cast(worker,Counter::Add(2)),
+    response = gen_statem:call(worker,Counter::Add(1),2000),
+    option:is_none(early) andalso (a ?? 0)==1 andalso (b ?? 0)==2 andalso (c ?? 0)==3
+        andalso result:unwrap_or(response,0)==3.
+
+definition(name: String, deps: Vec<String>, good: bool): application::Definition ->
+    application::Definition { app: application:spec(name,"1"), dependencies: deps,
+        launch: fn[good:bool](): Result<bool,String> -> Ok(good) end,
+        shutdown: fn (): Result<bool,String> -> Ok(true) end }.
+
+test_statem_timeout_replacement(): bool ->
+    worker=spawn(Counter),
+    machine:gen_statem::Machine<u64,u64>=gen_statem:new(0),
+    first:u64=gen_statem:timeout_generation(clone(machine)),
+    t1:u64=send_after(2000,worker,Counter::Add(1)),
+    machine=gen_statem:arm_timeout(t1,machine),
+    second:u64=gen_statem:timeout_generation(clone(machine)),
+    t2:u64=send_after(2000,worker,Counter::Add(2)),
+    machine=gen_statem:arm_timeout(t2,machine),
+    changed: gen_statem::Machine<u64,u64> = gen_statem:next_state(1,clone(machine)),
+    not gen_statem:accepts_timeout(first,clone(machine)) andalso gen_statem:accepts_timeout(second,machine)
+        andalso not gen_statem:accepts_timeout(second,changed).
+
+test_application_dependencies(): Result<bool,String> ->
+    _ = application:load(definition("base",vec:new(),true))?,
+    deps: Vec<String> = vec:new(), vec:push(deps,"base"),
+    _ = application:load(definition("bad",clone(deps),false))?,
+    _ = application:load(definition("app",deps,true))?,
+    failed = application:ensure_all_started("bad"),
+    empty = application:which_applications()?,
+    started = application:ensure_all_started("app")?, again = application:ensure_all_started("app")?,
+    blocked = application:stop_application("base"), _ = application:stop_application("app")?,
+    _ = application:stop_application("base")?,
+    Ok(result:is_err(failed) andalso len(empty)==0 andalso io_lib:format("~p",[started]) == "[\"base\", \"app\"]"
+        andalso len(again)==0 andalso result:is_err(blocked)).
+
+test_erpc_local_and_missing_peer(): Result<bool,String> ->
+    exports: Vec<{atom,atom,u64}> = vec:new(), vec:push(exports,{'demo','add',2}),
+    server = erpc:start(exports,vec:new())?,
+    _ = code:load_source("demo","module demo. export [add/2]. add(a: i64, b: i64): i64 -> a+b.")?,
+    args: Vec<Term> = vec:new(), vec:push(args,term:int(4)), vec:push(args,term:int(7)),
+    here = distributed:self_node(),
+    ok = erpc:call(clone(here),'demo','add',clone(args),2000)?,
+    denied = erpc:call(clone(here),'demo','private',clone(args),2000),
+    nodes: Vec<String> = vec:new(), vec:push(nodes,here), vec:push(nodes,"offline@localhost"),
+    replies = erpc:multicall(nodes,'demo','add',args,2000)?,
+    stop(server,erpc::Endpoint),
+    Ok((term:as_int(ok) ?? 0)==11 andalso result:is_err(denied) andalso len(replies)==2
+        andalso result:is_ok(clone(replies[0])) andalso result:is_err(clone(replies[1]))).

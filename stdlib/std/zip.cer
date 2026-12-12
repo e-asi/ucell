@@ -1,5 +1,5 @@
 //! 仿 Erlang `zip` 的内存 ZIP 归档读写模块（Store/Deflate + CRC-32 校验 + 压缩炸弹限额）。
-module std_zip.
+module zip.
 export_all.
 
 /// 将 `{文件名, 内容}` 列表打包为 ZIP 二进制归档，对应 Erlang `zip:create/2`。

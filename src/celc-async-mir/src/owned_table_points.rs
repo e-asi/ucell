@@ -1,0 +1,624 @@
+//! Private call targets used only by managed Actor table and Packet4 lowering.
+use std::collections::HashMap;
+use celc_parser::{self as ast, Expr, Function, Item, Program, Statement};
+
+pub struct TablePoint {
+    name: &'static str,
+    stub: &'static str,
+    pub module: &'static str,
+    pub operation: &'static str,
+    pub arguments: usize,
+    pub output: &'static str,
+}
+
+const POINTS: &[TablePoint] = &[
+    // std::table point operations
+    TablePoint { name: "std::table::new", stub: "__cel_owned_async_table_new", module: "table", operation: "new", arguments: 2, output: "u64" },
+    TablePoint { name: "std::table::new_unbounded", stub: "__cel_owned_async_table_new_unbounded", module: "table", operation: "new_unbounded", arguments: 0, output: "u64" },
+    TablePoint { name: "std::table::whereis", stub: "__cel_owned_async_table_whereis", module: "table", operation: "whereis", arguments: 1, output: "Option<u64>" },
+    TablePoint { name: "std::ordered_set_table::whereis", stub: "__cel_owned_async_ord_whereis", module: "ordered_set_table", operation: "whereis", arguments: 1, output: "Option<u64>" },
+    TablePoint { name: "std::cache_table::whereis", stub: "__cel_owned_async_cache_whereis", module: "cache_table", operation: "whereis", arguments: 1, output: "Option<u64>" },
+    TablePoint { name: "std::bag_table::whereis", stub: "__cel_owned_async_bag_whereis", module: "bag_table", operation: "whereis", arguments: 1, output: "Option<u64>" },
+    TablePoint { name: "std::duplicate_bag_table::whereis", stub: "__cel_owned_async_dbag_whereis", module: "duplicate_bag_table", operation: "whereis", arguments: 1, output: "Option<u64>" },
+    TablePoint { name: "std::zset_table::whereis", stub: "__cel_owned_async_zset_whereis", module: "zset_table", operation: "whereis", arguments: 1, output: "Option<u64>" },
+    TablePoint { name: "std::table::close", stub: "__cel_owned_async_table_close", module: "table", operation: "close", arguments: 1, output: "bool" },
+    TablePoint { name: "std::table::scan", stub: "__cel_owned_async_table_scan", module: "table", operation: "scan", arguments: 3, output: "{u64, Vec<{Binary, Binary}>}" },
+    TablePoint { name: "std::table::get", stub: "__cel_owned_async_table_get", module: "table", operation: "get", arguments: 2, output: "Option<Binary>" },
+    TablePoint { name: "std::table::put", stub: "__cel_owned_async_table_put", module: "table", operation: "put", arguments: 3, output: "bool" },
+    TablePoint { name: "std::table::put_if_absent", stub: "__cel_owned_async_table_put_if_absent", module: "table", operation: "put_if_absent", arguments: 3, output: "bool" },
+    TablePoint { name: "std::table::remove", stub: "__cel_owned_async_table_remove", module: "table", operation: "remove", arguments: 2, output: "bool" },
+    TablePoint { name: "std::table::len", stub: "__cel_owned_async_table_len", module: "table", operation: "len", arguments: 1, output: "u64" },
+    TablePoint { name: "std::table::init_counter", stub: "__cel_owned_async_table_init_counter", module: "table", operation: "init_counter", arguments: 3, output: "bool" },
+    TablePoint { name: "std::table::get_counter", stub: "__cel_owned_async_table_get_counter", module: "table", operation: "get_counter", arguments: 2, output: "Option<i64>" },
+    TablePoint { name: "std::table::update_counter", stub: "__cel_owned_async_table_update_counter", module: "table", operation: "update_counter", arguments: 3, output: "i64" },
+    // std::ordered_set_table point operations
+    TablePoint { name: "std::ordered_set_table::new", stub: "__cel_owned_async_ord_new", module: "ordered_set_table", operation: "new", arguments: 2, output: "u64" },
+    TablePoint { name: "std::ordered_set_table::new_unbounded", stub: "__cel_owned_async_ord_new_unbounded", module: "ordered_set_table", operation: "new_unbounded", arguments: 0, output: "u64" },
+    TablePoint { name: "std::ordered_set_table::close", stub: "__cel_owned_async_ord_close", module: "ordered_set_table", operation: "close", arguments: 1, output: "bool" },
+    TablePoint { name: "std::ordered_set_table::get", stub: "__cel_owned_async_ord_get", module: "ordered_set_table", operation: "get", arguments: 2, output: "Option<Binary>" },
+    TablePoint { name: "std::ordered_set_table::put", stub: "__cel_owned_async_ord_put", module: "ordered_set_table", operation: "put", arguments: 3, output: "bool" },
+    TablePoint { name: "std::ordered_set_table::put_if_absent", stub: "__cel_owned_async_ord_put_if_absent", module: "ordered_set_table", operation: "put_if_absent", arguments: 3, output: "bool" },
+    TablePoint { name: "std::ordered_set_table::remove", stub: "__cel_owned_async_ord_remove", module: "ordered_set_table", operation: "remove", arguments: 2, output: "bool" },
+    TablePoint { name: "std::ordered_set_table::len", stub: "__cel_owned_async_ord_len", module: "ordered_set_table", operation: "len", arguments: 1, output: "u64" },
+    TablePoint { name: "std::ordered_set_table::first", stub: "__cel_owned_async_ord_first", module: "ordered_set_table", operation: "first", arguments: 1, output: "Option<{Binary, Binary}>" },
+    TablePoint { name: "std::ordered_set_table::last", stub: "__cel_owned_async_ord_last", module: "ordered_set_table", operation: "last", arguments: 1, output: "Option<{Binary, Binary}>" },
+    TablePoint { name: "std::ordered_set_table::next", stub: "__cel_owned_async_ord_next", module: "ordered_set_table", operation: "next", arguments: 2, output: "Option<{Binary, Binary}>" },
+    TablePoint { name: "std::ordered_set_table::prev", stub: "__cel_owned_async_ord_prev", module: "ordered_set_table", operation: "prev", arguments: 2, output: "Option<{Binary, Binary}>" },
+    TablePoint { name: "std::ordered_set_table::range", stub: "__cel_owned_async_ord_range", module: "ordered_set_table", operation: "range", arguments: 4, output: "Vec<{Binary, Binary}>" },
+    TablePoint { name: "std::ordered_set_table::prefix", stub: "__cel_owned_async_ord_prefix", module: "ordered_set_table", operation: "prefix", arguments: 3, output: "Vec<{Binary, Binary}>" },
+    TablePoint { name: "std::ordered_set_table::init_counter", stub: "__cel_owned_async_ord_init_counter", module: "ordered_set_table", operation: "init_counter", arguments: 3, output: "bool" },
+    TablePoint { name: "std::ordered_set_table::get_counter", stub: "__cel_owned_async_ord_get_counter", module: "ordered_set_table", operation: "get_counter", arguments: 2, output: "Option<i64>" },
+    TablePoint { name: "std::ordered_set_table::update_counter", stub: "__cel_owned_async_ord_update_counter", module: "ordered_set_table", operation: "update_counter", arguments: 3, output: "i64" },
+    // std::bag_table & std::duplicate_bag_table point operations
+    TablePoint { name: "std::bag_table::new", stub: "__cel_owned_async_bag_new", module: "bag_table", operation: "new", arguments: 2, output: "u64" },
+    TablePoint { name: "std::bag_table::close", stub: "__cel_owned_async_bag_close", module: "bag_table", operation: "close", arguments: 1, output: "bool" },
+    TablePoint { name: "std::duplicate_bag_table::new", stub: "__cel_owned_async_dbag_new", module: "duplicate_bag_table", operation: "new", arguments: 2, output: "u64" },
+    TablePoint { name: "std::duplicate_bag_table::close", stub: "__cel_owned_async_dbag_close", module: "duplicate_bag_table", operation: "close", arguments: 1, output: "bool" },
+    TablePoint { name: "std::bag_table::insert", stub: "__cel_owned_async_bag_insert", module: "bag_table", operation: "insert", arguments: 3, output: "bool" },
+    TablePoint { name: "std::bag_table::contains", stub: "__cel_owned_async_bag_contains", module: "bag_table", operation: "contains", arguments: 3, output: "bool" },
+    TablePoint { name: "std::bag_table::count", stub: "__cel_owned_async_bag_count", module: "bag_table", operation: "count", arguments: 2, output: "u64" },
+    TablePoint { name: "std::bag_table::delete_key", stub: "__cel_owned_async_bag_delete_key", module: "bag_table", operation: "delete_key", arguments: 2, output: "u64" },
+    TablePoint { name: "std::bag_table::delete_object", stub: "__cel_owned_async_bag_delete_object", module: "bag_table", operation: "delete_object", arguments: 3, output: "u64" },
+    TablePoint { name: "std::bag_table::len", stub: "__cel_owned_async_bag_len", module: "bag_table", operation: "len", arguments: 1, output: "u64" },
+    TablePoint { name: "std::bag_table::lookup", stub: "__cel_owned_async_bag_lookup", module: "bag_table", operation: "lookup", arguments: 2, output: "Vec<Binary>" },
+    TablePoint { name: "std::duplicate_bag_table::insert", stub: "__cel_owned_async_dbag_insert", module: "duplicate_bag_table", operation: "insert", arguments: 3, output: "bool" },
+    TablePoint { name: "std::duplicate_bag_table::contains", stub: "__cel_owned_async_dbag_contains", module: "duplicate_bag_table", operation: "contains", arguments: 3, output: "bool" },
+    TablePoint { name: "std::duplicate_bag_table::count", stub: "__cel_owned_async_dbag_count", module: "duplicate_bag_table", operation: "count", arguments: 2, output: "u64" },
+    TablePoint { name: "std::duplicate_bag_table::delete_key", stub: "__cel_owned_async_dbag_delete_key", module: "duplicate_bag_table", operation: "delete_key", arguments: 2, output: "u64" },
+    TablePoint { name: "std::duplicate_bag_table::delete_object", stub: "__cel_owned_async_dbag_delete_object", module: "duplicate_bag_table", operation: "delete_object", arguments: 3, output: "u64" },
+    TablePoint { name: "std::duplicate_bag_table::len", stub: "__cel_owned_async_dbag_len", module: "duplicate_bag_table", operation: "len", arguments: 1, output: "u64" },
+    TablePoint { name: "std::duplicate_bag_table::lookup", stub: "__cel_owned_async_dbag_lookup", module: "duplicate_bag_table", operation: "lookup", arguments: 2, output: "Vec<Binary>" },
+    // std::cache_table point operations
+    TablePoint { name: "std::cache_table::new", stub: "__cel_owned_async_cache_new", module: "cache_table", operation: "new", arguments: 2, output: "u64" },
+    TablePoint { name: "std::cache_table::close", stub: "__cel_owned_async_cache_close", module: "cache_table", operation: "close", arguments: 1, output: "bool" },
+    TablePoint { name: "std::cache_table::get", stub: "__cel_owned_async_cache_get", module: "cache_table", operation: "get", arguments: 2, output: "Option<Binary>" },
+    TablePoint { name: "std::cache_table::put", stub: "__cel_owned_async_cache_put", module: "cache_table", operation: "put", arguments: 3, output: "bool" },
+    TablePoint { name: "std::cache_table::remove", stub: "__cel_owned_async_cache_remove", module: "cache_table", operation: "remove", arguments: 2, output: "bool" },
+    TablePoint { name: "std::cache_table::len", stub: "__cel_owned_async_cache_len", module: "cache_table", operation: "len", arguments: 1, output: "u64" },
+    TablePoint { name: "std::cache_table::put_ex", stub: "__cel_owned_async_cache_put_ex", module: "cache_table", operation: "put_ex", arguments: 4, output: "bool" },
+    TablePoint { name: "std::cache_table::ttl", stub: "__cel_owned_async_cache_ttl", module: "cache_table", operation: "ttl", arguments: 2, output: "Option<u64>" },
+    TablePoint { name: "std::cache_table::touch", stub: "__cel_owned_async_cache_touch", module: "cache_table", operation: "touch", arguments: 2, output: "bool" },
+    // std::zset_table point operations
+    TablePoint { name: "std::zset_table::new", stub: "__cel_owned_async_zset_new", module: "zset_table", operation: "new", arguments: 2, output: "u64" },
+    TablePoint { name: "std::zset_table::close", stub: "__cel_owned_async_zset_close", module: "zset_table", operation: "close", arguments: 1, output: "bool" },
+    TablePoint { name: "std::zset_table::zadd", stub: "__cel_owned_async_zset_zadd", module: "zset_table", operation: "zadd", arguments: 3, output: "bool" },
+    TablePoint { name: "std::zset_table::zincrby", stub: "__cel_owned_async_zset_zincrby", module: "zset_table", operation: "zincrby", arguments: 3, output: "f64" },
+    TablePoint { name: "std::zset_table::zscore", stub: "__cel_owned_async_zset_zscore", module: "zset_table", operation: "zscore", arguments: 2, output: "Option<f64>" },
+    TablePoint { name: "std::zset_table::zrem", stub: "__cel_owned_async_zset_zrem", module: "zset_table", operation: "zrem", arguments: 2, output: "bool" },
+    TablePoint { name: "std::zset_table::len", stub: "__cel_owned_async_zset_len", module: "zset_table", operation: "len", arguments: 1, output: "u64" },
+    TablePoint { name: "std::zset_table::zrank", stub: "__cel_owned_async_zset_zrank", module: "zset_table", operation: "zrank", arguments: 2, output: "Option<u64>" },
+    TablePoint { name: "std::zset_table::zrevrank", stub: "__cel_owned_async_zset_zrevrank", module: "zset_table", operation: "zrevrank", arguments: 2, output: "Option<u64>" },
+    TablePoint { name: "std::zset_table::zrange", stub: "__cel_owned_async_zset_zrange", module: "zset_table", operation: "zrange", arguments: 3, output: "Vec<{Binary, f64}>" },
+    TablePoint { name: "std::zset_table::zrevrange", stub: "__cel_owned_async_zset_zrevrange", module: "zset_table", operation: "zrevrange", arguments: 3, output: "Vec<{Binary, f64}>" },
+    TablePoint { name: "std::zset_table::zrange_by_score", stub: "__cel_owned_async_zset_zrange_by_score", module: "zset_table", operation: "zrange_by_score", arguments: 4, output: "Vec<{Binary, f64}>" },
+    // std::atomic point operations
+    TablePoint { name: "std::atomic::new_u64", stub: "__cel_owned_async_atomic_new_u64", module: "atomic", operation: "new_u64", arguments: 1, output: "u64" },
+    TablePoint { name: "std::atomic::new_i64", stub: "__cel_owned_async_atomic_new_i64", module: "atomic", operation: "new_i64", arguments: 1, output: "u64" },
+    TablePoint { name: "std::atomic::new_bool", stub: "__cel_owned_async_atomic_new_bool", module: "atomic", operation: "new_bool", arguments: 1, output: "u64" },
+    TablePoint { name: "std::atomic::close", stub: "__cel_owned_async_atomic_close", module: "atomic", operation: "close", arguments: 1, output: "bool" },
+    TablePoint { name: "std::atomic::load_u64", stub: "__cel_owned_async_atomic_load_u64", module: "atomic", operation: "load_u64", arguments: 1, output: "u64" },
+    TablePoint { name: "std::atomic::store_u64", stub: "__cel_owned_async_atomic_store_u64", module: "atomic", operation: "store_u64", arguments: 2, output: "bool" },
+    TablePoint { name: "std::atomic::exchange_u64", stub: "__cel_owned_async_atomic_exchange_u64", module: "atomic", operation: "exchange_u64", arguments: 2, output: "u64" },
+    TablePoint { name: "std::atomic::compare_exchange_u64", stub: "__cel_owned_async_atomic_cas_u64", module: "atomic", operation: "compare_exchange_u64", arguments: 3, output: "bool" },
+    TablePoint { name: "std::atomic::fetch_add_u64", stub: "__cel_owned_async_atomic_add_u64", module: "atomic", operation: "fetch_add_u64", arguments: 2, output: "u64" },
+    TablePoint { name: "std::atomic::fetch_sub_u64", stub: "__cel_owned_async_atomic_sub_u64", module: "atomic", operation: "fetch_sub_u64", arguments: 2, output: "u64" },
+    TablePoint { name: "std::atomic::load_i64", stub: "__cel_owned_async_atomic_load_i64", module: "atomic", operation: "load_i64", arguments: 1, output: "i64" },
+    TablePoint { name: "std::atomic::store_i64", stub: "__cel_owned_async_atomic_store_i64", module: "atomic", operation: "store_i64", arguments: 2, output: "bool" },
+    TablePoint { name: "std::atomic::exchange_i64", stub: "__cel_owned_async_atomic_exchange_i64", module: "atomic", operation: "exchange_i64", arguments: 2, output: "i64" },
+    TablePoint { name: "std::atomic::compare_exchange_i64", stub: "__cel_owned_async_atomic_cas_i64", module: "atomic", operation: "compare_exchange_i64", arguments: 3, output: "bool" },
+    TablePoint { name: "std::atomic::fetch_add_i64", stub: "__cel_owned_async_atomic_add_i64", module: "atomic", operation: "fetch_add_i64", arguments: 2, output: "i64" },
+    TablePoint { name: "std::atomic::fetch_sub_i64", stub: "__cel_owned_async_atomic_sub_i64", module: "atomic", operation: "fetch_sub_i64", arguments: 2, output: "i64" },
+    TablePoint { name: "std::atomic::load_bool", stub: "__cel_owned_async_atomic_load_bool", module: "atomic", operation: "load_bool", arguments: 1, output: "bool" },
+    TablePoint { name: "std::atomic::store_bool", stub: "__cel_owned_async_atomic_store_bool", module: "atomic", operation: "store_bool", arguments: 2, output: "bool" },
+    TablePoint { name: "std::atomic::exchange_bool", stub: "__cel_owned_async_atomic_exchange_bool", module: "atomic", operation: "exchange_bool", arguments: 2, output: "bool" },
+    TablePoint { name: "std::atomic::compare_exchange_bool", stub: "__cel_owned_async_atomic_cas_bool", module: "atomic", operation: "compare_exchange_bool", arguments: 3, output: "bool" },
+    // std::process_dict & std::time point operations
+    TablePoint { name: "std::process_dict::get", stub: "__cel_owned_async_process_dict_get", module: "process_dict", operation: "get", arguments: 1, output: "Option<Binary>" },
+    TablePoint { name: "std::process_dict::put", stub: "__cel_owned_async_process_dict_put", module: "process_dict", operation: "put", arguments: 2, output: "Option<Binary>" },
+    TablePoint { name: "std::process_dict::erase", stub: "__cel_owned_async_process_dict_erase", module: "process_dict", operation: "erase", arguments: 1, output: "Option<Binary>" },
+    TablePoint { name: "std::process_dict::entries", stub: "__cel_owned_async_process_dict_entries", module: "process_dict", operation: "entries", arguments: 0, output: "Vec<{Binary, Binary}>" },
+    TablePoint { name: "std::process_dict::erase_all", stub: "__cel_owned_async_process_dict_erase_all", module: "process_dict", operation: "erase_all", arguments: 0, output: "Vec<{Binary, Binary}>" },
+    TablePoint { name: "std::process_dict::size", stub: "__cel_owned_async_process_dict_size", module: "process_dict", operation: "size", arguments: 0, output: "u64" },
+    TablePoint { name: "std::time::monotonic_ns", stub: "__cel_owned_async_monotonic_ns", module: "process_clock", operation: "monotonic_ns", arguments: 0, output: "u64" },
+    TablePoint { name: "std::time::monotonic_us", stub: "__cel_owned_async_monotonic_us", module: "process_clock", operation: "monotonic_us", arguments: 0, output: "u64" },
+    TablePoint { name: "std::time::monotonic_ms", stub: "__cel_owned_async_monotonic_ms", module: "process_clock", operation: "monotonic_ms", arguments: 0, output: "u64" },
+    // std::ets row-oriented table point operations (non-suspending)
+    TablePoint { name: "std::ets::new", stub: "__cel_owned_async_ets_new", module: "ets", operation: "new", arguments: 3, output: "u64" },
+    TablePoint { name: "std::ets::new_set", stub: "__cel_owned_async_ets_new_set", module: "ets", operation: "new_set", arguments: 2, output: "u64" },
+    TablePoint { name: "std::ets::new_ordered_set", stub: "__cel_owned_async_ets_new_ordered_set", module: "ets", operation: "new_ordered_set", arguments: 2, output: "u64" },
+    TablePoint { name: "std::ets::new_bag", stub: "__cel_owned_async_ets_new_bag", module: "ets", operation: "new_bag", arguments: 2, output: "u64" },
+    TablePoint { name: "std::ets::new_duplicate_bag", stub: "__cel_owned_async_ets_new_duplicate_bag", module: "ets", operation: "new_duplicate_bag", arguments: 2, output: "u64" },
+    TablePoint { name: "std::ets::new_tuple_key", stub: "__cel_owned_async_ets_new_tuple_key", module: "ets", operation: "new_tuple_key", arguments: 3, output: "u64" },
+    TablePoint { name: "std::ets::close", stub: "__cel_owned_async_ets_close", module: "ets", operation: "close", arguments: 1, output: "bool" },
+    TablePoint { name: "std::ets::len", stub: "__cel_owned_async_ets_len", module: "ets", operation: "len", arguments: 1, output: "u64" },
+    TablePoint { name: "std::ets::used_bytes", stub: "__cel_owned_async_ets_used_bytes", module: "ets", operation: "used_bytes", arguments: 1, output: "u64" },
+    TablePoint { name: "std::ets::clear", stub: "__cel_owned_async_ets_clear", module: "ets", operation: "clear", arguments: 1, output: "u64" },
+    TablePoint { name: "std::ets::delete_all_objects", stub: "__cel_owned_async_ets_delete_all_objects", module: "ets", operation: "delete_all_objects", arguments: 1, output: "u64" },
+    TablePoint { name: "std::ets::safe_fixtable", stub: "__cel_owned_async_ets_safe_fixtable", module: "ets", operation: "safe_fixtable", arguments: 2, output: "bool" },
+    TablePoint { name: "std::ets::insert", stub: "__cel_owned_async_ets_insert", module: "ets", operation: "insert", arguments: 2, output: "bool" },
+    TablePoint { name: "std::ets::insert_new", stub: "__cel_owned_async_ets_insert_new", module: "ets", operation: "insert_new", arguments: 2, output: "bool" },
+    TablePoint { name: "std::ets::lookup", stub: "__cel_owned_async_ets_lookup", module: "ets", operation: "lookup", arguments: 2, output: "Option<Term>" },
+    TablePoint { name: "std::ets::lookup_versioned", stub: "__cel_owned_async_ets_lookup_versioned", module: "ets", operation: "lookup_versioned", arguments: 2, output: "Option<Term>" },
+    TablePoint { name: "std::ets::lookup_versioned_typed", stub: "__cel_owned_async_ets_lookup_versioned_typed", module: "ets", operation: "lookup_versioned_typed", arguments: 2, output: "Option<{u64, Term}>" },
+    TablePoint { name: "std::ets::lookup_element", stub: "__cel_owned_async_ets_lookup_element", module: "ets", operation: "lookup_element", arguments: 3, output: "Option<Term>" },
+    TablePoint { name: "std::ets::member", stub: "__cel_owned_async_ets_member", module: "ets", operation: "member", arguments: 2, output: "bool" },
+    TablePoint { name: "std::ets::count", stub: "__cel_owned_async_ets_count", module: "ets", operation: "count", arguments: 2, output: "u64" },
+    TablePoint { name: "std::ets::update_element", stub: "__cel_owned_async_ets_update_element", module: "ets", operation: "update_element", arguments: 4, output: "bool" },
+    TablePoint { name: "std::ets::update_counter", stub: "__cel_owned_async_ets_update_counter", module: "ets", operation: "update_counter", arguments: 4, output: "i64" },
+    TablePoint { name: "std::ets::update_counter_capped", stub: "__cel_owned_async_ets_update_counter_capped", module: "ets", operation: "update_counter_capped", arguments: 6, output: "i64" },
+    TablePoint { name: "std::ets::update_counter_default", stub: "__cel_owned_async_ets_update_counter_default", module: "ets", operation: "update_counter_default", arguments: 5, output: "i64" },
+    TablePoint { name: "std::ets::compare_exchange", stub: "__cel_owned_async_ets_compare_exchange", module: "ets", operation: "compare_exchange", arguments: 3, output: "bool" },
+    TablePoint { name: "std::ets::take", stub: "__cel_owned_async_ets_take", module: "ets", operation: "take", arguments: 2, output: "Option<Term>" },
+    TablePoint { name: "std::ets::delete", stub: "__cel_owned_async_ets_delete", module: "ets", operation: "delete", arguments: 2, output: "bool" },
+    TablePoint { name: "std::ets::delete_object", stub: "__cel_owned_async_ets_delete_object", module: "ets", operation: "delete_object", arguments: 2, output: "bool" },
+    TablePoint { name: "std::ets::first", stub: "__cel_owned_async_ets_first", module: "ets", operation: "first", arguments: 1, output: "Option<Term>" },
+    TablePoint { name: "std::ets::last", stub: "__cel_owned_async_ets_last", module: "ets", operation: "last", arguments: 1, output: "Option<Term>" },
+    TablePoint { name: "std::ets::next", stub: "__cel_owned_async_ets_next", module: "ets", operation: "next", arguments: 2, output: "Option<Term>" },
+    TablePoint { name: "std::ets::prev", stub: "__cel_owned_async_ets_prev", module: "ets", operation: "prev", arguments: 2, output: "Option<Term>" },
+    TablePoint { name: "std::ets::range", stub: "__cel_owned_async_ets_range", module: "ets", operation: "range", arguments: 4, output: "Vec<Term>" },
+    TablePoint { name: "std::ets::remove_range", stub: "__cel_owned_async_ets_remove_range", module: "ets", operation: "remove_range", arguments: 3, output: "u64" },
+    TablePoint { name: "std::ets::tab2list", stub: "__cel_owned_async_ets_tab2list", module: "ets", operation: "tab2list", arguments: 1, output: "Vec<Term>" },
+    TablePoint { name: "std::ets::insert_u64_4", stub: "__cel_owned_async_ets_insert_u64_4", module: "ets", operation: "insert_u64_4", arguments: 5, output: "bool" },
+    TablePoint { name: "std::ets::lookup_element_u64", stub: "__cel_owned_async_ets_lookup_element_u64", module: "ets", operation: "lookup_element_u64", arguments: 3, output: "Option<u64>" },
+    TablePoint { name: "std::ets::update_counter_u64", stub: "__cel_owned_async_ets_update_counter_u64", module: "ets", operation: "update_counter_u64", arguments: 4, output: "i64" },
+    TablePoint { name: "std::ets::update_element_u64", stub: "__cel_owned_async_ets_update_element_u64", module: "ets", operation: "update_element_u64", arguments: 4, output: "bool" },
+    TablePoint { name: "std::ets::member_u64", stub: "__cel_owned_async_ets_member_u64", module: "ets", operation: "member_u64", arguments: 2, output: "bool" },
+    TablePoint { name: "std::ets::delete_u64", stub: "__cel_owned_async_ets_delete_u64", module: "ets", operation: "delete_u64", arguments: 2, output: "bool" },
+    TablePoint { name: "std::ets::select_filter", stub: "__cel_owned_async_ets_select_filter", module: "ets", operation: "select_filter", arguments: 3, output: "Vec<Term>" },
+    TablePoint { name: "std::ets::select_filter_page", stub: "__cel_owned_async_ets_select_filter_page", module: "ets", operation: "select_filter_page", arguments: 4, output: "{Vec<Term>, Option<u64>}" },
+    TablePoint { name: "std::ets::select_count_filter", stub: "__cel_owned_async_ets_select_count_filter", module: "ets", operation: "select_count_filter", arguments: 2, output: "u64" },
+    TablePoint { name: "std::ets::select_delete_filter", stub: "__cel_owned_async_ets_select_delete_filter", module: "ets", operation: "select_delete_filter", arguments: 2, output: "u64" },
+    // std::mutex non-blocking point operations (lock_timeout may suspend and stays on async effect path)
+    TablePoint { name: "std::mutex::try_lock", stub: "__cel_owned_async_mutex_try_lock", module: "mutex", operation: "try_lock", arguments: 1, output: "bool" },
+    TablePoint { name: "std::mutex::unlock", stub: "__cel_owned_async_mutex_unlock", module: "mutex", operation: "unlock", arguments: 1, output: "bool" },
+    TablePoint { name: "std::mutex::holder", stub: "__cel_owned_async_mutex_holder", module: "mutex", operation: "holder", arguments: 1, output: "Option<u64>" },
+];
+
+
+const PACKET4_POINTS: [(&str, &str); 5] = [
+    ("std::net::tcp_read_frames", "__cel_owned_async_tcp_read_frames"),
+    ("std::net::tcp_write_frames", "__cel_owned_async_tcp_write_frames"),
+    ("std::net::tcp_read", "__cel_owned_async_tcp_read"),
+    ("std::net::tcp_write", "__cel_owned_async_tcp_write"),
+    ("std::time::sleep_ms", "__cel_owned_async_sleep_ms"),
+];
+
+pub fn table_point(name: &str) -> Option<&'static TablePoint> {
+    static BY_NAME: std::sync::OnceLock<HashMap<&'static str, &'static TablePoint>> =
+        std::sync::OnceLock::new();
+    BY_NAME
+        .get_or_init(|| POINTS.iter().map(|p| (p.name, p)).collect())
+        .get(name)
+        .copied()
+}
+
+pub(super) fn is_table_point(name: &str) -> bool {
+    table_point(name).is_some()
+}
+
+pub fn table_point_callee(name: &str) -> Option<&'static str> {
+    static BY_STUB: std::sync::OnceLock<HashMap<&'static str, &'static str>> =
+        std::sync::OnceLock::new();
+    BY_STUB
+        .get_or_init(|| POINTS.iter().map(|p| (p.stub, p.name)).collect())
+        .get(name)
+        .copied()
+}
+
+pub fn inline_packet4_callee(name: &str) -> Option<&'static str> {
+    PACKET4_POINTS.iter().find(|(_, stub)| *stub == name).map(|(callee, _)| *callee)
+}
+
+fn packet4_index(name: &str) -> Option<usize> {
+    PACKET4_POINTS.iter().position(|(callee, _)| *callee == name)
+}
+
+fn table_point_index(name: &str) -> Option<usize> {
+    POINTS.iter().position(|point| point.name == name)
+}
+
+fn forwarder_index(function: &Function, matcher: fn(&str) -> Option<usize>) -> Option<usize> {
+    if !function.is_async || !function.type_params.is_empty() || function.body.len() != 1 {
+        return None;
+    }
+    let mut expr = match &function.body[0] {
+        Statement::Return(Some(expr)) | Statement::Expr(expr) => expr,
+        _ => return None,
+    };
+    while let Expr::Group(inner) = expr { expr = inner; }
+    if let Expr::Unary { operator, operand } = expr {
+        if operator == "await" {
+            expr = operand;
+            while let Expr::Group(inner) = expr { expr = inner; }
+        }
+    }
+    let Expr::Call { callee, arguments } = expr else { return None };
+    let index = ast::runtime_primitives::direct_callee(callee).and_then(matcher)?;
+    if arguments.len() != function.params.len() { return None; }
+    for (arg, param) in arguments.iter().zip(&function.params) {
+        let mut a = arg;
+        while let Expr::Group(inner) = a { a = inner; }
+        let Expr::Variable(name) = a else { return None };
+        if name != &param.name { return None; }
+    }
+    Some(index)
+}
+
+fn collect_helper_awaits(
+    expr: &Expr,
+    table_forwarders: &HashMap<String, usize>,
+    p4_forwarders: &HashMap<String, usize>,
+    inline_helpers: &std::collections::HashSet<String>,
+    ok: &mut bool,
+    found_point: &mut bool,
+    found_non_close: &mut bool,
+) {
+    if !*ok { return; }
+    if let Expr::Unary { operator, operand } = expr {
+        if operator == "await" {
+            let mut call = operand.as_ref();
+            while let Expr::Group(inner) = call { call = inner; }
+            let Expr::Call { callee, arguments } = call else { *ok = false; return; };
+            let Some(name) = ast::runtime_primitives::direct_callee(callee) else { *ok = false; return; };
+            let table_idx = table_point_index(name).or_else(|| table_forwarders.get(name).copied());
+            let p4_ok = packet4_index(name).is_some() || p4_forwarders.contains_key(name);
+            let helper_ok = inline_helpers.contains(name);
+            if table_idx.is_none() && !p4_ok && !helper_ok {
+                *ok = false;
+                return;
+            }
+            *found_point = true;
+            if p4_ok || helper_ok || table_idx.is_some_and(|i| POINTS[i].operation != "close") {
+                *found_non_close = true;
+            }
+            for arg in arguments {
+                collect_helper_awaits(arg, table_forwarders, p4_forwarders, inline_helpers, ok, found_point, found_non_close);
+            }
+            return;
+        }
+    }
+    ast::ast_walk::visit_children(expr, &mut |child| {
+        collect_helper_awaits(child, table_forwarders, p4_forwarders, inline_helpers, ok, found_point, found_non_close);
+    });
+}
+
+fn body_only_inline_awaits(
+    body: &[Statement],
+    table_forwarders: &HashMap<String, usize>,
+    p4_forwarders: &HashMap<String, usize>,
+    inline_helpers: &std::collections::HashSet<String>,
+) -> (bool, bool) {
+    let mut ok = true;
+    let mut found_point = false;
+    let mut found_non_close = false;
+    ast::ast_walk::visit_block(body, &mut |expr| {
+        collect_helper_awaits(expr, table_forwarders, p4_forwarders, inline_helpers, &mut ok, &mut found_point, &mut found_non_close);
+    });
+    (ok && found_point, found_non_close)
+}
+
+pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
+    let mut table_forwarders = HashMap::<String, usize>::new();
+    let mut p4_forwarders = HashMap::<String, usize>::new();
+    for item in &program.items {
+        if let Item::Function(f) = item {
+            if let Some(idx) = forwarder_index(f, table_point_index) {
+                table_forwarders.insert(f.name.clone(), idx);
+            } else if let Some(idx) = forwarder_index(f, packet4_index) {
+                p4_forwarders.insert(f.name.clone(), idx);
+            }
+        }
+    }
+    // Greatest fixed point of local async helper functions whose awaits are all
+    // table/packet4 points (or other inlineable helpers).
+    let mut inline_helpers = std::collections::HashSet::<String>::new();
+    let mut helper_defs = HashMap::<String, &Function>::new();
+    for item in &program.items {
+        if let Item::Function(f) = item {
+            if f.is_async
+                && f.type_params.is_empty()
+                && !f.body.is_empty()
+                && f.name != source.name
+                && (!f.name.starts_with("__cel_") || f.name.starts_with("__cel_mod_"))
+                && !is_table_point(&f.name)
+                && packet4_index(&f.name).is_none()
+                && !table_forwarders.contains_key(&f.name)
+                && !p4_forwarders.contains_key(&f.name)
+            {
+                inline_helpers.insert(f.name.clone());
+                helper_defs.insert(f.name.clone(), f);
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let snapshot = inline_helpers.clone();
+        for name in snapshot {
+            let f = helper_defs[&name];
+            if !body_only_inline_awaits(&f.body, &table_forwarders, &p4_forwarders, &inline_helpers).0 {
+                inline_helpers.remove(&name);
+                changed = true;
+            }
+        }
+    }
+    // Keep void close-only cleanup helpers (e.g., `defer { await close_all(...); }`)
+    // as explicit async awaits when called directly from `source`, while still
+    // allowing them to be inlined transitively inside larger inlineable helpers.
+    let source_inline_helpers: std::collections::HashSet<String> = inline_helpers
+        .iter()
+        .filter(|name| {
+            let f = helper_defs[name.as_str()];
+            let is_void = f.output.is_none();
+            let (_, has_non_close) =
+                body_only_inline_awaits(&f.body, &table_forwarders, &p4_forwarders, &inline_helpers);
+            !(is_void && !has_non_close && !name.starts_with("__cel_mod_"))
+        })
+        .cloned()
+        .collect();
+
+    let mut used_table = [false; POINTS.len()];
+    let mut used_p4 = [false; PACKET4_POINTS.len()];
+    let mut used_helpers = std::collections::HashSet::<String>::new();
+    let mut source = source.clone();
+    ast::ast_walk::block(&mut source.body, &mut |expr| {
+        expression(expr, &mut used_table, &mut used_p4, &table_forwarders, &p4_forwarders, &source_inline_helpers, &mut used_helpers)
+    });
+
+    // Transitively rewrite any referenced inline helpers and convert them to sync.
+    let mut rewritten_helpers = HashMap::<String, Function>::new();
+    let mut queue: Vec<String> = used_helpers.iter().cloned().collect();
+    while let Some(hname) = queue.pop() {
+        if rewritten_helpers.contains_key(&hname) { continue; }
+        let mut hfunc = helper_defs[&hname].clone();
+        hfunc.is_async = false;
+        let mut child_helpers = std::collections::HashSet::<String>::new();
+        ast::ast_walk::block(&mut hfunc.body, &mut |expr| {
+            expression(expr, &mut used_table, &mut used_p4, &table_forwarders, &p4_forwarders, &inline_helpers, &mut child_helpers)
+        });
+        for ch in child_helpers {
+            if used_helpers.insert(ch.clone()) {
+                queue.push(ch);
+            }
+        }
+        rewritten_helpers.insert(hname, hfunc);
+    }
+
+    if !used_table.iter().any(|u| *u) && !used_p4.iter().any(|u| *u) && rewritten_helpers.is_empty() {
+        return None;
+    }
+
+    let mut program = program.clone();
+    let source_name = source.name.clone();
+    let mut replaced_source = false;
+    for item in &mut program.items {
+        if let Item::Function(f) = item {
+            if f.name == source_name {
+                *f = source.clone();
+                replaced_source = true;
+            } else if let Some(rewritten) = rewritten_helpers.remove(&f.name) {
+                *f = rewritten;
+            }
+        }
+    }
+    if !replaced_source { return None; }
+
+    let mut span_owners = vec![source_name];
+    span_owners.extend(used_helpers.iter().cloned());
+
+    for (point, used) in POINTS.iter().zip(used_table) {
+        let (callee, stub) = (point.name, point.stub);
+        if !used { continue; }
+        let mut signature = program.items.iter().find_map(|item| match item {
+            Item::Function(f) if f.name == callee => Some(f.clone()),
+            _ => None,
+        })?;
+        signature.name = stub.into();
+        signature.is_async = false;
+        for owner in &span_owners {
+            if let Some(spans) = program.spans.get_mut(owner) {
+                for (name, _) in &mut spans.calls {
+                    if name == callee || table_forwarders.get(name.as_str()).is_some_and(|&i| POINTS[i].name == callee) {
+                        *name = stub.into();
+                    }
+                }
+            }
+        }
+        program.items.push(Item::Function(signature));
+    }
+    for (&(callee, stub), used) in PACKET4_POINTS.iter().zip(used_p4) {
+        if !used { continue; }
+        let mut signature = program.items.iter().find_map(|item| match item {
+            Item::Function(f) if f.name == callee => Some(f.clone()),
+            _ => None,
+        })?;
+        signature.name = stub.into();
+        signature.is_async = false;
+        for owner in &span_owners {
+            if let Some(spans) = program.spans.get_mut(owner) {
+                for (name, _) in &mut spans.calls {
+                    if name == callee || p4_forwarders.get(name.as_str()).is_some_and(|&i| PACKET4_POINTS[i].0 == callee) {
+                        *name = stub.into();
+                    }
+                }
+            }
+        }
+        program.items.push(Item::Function(signature));
+    }
+    Some(program)
+}
+
+fn expression(
+    value: &mut Expr,
+    used_table: &mut [bool],
+    used_p4: &mut [bool; PACKET4_POINTS.len()],
+    table_forwarders: &HashMap<String, usize>,
+    p4_forwarders: &HashMap<String, usize>,
+    inline_helpers: &std::collections::HashSet<String>,
+    used_helpers: &mut std::collections::HashSet<String>,
+) {
+    ast::ast_walk::children(value, &mut |child| {
+        expression(child, used_table, used_p4, table_forwarders, p4_forwarders, inline_helpers, used_helpers)
+    });
+    let Expr::Unary { operator, operand } = value else { return };
+    if operator != "await" { return; }
+    let mut call = operand.as_mut();
+    while let Expr::Group(inner) = call { call = inner; }
+    let Expr::Call { callee, arguments } = call else { return };
+    let Some(name) = ast::runtime_primitives::direct_callee(callee) else { return };
+    if let Some(index) = table_point_index(name).or_else(|| table_forwarders.get(name).copied()) {
+        used_table[index] = true;
+        *value = Expr::Call {
+            callee: Box::new(Expr::Variable(POINTS[index].stub.into())),
+            arguments: std::mem::take(arguments),
+        };
+    } else if let Some(index) = packet4_index(name).or_else(|| p4_forwarders.get(name).copied()) {
+        used_p4[index] = true;
+        *value = Expr::Call {
+            callee: Box::new(Expr::Variable(PACKET4_POINTS[index].1.into())),
+            arguments: std::mem::take(arguments),
+        };
+    } else if inline_helpers.contains(name) {
+        used_helpers.insert(name.to_owned());
+        *value = Expr::Call {
+            callee: Box::new(Expr::Variable(name.to_owned())),
+            arguments: std::mem::take(arguments),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owned::{lower_managed_program, lower_program, SegmentExit};
+    use celc_mir::nested::Op;
+
+    #[test]
+    fn managed_point_loops_preserve_the_original_result_and_control_flow() {
+        let source = ast::parse(r#"async fn entry(t:u64, n:u64)->Result<u64,String>{
+            i:u64=0;
+            while i<n {
+                key=<<i:64/big>>;
+                assert((await std::table::put(t,clone(key),clone(key)))?);
+                v=(await std::table::get(t,key))?;
+                case v of Some(bytes)->begin assert(len(bytes)==8); end;
+                    None->begin return Err("missing"); end end;
+                assert((await std::table::remove(t,<<i:64/big>>))?);
+                i+=1;
+            }
+            return Ok(i);
+        }"#).unwrap();
+        let original = lower_program(&source, "entry").unwrap();
+        assert!(original.entry().segments().iter().any(|s| matches!(&s.exit, SegmentExit::Await { callee, .. } if callee == "std::table::get")));
+        let managed = lower_managed_program(&source, "entry").unwrap();
+        let plan = managed.entry();
+        assert_eq!(plan.result(), original.entry().result());
+        assert_eq!(plan.segments().len(), 1);
+        assert_eq!(plan.segments()[0].exit, SegmentExit::Complete);
+        let calls: Vec<_> = plan.segments()[0].function.blocks.iter().flat_map(|b| &b.operations)
+            .filter_map(|op| match op { Op::Call { name, .. } => table_point_callee(name), _ => None }).collect();
+        assert_eq!(calls, ["std::table::put", "std::table::get", "std::table::remove"]);
+        assert_eq!(table_point_callee("__cel_owned_async_table_get_many"), None);
+    }
+
+    #[test]
+    fn named_table_lookup_preserves_point_loop_after_the_await() {
+        let source=ast::parse(r#"async fn entry(a:u64,b:u64)->Result<u64,String>{
+            t=case (await std::table::whereis("bench"))? of Some(h)->h; None->0 end;
+            i:u64=a;
+            while i<b {
+                assert((await std::table::put(t,<<i:64/big>>,<<i:64/big>>))?);
+                i+=1;
+            }
+            return Ok(i-a);
+        }"#).unwrap();
+        let managed=lower_managed_program(&source,"entry").unwrap();
+        let segments=managed.entry().segments();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].exit,SegmentExit::Complete);
+        let calls: Vec<_> = segments[0].function.blocks.iter().flat_map(|b|&b.operations).filter_map(
+            |op| match op { Op::Call{name,..} => table_point_callee(name), _ => None }).collect();
+        assert!(calls.contains(&"std::table::whereis"));
+        assert!(calls.contains(&"std::table::put"));
+        assert!(segments[0].function.blocks.len()>1);
+    }
+
+    #[test]
+    fn deferred_async_cleanup_keeps_atomic_loops_inside_segments() {
+        let source = ast::parse(r#"
+            async fn close_all(handles:Vec<u64>) {
+                i:u64=0;
+                while i<len(handles) { _ = await std::atomic::close(handles[i]); i+=1; }
+            }
+            async fn entry(handles:Vec<u64>)->Result<u64,String> {
+                defer { await close_all(clone(handles)); }
+                i:u64=0;
+                while i<len(handles) {
+                    (await std::atomic::store_u64(handles[i],i+1))?;
+                    i+=1;
+                }
+                sum:u64=0;
+                i=0;
+                while i<len(handles) { sum += (await std::atomic::load_u64(handles[i]))?; i+=1; }
+                return Ok(sum);
+            }
+        "#).unwrap();
+        let typed = crate::builtins::inject(&source).unwrap();
+        let mut source = celc_mir::monomorphize::nominal::prepare(&typed).unwrap();
+        source.items.retain(|item| !matches!(item, Item::Function(f) if crate::builtins::is_builtin(&f.name)));
+        let managed = lower_managed_program(&source, "entry").unwrap();
+        let segments = managed.entry().segments();
+        assert!(!segments.iter().any(|segment| matches!(segment.exit, SegmentExit::Branch { .. })));
+        let points: Vec<_> = segments.iter().flat_map(|segment| &segment.function.blocks)
+            .flat_map(|block| &block.operations).filter_map(|op| match op {
+                Op::Call { name, .. } => table_point_callee(name),
+                _ => None,
+            }).collect();
+        assert_eq!(points, ["std::atomic::store_u64", "std::atomic::load_u64"]);
+        assert!(!segments.iter().flat_map(|segment| &segment.function.blocks)
+            .flat_map(|block| &block.operations).any(|op| matches!(op, Op::VecNew { .. })));
+        assert_eq!(segments.iter().filter(|segment| matches!(&segment.exit,
+            SegmentExit::Await { callee, .. } if callee == "close_all")).count(), 3);
+    }
+
+    #[test]
+    fn managed_points_keep_unrelated_awaits_and_reject_reserved_source_names() {
+        let source = ast::parse("async fn entry(t:u64,k:Binary)->Result<Option<Binary>,String>{closed = await std::net::tcp_close(t); return await std::table::get(t,k);}").unwrap();
+        let managed = lower_managed_program(&source, "entry").unwrap();
+        let waits: Vec<_> = managed.entry().segments().iter().filter_map(|s| match &s.exit {
+            SegmentExit::Await { callee, .. } => Some(callee.as_str()), _ => None,
+        }).collect();
+        assert_eq!(waits, ["std::net::tcp_close"]);
+        let forged = ast::parse("fn __cel_owned_async_table_get()->bool{true} async fn entry()->bool{return __cel_owned_async_table_get();}").unwrap();
+        assert!(lower_managed_program(&forged, "entry").is_err());
+    }
+
+    #[test]
+    fn helper_only_table_point_entry_inlines_into_single_segment() {
+        let source = ast::parse(r#"
+            async fn get_batch(t:u64, a:u64, b:u64)->Result<u64,String>{
+                i:u64=a;
+                while i<b {
+                    v=(await std::table::get(t,<<i:64/big>>))?;
+                    case v of Some(_)->begin end; None->begin return Err("missing"); end end;
+                    i+=1;
+                }
+                return Ok(i-a);
+            }
+            async fn entry(t:u64, a:u64, b:u64)->u64{
+                return case await get_batch(t,a,b) of Ok(n)->n; Err(_)->0 end;
+            }
+        "#).unwrap();
+        let managed = lower_managed_program(&source, "entry").unwrap();
+        let plan = managed.entry();
+        assert_eq!(plan.segments().len(), 1);
+        assert_eq!(plan.segments()[0].exit, SegmentExit::Complete);
+        assert!(plan.helpers().iter().any(|h| h.name == "get_batch"));
+        let helper_calls: Vec<_> = plan.helpers().iter()
+            .flat_map(|h| &h.blocks)
+            .flat_map(|b| &b.operations)
+            .filter_map(|op| match op { Op::Call { name, .. } => table_point_callee(name), _ => None })
+            .collect();
+        assert_eq!(helper_calls, ["std::table::get"]);
+    }
+}

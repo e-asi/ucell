@@ -178,10 +178,10 @@
   },
   "sources": {
     "changedSinceBaseline": [
-      "src/ucell-nested-vm/src/resumable_jit/scalar/batch.rs",
-      "src/ucell-nested-vm/src/resumable_jit/scalar/funded.rs",
-      "src/ucell-nested-vm/src/owned_async_control_tests.rs",
-      "src/ucell-nested-vm/src/resumable_jit/scalar.rs"
+      "src/cel-nested-vm/src/resumable_jit/scalar/batch.rs",
+      "src/cel-nested-vm/src/resumable_jit/scalar/funded.rs",
+      "src/cel-nested-vm/src/owned_async_control_tests.rs",
+      "src/cel-nested-vm/src/resumable_jit/scalar.rs"
     ],
     "binaries": {
       "before": "d0e50dabdeb30193a0c3c3beb640d0293ecf164c2870e307d61a0845422115ff",

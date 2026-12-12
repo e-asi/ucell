@@ -1,0 +1,88 @@
+{
+  "struct Decimal": {
+    "description": {
+      "zh": "精确十进制小数：由 `BigInt` 系数与小数刻度 `scale` 组成。",
+      "en": "An exact decimal number represented by a BigInt coefficient and a decimal scale."
+    }
+  },
+  "decimal:parse/1": {
+    "description": {
+      "zh": "解析十进制小数文本（如 `\"-0.1500\"`）。",
+      "en": "Parse a decimal number written as text, preserving its scale."
+    },
+    "example": {
+      "source": "main(): Result<decimal::Decimal, String> ->\n    decimal:parse(\"19.95\").\n",
+      "execution": "online"
+    }
+  },
+  "decimal:format/1": {
+    "description": {
+      "zh": "将 `Decimal` 格式化为保留末尾零的小数字符串。",
+      "en": "Format the decimal as text with its trailing zeroes."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    decimal:format(decimal:parse(\"19.95\")?).\n",
+      "execution": "online"
+    }
+  },
+  "decimal:add/2": {
+    "description": {
+      "zh": "精确加法，结果保留两者中较大的刻度。",
+      "en": "Add exactly, keeping the larger of the two scales."
+    },
+    "example": {
+      "source": "main(): Result<decimal::Decimal, String> ->\n    Ok(decimal:add(decimal:parse(\"19.95\")?, decimal:parse(\"4.50\")?)).\n",
+      "execution": "online"
+    }
+  },
+  "decimal:subtract/2": {
+    "description": {
+      "zh": "精确减法，结果保留两者中较大的刻度。",
+      "en": "Subtract exactly, keeping the larger of the two scales."
+    },
+    "example": {
+      "source": "main(): Result<decimal::Decimal, String> ->\n    Ok(decimal:subtract(decimal:parse(\"19.95\")?, decimal:parse(\"4.50\")?)).\n",
+      "execution": "online"
+    }
+  },
+  "decimal:multiply/2": {
+    "description": {
+      "zh": "精确乘法，结果刻度为两者刻度之和（超过 4096 返回 `Err`）。",
+      "en": "Multiply exactly. The result scale is the sum of the input scales. A scale above 4,096 returns Err."
+    },
+    "example": {
+      "source": "main(): Result<decimal::Decimal, String> ->\n    decimal:multiply(decimal:parse(\"19.95\")?, decimal:parse(\"3\")?).\n",
+      "execution": "online"
+    }
+  },
+  "decimal:compare/2": {
+    "description": {
+      "zh": "比较两个 `Decimal`，返回 `-1`、`0` 或 `1`。",
+      "en": "Compare the numeric values, returning -1 for less than, 0 for equal, or 1 for greater than."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    Ok(decimal:compare(decimal:parse(\"19.95\")?, decimal:parse(\"4.50\")?)).\n",
+      "execution": "online"
+    }
+  },
+  "decimal:divide/3": {
+    "description": {
+      "zh": "按指定刻度做除法并执行银行家舍入（四舍六入五成双）。",
+      "en": "Divide to the requested scale and round ties to the nearest even digit."
+    },
+    "example": {
+      "source": "main(): Result<decimal::Decimal, String> ->\n    decimal:divide(decimal:parse(\"19.95\")?, decimal:parse(\"2\")?, 2).\n",
+      "execution": "online"
+    }
+  },
+  "decimal:round/2": {
+    "description": {
+      "zh": "按指定小数刻度执行银行家舍入。",
+      "en": "Round to the requested decimal scale using ties-to-even rounding."
+    },
+    "example": {
+      "source": "main(): Result<decimal::Decimal, String> ->\n    decimal:round(decimal:parse(\"2.345\")?, 2).\n",
+      "execution": "online"
+    }
+  }
+}

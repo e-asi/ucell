@@ -1,4 +1,4 @@
-/** Build only the current workspace. Add the measurement hooks in a private source copy. */
+/** Build a private source snapshot with the runtime request timing hooks enabled. */
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -51,33 +51,10 @@ function snapshot(src) {
   manifest.sourceSHA256 = content.digest('hex');
 }
 
-function instrument(src) {
-  // Keep the same three timestamp sites as the dated test. The second report assignment
-  // is the failure path; preserve timestamps there as well.
-  const dir = path.join(src,'src/ucell-nested-vm/src');
-  function edit(file,changes) {
-    const f = path.join(dir,file);
-    let s = fs.readFileSync(f,'utf8').replaceAll('\r\n','\n');
-    for (const [from,to,count=1] of changes) {
-      if (s.split(from).length!==count+1) throw Error('Review benchmark hook in '+f+': '+from);
-      s=s.replaceAll(from,to);
-    }
-    fs.writeFileSync(f,s);
-  }
-  edit('async_actor.rs',[
-    ['pub struct CallReport{pub stats:', 'pub struct CallReport{pub enqueued:Option<Instant>,pub started:Option<Instant>,pub replied:Option<Instant>,pub stats:'],
-    ['  self.queue.push_back(Queued{','  crate::lock(&report).enqueued=Some(Instant::now());\n  self.queue.push_back(Queued{'],
-    ['   self.queued_bytes-=queued.bytes;\n   self.last_stats=', '   crate::lock(&queued.report).started=Some(Instant::now());\n   self.queued_bytes-=queued.bytes;\n   self.last_stats='],
-    ['*crate::lock(&active.report)=CallReport{stats:self.last_stats,output:active.frame.take_output()};','{let mut r=crate::lock(&active.report);r.stats=self.last_stats;r.output=active.frame.take_output();}',2],
-    ['let committed=result.is_ok();let _=active.call.reply.send(result);','let committed=result.is_ok();crate::lock(&active.report).replied=Some(Instant::now());let _=active.call.reply.send(result);']
-  ]);
-  edit('owned_async.rs',[['let mut quantum=budget.min(crate::MAX_SLICE_BUDGET as u32);','let mut quantum=if budget==300_000 {budget} else {budget.min(crate::MAX_SLICE_BUDGET as u32)};']]);
-}
-
 function link(src,name,source,libs,flags=[]) {
   // Cargo supplies exact crate artifacts and native link paths. Compile the harness with
   // native CPU flags, as in the original measurement, leaving workspace crate flags intact.
-  const rows=capture('cargo',['build','--locked','--release','-p','ucell-nested-vm','--message-format=json'],src)
+  const rows=capture('cargo',['build','--locked','--release','-p','cel-nested-vm','--features','actor-profile','--message-format=json'],src)
     .trim().split(/\r?\n/).map(JSON.parse);
   const args=['--edition=2021','-O','-C','lto=thin','-C','codegen-units=1','-C','target-cpu=native',...flags,
     '-L','dependency='+path.join(cache,'release','deps')];
@@ -87,6 +64,9 @@ function link(src,name,source,libs,flags=[]) {
     if(!rlib)throw Error('Missing Cargo artifact '+lib);
     args.push('--extern',lib+'='+rlib);
   }
+  const dependencies = rows.flatMap(r=>r.filenames||[])
+    .filter(file=>/\.(rlib|rmeta|dll|so|dylib)$/.test(file)).map(file=>path.dirname(file));
+  for(const dir of new Set(dependencies))args.push('-L','dependency='+dir);
   for(const lib of new Set(rows.flatMap(r=>r.linked_paths||[])))args.push('-L',lib);
   command('rustc',[...args,path.join(here,source),'-o',bin(name)],src);
   binaries[name]=hash(bin(name));
@@ -94,9 +74,8 @@ function link(src,name,source,libs,flags=[]) {
 
 const src=path.join(out,'source-current');
 snapshot(src);
-link(src,'prepare-current','prepare.rs',['ucell_nested_vm','ucellc_actor','ucellc_parser']);
-instrument(src);
-link(src,'current','server.rs',['ucell_nested_vm','ucellc_mir','ucellc_parser','ucell_code_lifetime','ucell_schema','ucell_runtime'],['--cfg','guest']);
+link(src,'prepare-current','prepare.rs',['cel_nested_vm','celc_actor','celc_parser']);
+link(src,'current','server.rs',['cel_nested_vm','celc_mir','celc_parser','cel_code_lifetime','cel_schema','cel_runtime'],['--cfg','guest']);
 command('rustc',['--edition=2021','-O',path.join(here,'client.rs'),'-o',bin('client')]);
 const tokioTarget=path.join(out,'tokio-target');
 command('cargo',['build','--release','--locked','--target-dir',tokioTarget,'--manifest-path',path.join(here,'tokio/Cargo.toml')]);

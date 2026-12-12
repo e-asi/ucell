@@ -1,0 +1,930 @@
+{
+  "date": "2026-12-05",
+  "timezone": "Asia/Shanghai",
+  "host": "Windows",
+  "cpu_logical_index": 16,
+  "affinity_mask_hex": "0x10000",
+  "items_per_measured_phase": 2000,
+  "measure": "sum of timed CRUD phase durations for a single 2000-item batch",
+  "ucell": {
+    "build_profile": "release",
+    "sha256": "7122b0343f87a64b1ba842ec2810e3a07f15bba1bce4040a511776ee3b9a62ec",
+    "environment": {
+      "CEL_MIR_INLINE": "1",
+      "CEL_BACKEND_OBSERVABILITY": "1",
+      "CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT": "0"
+    },
+    "source_sha256": "aace22f5f77921b3ef333ca22f3603607867313ff3838e121f7db007b6a47391"
+  },
+  "otp": {
+    "release": "29",
+    "erts": "17.0",
+    "schedulers_online": 1,
+    "args": [
+      "+S",
+      "1:1",
+      "+SDcpu",
+      "1:1",
+      "+SDio",
+      "1"
+    ],
+    "source_sha256": "603de73a85518e20c25fb6315485d117df30a0f85f8e7693171ee71e2273cc2e"
+  },
+  "normal": {
+    "warmup_batches_per_process": 4,
+    "trials_per_runtime": 3,
+    "ucell_fuel": 2000000000,
+    "trials": [
+      {
+        "runtime": "otp",
+        "case": "vector",
+        "round": 1,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 72900,
+          "read": 25900,
+          "update": 66100,
+          "traverse": 9300,
+          "delete": 727000
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "vector",
+        "round": 1,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 826400,
+          "read": 120200,
+          "update": 266000,
+          "traverse": 171400,
+          "delete": 1153800
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "vector",
+        "round": 2,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 682800,
+          "read": 111400,
+          "update": 238800,
+          "traverse": 159200,
+          "delete": 794900
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "vector",
+        "round": 2,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 72300,
+          "read": 25900,
+          "update": 66500,
+          "traverse": 9400,
+          "delete": 715900
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "vector",
+        "round": 3,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 125300,
+          "read": 41900,
+          "update": 113200,
+          "traverse": 16100,
+          "delete": 1023300
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "vector",
+        "round": 3,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 597300,
+          "read": 110600,
+          "update": 241800,
+          "traverse": 159400,
+          "delete": 808600
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "list",
+        "round": 1,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 60400,
+          "read": 2321200,
+          "update": 8223100,
+          "traverse": 6100,
+          "delete": 10399300
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "list",
+        "round": 2,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 64300,
+          "read": 2764300,
+          "update": 8743200,
+          "traverse": 6100,
+          "delete": 10226000
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "list",
+        "round": 3,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 71900,
+          "read": 2343700,
+          "update": 8295900,
+          "traverse": 6100,
+          "delete": 10418500
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "map",
+        "round": 1,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 211400,
+          "read": 22000,
+          "update": 303200,
+          "traverse": 84000,
+          "delete": 137700
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "map",
+        "round": 1,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 943700,
+          "read": 417200,
+          "update": 941400,
+          "traverse": 751200,
+          "delete": 785000
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "map",
+        "round": 2,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 978700,
+          "read": 426000,
+          "update": 985800,
+          "traverse": 776800,
+          "delete": 807400
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "map",
+        "round": 2,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 285000,
+          "read": 31700,
+          "update": 402800,
+          "traverse": 108900,
+          "delete": 194500
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "map",
+        "round": 3,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 211500,
+          "read": 22100,
+          "update": 297800,
+          "traverse": 81100,
+          "delete": 141900
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "map",
+        "round": 3,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 951900,
+          "read": 445600,
+          "update": 970900,
+          "traverse": 757000,
+          "delete": 916300
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "set",
+        "round": 1,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 2191900,
+          "read": 1716800,
+          "traverse": 1208300,
+          "delete": 2721400
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "set",
+        "round": 1,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 269200,
+          "read": 45500,
+          "traverse": 18300,
+          "delete": 137300
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "set",
+        "round": 2,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 256900,
+          "read": 44100,
+          "traverse": 18300,
+          "delete": 135600
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "set",
+        "round": 2,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 2196500,
+          "read": 1669000,
+          "traverse": 1221000,
+          "delete": 2719400
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "set",
+        "round": 3,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 2099900,
+          "read": 1692400,
+          "traverse": 1206600,
+          "delete": 2641500
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "set",
+        "round": 3,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 242500,
+          "read": 45100,
+          "traverse": 18100,
+          "delete": 136200
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "ordset",
+        "round": 1,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 43009400,
+          "read": 5914000,
+          "traverse": 2400,
+          "delete": 6600
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "ordset",
+        "round": 2,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 13043500,
+          "read": 5910500,
+          "traverse": 2300,
+          "delete": 6800
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "ordset",
+        "round": 3,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 11052600,
+          "read": 5885000,
+          "traverse": 2300,
+          "delete": 6500
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "queue",
+        "round": 1,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 1681500,
+          "read": 3002200,
+          "traverse": 163900,
+          "delete": 20045700
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "queue",
+        "round": 1,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 26000,
+          "read": 13200,
+          "traverse": 11700,
+          "delete": 96900
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "queue",
+        "round": 2,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 27200,
+          "read": 14600,
+          "traverse": 12400,
+          "delete": 85300
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "queue",
+        "round": 2,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 1772800,
+          "read": 3583300,
+          "traverse": 160500,
+          "delete": 19530000
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "queue",
+        "round": 3,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 1631600,
+          "read": 3145500,
+          "traverse": 164800,
+          "delete": 19450800
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "queue",
+        "round": 3,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 26300,
+          "read": 13300,
+          "traverse": 11600,
+          "delete": 93000
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "stack",
+        "round": 1,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 13300,
+          "delete": 2300
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "stack",
+        "round": 1,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 1229900,
+          "delete": 3368200
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "stack",
+        "round": 2,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 1225800,
+          "delete": 3226700
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "stack",
+        "round": 2,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 13400,
+          "delete": 2300
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "stack",
+        "round": 3,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 13400,
+          "delete": 2300
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "stack",
+        "round": 3,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 1230700,
+          "delete": 3265900
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "ordered_table",
+        "round": 1,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 1992800,
+          "read": 6977700,
+          "update": 1804000,
+          "traverse": 5332000,
+          "delete": 1443900
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "ordered_table",
+        "round": 1,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 348900,
+          "read": 256500,
+          "update": 287200,
+          "traverse": 106000,
+          "delete": 254200
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "ordered_table",
+        "round": 2,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 350100,
+          "read": 258100,
+          "update": 291400,
+          "traverse": 105700,
+          "delete": 252400
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "ordered_table",
+        "round": 2,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 1932300,
+          "read": 7189000,
+          "update": 1738600,
+          "traverse": 5354600,
+          "delete": 1448200
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "ordered_table",
+        "round": 3,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 1921700,
+          "read": 7068300,
+          "update": 1720900,
+          "traverse": 5356300,
+          "delete": 1437600
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "ordered_table",
+        "round": 3,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 349100,
+          "read": 255500,
+          "update": 289000,
+          "traverse": 106900,
+          "delete": 253100
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "atomic",
+        "round": 1,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 26400,
+          "read": 15000,
+          "update": 27000,
+          "traverse": 15000
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "atomic",
+        "round": 1,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 93184100,
+          "read": 95325300,
+          "update": 96421400,
+          "traverse": 198732600
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "atomic",
+        "round": 2,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 94918300,
+          "read": 94880800,
+          "update": 93519200,
+          "traverse": 184406100
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "atomic",
+        "round": 2,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 26100,
+          "read": 14900,
+          "update": 26800,
+          "traverse": 14900
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "atomic",
+        "round": 3,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 26200,
+          "read": 15100,
+          "update": 26700,
+          "traverse": 15100
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "atomic",
+        "round": 3,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 98491800,
+          "read": 100300200,
+          "update": 98000100,
+          "traverse": 194959600
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "process_dict",
+        "round": 1,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 1691500,
+          "read": 4995700,
+          "update": 1951500,
+          "traverse": 3759900,
+          "delete": 1793800
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "process_dict",
+        "round": 1,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 225400,
+          "read": 128900,
+          "update": 320500,
+          "traverse": 94300,
+          "delete": 283700
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "process_dict",
+        "round": 2,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 158800,
+          "read": 89200,
+          "update": 247400,
+          "traverse": 70900,
+          "delete": 203500
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "process_dict",
+        "round": 2,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 1666400,
+          "read": 5026700,
+          "update": 1982900,
+          "traverse": 3804800,
+          "delete": 1674800
+        }
+      },
+      {
+        "runtime": "ucell",
+        "case": "process_dict",
+        "round": 3,
+        "items": 2000,
+        "jit_frames": "resumable",
+        "phase_ns": {
+          "insert": 1675500,
+          "read": 5104600,
+          "update": 1950600,
+          "traverse": 3792400,
+          "delete": 1746300
+        }
+      },
+      {
+        "runtime": "otp",
+        "case": "process_dict",
+        "round": 3,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 158300,
+          "read": 87100,
+          "update": 274300,
+          "traverse": 94000,
+          "delete": 281000
+        }
+      }
+    ],
+    "failures": [
+      {
+        "case": "list",
+        "runtime": "ucell",
+        "round": 1,
+        "error": "UCell rejected run: {\"ok\":false,\"exitCode\":1,\"result\":null,\"stdout\":\"\",\"diagnostics\":[{\"stage\":\"runtime\",\"code\":\"E_FUEL\",\"message\":\"E_FUEL\",\"location\":null}],\"checkedOnly\":false,\"resultType\":\"Result<Vec<__cel_type_4_crud_5_Phase>,String>\",\"stats\":{\"fuelUsed\":1999996209,\"steps\":1999996138,\"maxDepth\":8,\"peakLogicalMemoryBytes\":1493772,\"backend\":\"cranelift-jit\",\"metered\":true,\"jitFrames\":\"resumable\"}}"
+      },
+      {
+        "case": "list",
+        "runtime": "ucell",
+        "round": 2,
+        "error": "UCell rejected run: {\"ok\":false,\"exitCode\":1,\"result\":null,\"stdout\":\"\",\"diagnostics\":[{\"stage\":\"runtime\",\"code\":\"E_FUEL\",\"message\":\"E_FUEL\",\"location\":null}],\"checkedOnly\":false,\"resultType\":\"Result<Vec<__cel_type_4_crud_5_Phase>,String>\",\"stats\":{\"fuelUsed\":1999996209,\"steps\":1999996138,\"maxDepth\":8,\"peakLogicalMemoryBytes\":1493772,\"backend\":\"cranelift-jit\",\"metered\":true,\"jitFrames\":\"resumable\"}}"
+      },
+      {
+        "case": "list",
+        "runtime": "ucell",
+        "round": 3,
+        "error": "UCell rejected run: {\"ok\":false,\"exitCode\":1,\"result\":null,\"stdout\":\"\",\"diagnostics\":[{\"stage\":\"runtime\",\"code\":\"E_FUEL\",\"message\":\"E_FUEL\",\"location\":null}],\"checkedOnly\":false,\"resultType\":\"Result<Vec<__cel_type_4_crud_5_Phase>,String>\",\"stats\":{\"fuelUsed\":1999996209,\"steps\":1999996138,\"maxDepth\":8,\"peakLogicalMemoryBytes\":1493772,\"backend\":\"cranelift-jit\",\"metered\":true,\"jitFrames\":\"resumable\"}}"
+      },
+      {
+        "case": "ordset",
+        "runtime": "ucell",
+        "round": 1,
+        "error": "UCell rejected run: {\"ok\":false,\"exitCode\":1,\"result\":null,\"stdout\":\"\",\"diagnostics\":[{\"stage\":\"runtime\",\"code\":\"E_FUEL\",\"message\":\"E_FUEL\",\"location\":null}],\"checkedOnly\":false,\"resultType\":\"Result<Vec<__cel_type_4_crud_5_Phase>,String>\",\"stats\":{\"fuelUsed\":1999999281,\"steps\":1999999210,\"maxDepth\":5,\"peakLogicalMemoryBytes\":1494558,\"backend\":\"cranelift-jit\",\"metered\":true,\"jitFrames\":\"resumable\"}}"
+      },
+      {
+        "case": "ordset",
+        "runtime": "ucell",
+        "round": 2,
+        "error": "UCell rejected run: {\"ok\":false,\"exitCode\":1,\"result\":null,\"stdout\":\"\",\"diagnostics\":[{\"stage\":\"runtime\",\"code\":\"E_FUEL\",\"message\":\"E_FUEL\",\"location\":null}],\"checkedOnly\":false,\"resultType\":\"Result<Vec<__cel_type_4_crud_5_Phase>,String>\",\"stats\":{\"fuelUsed\":1999999281,\"steps\":1999999210,\"maxDepth\":5,\"peakLogicalMemoryBytes\":1494558,\"backend\":\"cranelift-jit\",\"metered\":true,\"jitFrames\":\"resumable\"}}"
+      },
+      {
+        "case": "ordset",
+        "runtime": "ucell",
+        "round": 3,
+        "error": "UCell rejected run: {\"ok\":false,\"exitCode\":1,\"result\":null,\"stdout\":\"\",\"diagnostics\":[{\"stage\":\"runtime\",\"code\":\"E_FUEL\",\"message\":\"E_FUEL\",\"location\":null}],\"checkedOnly\":false,\"resultType\":\"Result<Vec<__cel_type_4_crud_5_Phase>,String>\",\"stats\":{\"fuelUsed\":1999999281,\"steps\":1999999210,\"maxDepth\":5,\"peakLogicalMemoryBytes\":1494558,\"backend\":\"cranelift-jit\",\"metered\":true,\"jitFrames\":\"resumable\"}}"
+      }
+    ]
+  },
+  "retries": {
+    "notes": "The regular run failed with E_FUEL on UCell list and ordset. Both runtimes were retested for these cases with identical phase code and no warm-up, using one measured batch per runtime.",
+    "warmup_batches_per_process": 0,
+    "trials_per_runtime": 1,
+    "ucell_source_sha256": "d41ce9812196447bd375b543604dbd453c67efe21442b4071b2d3929dbf52994",
+    "otp_source_sha256": "c2f43cb87c926a1c2a4ba9503b72dedd06259947ef14df0aec73ad1f931c0fc7",
+    "list": {
+      "ucell_fuel": 100000000000,
+      "ucell_timeout_ms": 120000,
+      "earlier_retry_fuel": 20000000000,
+      "earlier_retry_default_timeout_ms": 30000,
+      "earlier_retry_result": {
+        "ok": false,
+        "exitCode": 1,
+        "result": null,
+        "stdout": "",
+        "diagnostics": [
+          {
+            "stage": "runtime",
+            "code": "E_DEADLINE",
+            "message": "E_DEADLINE",
+            "location": null
+          }
+        ],
+        "checkedOnly": false,
+        "resultType": "Result<Vec<__cel_type_4_crud_5_Phase>,String>",
+        "stats": {
+          "fuelUsed": 9273250796,
+          "steps": 9273250722,
+          "maxDepth": 8,
+          "peakLogicalMemoryBytes": 1493868,
+          "backend": "cranelift-jit",
+          "metered": true,
+          "jitFrames": "resumable"
+        }
+      }
+    },
+    "ordset": {
+      "ucell_fuel": 20000000000,
+      "ucell_default_timeout_ms": 30000
+    },
+    "trials": [
+      {
+        "case": "list",
+        "runtime": "otp",
+        "round": 1,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 80000,
+          "read": 2331000,
+          "update": 8114900,
+          "traverse": 5200,
+          "delete": 10973600
+        }
+      },
+      {
+        "case": "list",
+        "runtime": "ucell",
+        "round": 1,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 7711100,
+          "read": 18874409800,
+          "update": 27782430600,
+          "traverse": 19845300,
+          "delete": 27759668700
+        },
+        "jit_frames": "resumable",
+        "fuel_used": 35886922473
+      },
+      {
+        "case": "ordset",
+        "runtime": "otp",
+        "round": 1,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 11788100,
+          "read": 5894000,
+          "traverse": 2500,
+          "delete": 8300
+        }
+      },
+      {
+        "case": "ordset",
+        "runtime": "ucell",
+        "round": 1,
+        "items": 2000,
+        "phase_ns": {
+          "insert": 1054842300,
+          "read": 18485500,
+          "traverse": 165100,
+          "delete": 713148800
+        },
+        "jit_frames": "resumable",
+        "fuel_used": 2888265174
+      }
+    ]
+  },
+  "api_notes": {
+    "vector": "Vec versus OTP array",
+    "stack": "std_stack versus OTP list-based stack",
+    "atomic": "2000 separately addressed std_atomic handles versus 2000 indexed slots in one OTP atomics array; construction excluded"
+  },
+  "summary_elapsed_ns": {
+    "vector": {
+      "ucell": 1987100,
+      "otp": 901200,
+      "ucell_to_otp_elapsed_ratio": 2.2049489569462937,
+      "rounds_per_runtime": 3
+    },
+    "map": {
+      "ucell": 3974700,
+      "otp": 758300,
+      "ucell_to_otp_elapsed_ratio": 5.241593037056574,
+      "rounds_per_runtime": 3
+    },
+    "ordered_table": {
+      "ucell": 17550400,
+      "otp": 1253600,
+      "ucell_to_otp_elapsed_ratio": 14,
+      "rounds_per_runtime": 3
+    },
+    "process_dict": {
+      "ucell": 14192400,
+      "otp": 894700,
+      "ucell_to_otp_elapsed_ratio": 15.862747289594278,
+      "rounds_per_runtime": 3
+    },
+    "set": {
+      "ucell": 7805900,
+      "otp": 454900,
+      "ucell_to_otp_elapsed_ratio": 17.159595515497912,
+      "rounds_per_runtime": 3
+    },
+    "ordset": {
+      "ucell": 1786641700,
+      "otp": 17692900,
+      "ucell_to_otp_elapsed_ratio": 100.98071542822262,
+      "rounds_per_runtime": 1
+    },
+    "queue": {
+      "ucell": 24893300,
+      "otp": 144200,
+      "ucell_to_otp_elapsed_ratio": 172.63037447988904,
+      "rounds_per_runtime": 3
+    },
+    "stack": {
+      "ucell": 4496600,
+      "otp": 15700,
+      "ucell_to_otp_elapsed_ratio": 286.4076433121019,
+      "rounds_per_runtime": 3
+    },
+    "atomic": {
+      "ucell": 483663400,
+      "otp": 83100,
+      "ucell_to_otp_elapsed_ratio": 5820.257521058965,
+      "rounds_per_runtime": 3
+    },
+    "list": {
+      "ucell": 74444065500,
+      "otp": 21504700,
+      "ucell_to_otp_elapsed_ratio": 3461.7579180365224,
+      "rounds_per_runtime": 1
+    }
+  }
+}

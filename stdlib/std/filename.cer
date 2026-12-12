@@ -1,14 +1,21 @@
 //! 仿 Erlang `filename` 的纯 `.cer` 路径处理模块（零 I/O，100% 走 Cranelift JIT）。
-module std_filename.
+module filename.
 export_all.
 
+/// 检查字节是否是正斜杠或反斜杠路径分隔符。
 is_sep(byte: u64): bool -> byte == 47 orelse byte == 92.
 
+/// 按传入的长度 n 检查路径字节，判断开头是否为字符、冒号与路径分隔符组成的盘符根前缀。
+is_drive_root_prefix(bytes: Binary, n: u64): bool ->
+    n >= 3 andalso bytes[1] == 58 andalso is_sep(bytes[2]).
+
+/// 去除路径末尾多余的分隔符，保留根路径和盘符根目录的分隔符。
 trim_trailing_seps(path: String): String ->
     bytes = std::text::encode_utf8(clone(path)),
     n = len(bytes),
+    min_len: u64 = if is_drive_root_prefix(clone(bytes), n) -> 3; _ -> 1 end,
     end_pos = n,
-    while end_pos > 1 andalso is_sep(bytes[end_pos - 1]) {
+    while end_pos > min_len andalso is_sep(bytes[end_pos - 1]) {
         end_pos -= 1;
     },
     str:slice(path, 0, end_pos).
@@ -43,6 +50,7 @@ basename(path: String): String ->
     n = len(bytes),
     if n == 0 -> return ""; end,
     if n == 1 andalso is_sep(bytes[0]) -> return ""; end,
+    if n == 3 andalso is_drive_root_prefix(clone(bytes), n) -> return ""; end,
     i = n,
     while i > 0 {
         if is_sep(bytes[i - 1]) -> return str:slice(trimmed, i, n); end
@@ -57,12 +65,10 @@ dirname(path: String): String ->
     n = len(bytes),
     if n == 0 -> return "."; end,
     if n == 1 andalso is_sep(bytes[0]) -> return trimmed; end,
+    if n == 3 andalso is_drive_root_prefix(clone(bytes), n) -> return trimmed; end,
     i = n,
     while i > 0 {
-        if is_sep(bytes[i - 1]) -> begin
-            if i == 1 -> return str:slice(trimmed, 0, 1); end
-            return str:slice(trimmed, 0, i - 1);
-        end end
+        if is_sep(bytes[i - 1]) -> return trim_trailing_seps(str:slice(trimmed, 0, i)); end
         i -= 1;
     },
     ".".
@@ -81,10 +87,13 @@ extension(path: String): String ->
 
 /// 去掉扩展名后的路径，对应 Erlang `filename:rootname/1`。
 rootname(path: String): String ->
+    bytes = std::text::encode_utf8(clone(path)),
+    n = len(bytes),
+    if n == 0 orelse is_sep(bytes[n - 1]) -> return path; end,
     ext = extension(clone(path)),
     ext_len = str:len(ext),
     if ext_len == 0 -> path;
-       _ -> str:slice(clone(path), 0, str:len(path) - ext_len)
+       _ -> str:slice(clone(path), 0, n - ext_len)
     end.
 
 /// 将路径按分隔符拆分为片段列表，对应 Erlang `filename:split/1`。
@@ -119,3 +128,6 @@ pathtype(path: String): String ->
     if n >= 1 andalso is_sep(bytes[0]) -> return "absolute"; end,
     if n >= 3 andalso bytes[1] == 58 andalso is_sep(bytes[2]) -> return "absolute"; end,
     "relative".
+
+/// 将相对路径转换为配置 I/O 根目录下的宿主绝对路径，可用于显示。越出根目录返回 Err。
+absname(path: String): Result<String, String> -> std::fs::absname(path).

@@ -1,0 +1,16 @@
+﻿{"mode":"churn","count":50000,"producers":1}
+{"round":1}
+{"stage":"register","ms":8.377,"process_cpu_s":null,"rss_bytes":21041152,"cpu_cycles":38070090}
+{"stage":"cancel_verify","ms":4.395,"process_cpu_s":null,"rss_bytes":13795328,"cpu_cycles":19866150}
+{"round":2}
+{"stage":"register","ms":5.481,"process_cpu_s":0.015625,"rss_bytes":22188032,"cpu_cycles":24899265}
+{"stage":"cancel_verify","ms":4.872,"process_cpu_s":null,"rss_bytes":14995456,"cpu_cycles":21999060}
+{"round":3}
+{"stage":"register","ms":5.300,"process_cpu_s":null,"rss_bytes":22106112,"cpu_cycles":23927805}
+{"stage":"cancel_verify","ms":4.759,"process_cpu_s":null,"rss_bytes":16113664,"cpu_cycles":21560535}
+{"round":4}
+{"stage":"register","ms":5.483,"process_cpu_s":null,"rss_bytes":22339584,"cpu_cycles":24750810}
+{"stage":"cancel_verify","ms":4.933,"process_cpu_s":null,"rss_bytes":16171008,"cpu_cycles":22314330}
+{"round":5}
+{"stage":"register","ms":5.012,"process_cpu_s":0.031250,"rss_bytes":22245376,"cpu_cycles":22730580}
+{"stage":"cancel_verify","ms":4.417,"process_cpu_s":null,"rss_bytes":16207872,"cpu_cycles":19952325}

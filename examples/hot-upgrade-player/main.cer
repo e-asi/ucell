@@ -1,12 +1,10 @@
-module game;
+module game.
 // Syntax example; Actor codegen/runtime integration is not finished.
 actor Player(id: u64) version 1 {
     state { gold: i64 = 0 }
-    Deposit(amount: i64) -> i64 {
-        state.gold += amount;
-        return state.gold;
-    }
-    GetGold -> i64 {
-        return state.gold;
-    }
+    Deposit(amount: i64): i64 ->
+        state.gold += amount,
+        state.gold.
+    GetGold: i64 ->
+        state.gold.
 }

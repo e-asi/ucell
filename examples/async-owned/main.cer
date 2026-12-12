@@ -1,22 +1,20 @@
 // Process-local Owned async VM profile. Await intents are handled explicitly
 // by the host; these declarations do not automatically perform network I/O.
-enrich(input:String)->String {
-    return str_concat(input, "!");
-}
-append(text:String,tail:String)->String { return str_concat(text,tail); }
+enrich(input:String): String ->
+    str_concat(input, "!").
+append(text:String,tail:String): String -> str_concat(text,tail).
 
-workflow(seed:String)->String {
-    values:Vec<String>=[str_concat(seed, "-") || n <- [1, 2], n > 0];
-    combined:String="";
+workflow(seed:String): String ->
+    values:Vec<String>=[str_concat(seed, "-") || n <- [1, 2], n > 0],
+    combined:String="",
     for item in values {
         str_push(combined, item);
-    }
-    first:String=enrich(combined);
-    count:i64=0;
+    },
+    first:String=enrich(combined),
+    count:i64=0,
     while count < 2 {
         str_push(first, "x");
         count += 1;
-    }
-    second:String=enrich(first);
-    return append(second, seed);
-}
+    },
+    second:String=enrich(first),
+    append(second, seed).

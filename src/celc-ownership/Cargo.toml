@@ -1,0 +1,9 @@
+[package]
+name = "celc-ownership"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+celc-parser = { path = "../celc-parser" }
+celc-hir = { path = "../celc-hir" }

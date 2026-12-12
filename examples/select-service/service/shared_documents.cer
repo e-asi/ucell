@@ -1,18 +1,16 @@
 module service.shared_documents;
-export([Document, DocumentMaker, DocumentHolder]).
+export [Document, DocumentMaker, DocumentHolder].
 import service.shared_values;
 
 struct Document{title:String,revision:u64}
 actor DocumentMaker{
-    Create(title:String)->Result<Fn<Result<Document,String>>,String>{
-        cell=store(Document{title:title,revision:1})?;
-        return Ok(reader(cell));
-    }
+    Create(title:String): Result<Fn<Result<Document,String>>,String> ->
+        cell=store(Document{title:title,revision:1})?,
+        Ok(reader(cell)).
 }
 actor DocumentHolder{
     state{read:Option<Fn<Result<Document,String>>>=None;}
-    Put(read:Fn<Result<Document,String>>)->bool{state.read=Some(read);return true;}
-    Read()->Result<Document,String>{
-        case clone(state.read) of Some(read) -> return read(); None -> return Err("empty"); end
-    }
+    Put(read:Fn<Result<Document,String>>): bool -> state.read=Some(read), true.
+    Read(): Result<Document,String> ->
+        case clone(state.read) of Some(read) -> return read(); None -> return Err("empty"); end.
 }

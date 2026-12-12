@@ -1,0 +1,147 @@
+//! 从公共模块入口验证格式化、集合回调和 Unicode 边界。
+
+test_format_mixed(): bool ->
+    io_lib:format("~s ~~ ~p ~B~n", ["value", {true, 42}, -7]) == "value ~ {true, 42} -7\n"
+    andalso io_lib:format("~~", []) == "~".
+
+test_format_nested(): Result<bool, String> ->
+    xs: list::List<i64> = [7, 9],
+    child: tree::Tree<String> = tree:new(),
+    root = tree:node("v", clone(child), child)?,
+    t = term:put(term:empty_map(), 'id', term:int(42))?,
+    shown = io_lib:format("~p ~p ~p", [xs, t, root]),
+    Ok(shown == "[7, 9] #{'id' => 42} Node({value = \"v\", left = Empty, right = Empty})").
+
+test_fold_order(): bool ->
+    combine = fn (v: i64, acc: i64): i64 -> 10 * acc + v end,
+    xs = lists:seq(1, 3),
+    lists:foldl(clone(combine), 0, clone(xs)) == 123 andalso lists:foldr(combine, 0, xs) == 321.
+
+test_update_missing(): bool ->
+    inc = fn (v: i64): i64 -> v + 1 end,
+    m: Map<i64, i64> = map:new(),
+    m2 = maps:update_with(7, clone(inc), 40, m),
+    maps:get(7, m2, -1) == 40.
+
+test_unicode(): bool ->
+    input = "e\u{301}",
+    string:length(clone(input)) == 3 andalso string:grapheme_length(clone(input)) == 1
+    andalso string:casefold("Straße") == "strasse"
+    andalso binary:to_hex(unicode:characters_to_nfc_binary(input)) == "c3a9".
+
+test_number_suffix(): bool ->
+    case string:to_integer("-42ms") of Ok({n, rest}) -> n == -42 andalso rest == "ms"; Err(_) -> false end.
+
+test_map_snapshot_and_tree(): Result<bool, String> ->
+    tree: gb_trees::Tree<i64, String> = gb_trees:empty(),
+    first = gb_trees:enter(5, "b", tree),
+    second = gb_trees:enter(3, "a", first),
+    third = gb_trees:enter(5, "c", second),
+    smaller = gb_trees:delete(3, clone(third))?,
+    first_key = case gb_trees:next(gb_trees:iterator(third)) of Some({k, _, _}) -> k; None -> -1 end,
+    m: Map<i64, String> = map:new(),
+    map:put(m, 2, "two"),
+    hit = case maps:next(maps:iterator(m)) of Some({_, v, _}) -> v; None -> "" end,
+    Ok(first_key == 3 andalso hit == "two" andalso (gb_trees:lookup(5, smaller) ?? "") == "c").
+
+test_iodata(): Result<bool, String> ->
+    inner = term:push(term:empty_list(), term:int(255))?,
+    items = term:push(term:push(term:empty_list(), term:bin(<<1,2>>))?, inner)?,
+    invalid = term:push(term:empty_list(), term:int(256))?,
+    count = term:iolist_size(clone(items))?,
+    bytes = term:iolist_to_binary(items)?,
+    Ok(count == 3 andalso crypto:hash_equals(bytes, <<1,2,255>>) andalso result:is_err(term:iolist_size(invalid))).
+
+test_hash_stream(): Result<bool, String> ->
+    algs: Vec<String> = vec:new(),
+    vec:push(algs, "sha1"), vec:push(algs, "sha256"), vec:push(algs, "sha384"), vec:push(algs, "sha512"),
+    for alg in algs {
+        h = crypto:hash_update(crypto:hash_init(clone(alg))?, <<1,2>>)?;
+        left = crypto:hash_final(clone(h))?;
+        right = crypto:hash_final(crypto:hash_update(h, <<3>> )?)?;
+        if not crypto:hash_equals(left, crypto:hash(clone(alg), <<1,2>>)?) orelse not crypto:hash_equals(right, crypto:hash(alg, <<1,2,3>>)?) -> return Ok(false); end
+    },
+    Ok(true).
+
+test_uri_and_captures(): Result<bool, String> ->
+    re1 = re:compile("(a)(z)?b")?,
+    groups = re:run("xab", re1, 1)?,
+    url = uri_string:resolve("../x", "https://example.com/a/b/")?,
+    Ok(io_lib:format("~p",[groups]) == "Some([Some({1, 2}), Some({1, 1}), None])" andalso url == "https://example.com/a/x").
+
+test_time_and_binary(): Result<bool, String> ->
+    epoch = calendar:rfc3339_to_system_time("1969-12-31T23:59:59.999Z",'millisecond')?,
+    bytes = binary:encode_unsigned(258,'little')?,
+    {offset, length} = binary:match(<<1,2,3>>, <<2,3>>) ?? {0,0},
+    Ok(epoch == -1 andalso crypto:hash_equals(clone(bytes), <<2,1>>) andalso binary:decode_unsigned(bytes,'little')? == 258
+        andalso offset == 1 andalso length == 2).
+
+test_linked_callbacks(): Result<bool, String> ->
+    linked = list:from_vec(lists:seq(1,3))?,
+    increased = list:map(fn (x:i64): i64 -> x+1 end, linked)?,
+    total = list:foldl(fn (x:i64, acc:i64): i64 -> acc+x end, 0, increased)?,
+    Ok(total == 9).
+
+test_void_callback(): bool ->
+    lists:foreach(fn (n:i64): void -> print_i64(n) end, lists:seq(1,2)),
+    true.
+
+actor ApiProbe {
+    state { n: i64 = 0 }
+    Add(n: i64): i64 -> state.n += n, state.n.
+    ReadConfig(): bool ->
+        case persistent_term:get(<<42>>) of
+            Ok(Some(data)) -> crypto:hash_equals(data, <<6>>);
+            _ -> false
+        end.
+}
+
+test_actor_library_calls(): Result<bool, String> ->
+    worker = spawn(ApiProbe),
+    gen_server:cast(worker, ApiProbe::Add(1)),
+    ref = gen_server:send_request(worker, ApiProbe::Add(2)),
+    reply = gen_server:receive_response(ref, 5000),
+    _ = persistent_term:put(<<42>>, <<6>>)?,
+    visible = call(worker, ApiProbe::ReadConfig()),
+    _ = persistent_term:erase(<<42>>)?,
+    Ok(visible andalso (result:unwrap_or(reply, 0) == 3)).
+
+test_status_and_children(): Result<bool,String> ->
+    id = sys:self_id()?,
+    before = supervisor:which_children(id)?,
+    counts = supervisor:count_children(id)?,
+    {total,active} = counts,
+    status = sys:get_status(id)?,
+    Ok(len(before)==0 andalso total==0 andalso active==0 andalso status != "").
+
+test_ets_patterns(): Result<bool,String> ->
+    t = ets:new_set("u64,u64",0)?,
+    row = term:tuple_push(term:tuple_push(term:empty_tuple(),term:uint(1))?,term:uint(7))?,
+    _ = ets:insert(t,row)?,
+    pat = term:tuple_push(term:tuple_push(term:empty_tuple(),term:atom('_'))?,term:uint(7))?,
+    rows = ets:match_object(t,pat)?,
+    selected = ets:select(t, "*")?,
+    repeated = term:tuple_push(term:tuple_push(term:empty_tuple(),term:atom('$1'))?,term:atom('$1'))?,
+    miss = ets:match_object(t,clone(repeated))?,
+    equal = term:tuple_push(term:tuple_push(term:empty_tuple(),term:uint(3))?,term:uint(3))?,
+    _ = ets:insert(t,equal)?, hit=ets:match_object(t,repeated)?,
+    _ = ets:close(t)?,
+    Ok(len(rows)==1 andalso len(selected)==1 andalso len(miss)==0 andalso len(hit)==1).
+
+test_format_tree_shape_and_depth(): Result<bool,String> ->
+    empty:tree::Tree<i64> = tree:new(),
+    leaf=tree:node(2,clone(empty),clone(empty))?,
+    top=tree:node(1,leaf,empty)?,
+    whole=io_lib:format("~p",[clone(top)]),
+    shallow=io_lib:format("~P",[clone(top),1]),
+    Ok(whole=="Node({value = 1, left = Node({value = 2, left = Empty, right = Empty}), right = Empty})"
+        andalso shallow=="Node(...)" andalso io_lib:format("~P",[top,-1])==whole).
+
+/// 格式化的异构参数允许直接传播错误，成功值保留各自的类型。
+test_format_propagated_arguments(): Result<bool,String> ->
+    text = io_lib:format("~B ~B ~s", [
+        calendar:rfc3339_to_system_time("1969-12-31T23:59:59.999Z",'millisecond')?,
+        binary:decode_unsigned(binary:encode_unsigned(258,'little')?,'little')?,
+        "ok"
+    ]),
+    Ok(text == "-1 258 ok").

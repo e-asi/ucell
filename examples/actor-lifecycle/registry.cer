@@ -1,29 +1,25 @@
 actor Worker {
     state { total:u64=0 }
-    Add(value:u64)->u64 { state.total+=value;return state.total; }
+    Add(value:u64): u64 -> state.total+=value, state.total.
 }
 actor Registry {
     state { workers:Vec<ActorRef<Worker>>=vec_new() }
-    Create(name:String)->bool {
-        worker:ActorRef<Worker>=spawn(Worker);
-        vec_push(state.workers,worker);
-        registered:bool=register(worker,Worker,name);
-        return registered;
-    }
-    Find(name:String)->Option<ActorRef<Worker>> {
-        found:Option<ActorRef<Worker>>=whereis(Worker,name);
-        return found;
-    }
-    Add(index:u64,value:u64)->u64 {
-        worker:ActorRef<Worker>=state.workers[index];
-        total:u64=call(worker,Worker::Add(value));
-        return total;
-    }
-    Remove(index:u64,name:String)->bool {
-        worker:ActorRef<Worker>=state.workers[index];
-        removed:bool=unregister(worker,Worker,name);
-        stop(worker,Worker);
-        vec_remove(state.workers,index);
-        return removed;
-    }
+    Create(name:String): bool ->
+        worker:ActorRef<Worker>=spawn(Worker),
+        vec_push(state.workers,worker),
+        registered:bool=register(worker,Worker,name),
+        registered.
+    Find(name:String): Option<ActorRef<Worker>> ->
+        found:Option<ActorRef<Worker>>=whereis(Worker,name),
+        found.
+    Add(index:u64,value:u64): u64 ->
+        worker:ActorRef<Worker>=state.workers[index],
+        total:u64=call(worker,Worker::Add(value)),
+        total.
+    Remove(index:u64,name:String): bool ->
+        worker:ActorRef<Worker>=state.workers[index],
+        removed:bool=unregister(worker,Worker,name),
+        stop(worker,Worker),
+        vec_remove(state.workers,index),
+        removed.
 }

@@ -1,44 +1,41 @@
 // Development example: dynamic values and automatic native ownership cleanup.
 // This milestone is source-first; runtime debugging is deferred.
-build()->Vec<i64> {
-    values:Vec<i64>=vec_with_capacity(4);
-    i:i64=0;
+build(): Vec<i64> ->
+    values:Vec<i64>=vec_with_capacity(4),
+    i:i64=0,
     while i<20 {
         vec_push(values,i*2);
         i+=1;
-    }
-    vec_insert(values,1,99);
-    values
-}
-long_text()->String {
-    text:String="ucell";
-    i:i64=0;
+    },
+    vec_insert(values,1,99),
+    values.
+long_text(): String ->
+    text:String="cel",
+    i:i64=0,
     while i<8 {
         text=text+text;
         i+=1;
-    }
-    text
-}
-main()->i64 {
-    values=build();
-    independent=vec_clone(values);
-    vec_reserve(values,64);
-    removed=vec_remove(values,1);
-    last:Option<i64>=vec_pop(values);
-    print("removed=");
-    print_i64(removed);
-    print("; last=");
+    },
+    text.
+main(): i64 ->
+    values=build(),
+    independent=vec_clone(values),
+    vec_reserve(values,64),
+    removed=vec_remove(values,1),
+    last:Option<i64>=vec_pop(values),
+    print("removed="),
+    print_i64(removed),
+    print("; last="),
     case last of
         Some(value) -> print_i64(value);
         None -> print("empty")
-    end
-    vec_clear(values);
-    print("; clone length=");
-    print_u64(len(independent));
-    text=long_text();
-    copy=str_clone(text);
-    print("; heap string bytes=");
-    print_u64(len(copy));
-    print("\n");
-    return 0;
-}
+    end,
+    vec_clear(values),
+    print("; clone length="),
+    print_u64(len(independent)),
+    text=long_text(),
+    copy=str_clone(text),
+    print("; heap string bytes="),
+    print_u64(len(copy)),
+    print("\n"),
+    0.

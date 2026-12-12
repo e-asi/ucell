@@ -1,0 +1,22 @@
+{
+  "io_lib:format/2": {
+    "description": {
+      "zh": "依次消费参数。~p 显示结构，~P 额外接受深度，~s 输出文本，~B 输出十进制整数。\n~n 换行，~~ 输出波浪号。参数数量或类型不匹配时报告格式错误。",
+      "en": "Formats arguments into a String using Erlang-style control sequences such as ~B, ~s and ~n."
+    },
+    "example": {
+      "source": "main(): String ->\n    io_lib:format(\"~s has ~B lessons\", [\"Cel\", 11]).\n",
+      "execution": "online"
+    }
+  },
+  "io_lib:format/1": {
+    "description": {
+      "zh": "格式化只有普通文本、~~ 和 ~n 的模板。",
+      "en": "Expands a format string without data arguments (~~ and ~n)."
+    },
+    "example": {
+      "source": "main(): String ->\n    io_lib:format(\"Ready~n\").\n",
+      "execution": "online"
+    }
+  }
+}

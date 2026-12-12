@@ -1,9 +1,9 @@
 # 多文件混合：标量 + tagged 私有原生 ABI
 
 ```sh
-ucellc check-project examples/mixed-project app.main
-ucellc emit-project-llvm examples/mixed-project app.main mixed.ll
-ucellc build-project examples/mixed-project app.main mixed
+celc check-project examples/mixed-project app.main
+celc emit-project-llvm examples/mixed-project app.main mixed.ll
+celc build-project examples/mixed-project app.main mixed
 ```
 
 静态链接器产出一份原生 LLVM 镜像：被导入的标量辅助函数各自返回独立的 `i64`，

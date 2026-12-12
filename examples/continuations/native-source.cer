@@ -1,8 +1,7 @@
-module native_async;
-double(n:i64)->i64 { return n * 2; }
-plus(a:i64,b:i64)->i64 { return a + b; }
-async Work()->i64 {
-    doubled:i64 = await double(21);
-    answer:i64 = await plus(doubled,1);
-    return answer;
-}
+module native_async.
+double(n:i64): i64 -> n * 2.
+plus(a:i64,b:i64): i64 -> a + b.
+async Work(): i64 ->
+    doubled:i64 = await double(21),
+    answer:i64 = await plus(doubled,1),
+    answer.

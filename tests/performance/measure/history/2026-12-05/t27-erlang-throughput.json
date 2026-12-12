@@ -1,0 +1,481 @@
+{
+  "date": "2026-12-05",
+  "timezone": "Asia/Shanghai",
+  "host": "Windows",
+  "cpu_logical_index": 16,
+  "affinity_mask_hex": "0x10000",
+  "measured_rounds_per_runtime": 7,
+  "aggregation": "median of per-round throughput; all rounds included",
+  "ucell": {
+    "build_profile": "release",
+    "binary_sha256": "7122b0343f87a64b1ba842ec2810e3a07f15bba1bce4040a511776ee3b9a62ec",
+    "environment": {
+      "CEL_MIR_INLINE": "1",
+      "CEL_BACKEND_OBSERVABILITY": "1"
+    }
+  },
+  "erlang": {
+    "otp_release": "29",
+    "erts_version": "17.0",
+    "schedulers_online": 1,
+    "arguments": [
+      "+S",
+      "1:1",
+      "+SDcpu",
+      "1:1",
+      "+SDio",
+      "1"
+    ]
+  },
+  "table": {
+    "workload": "the owning process sequentially operates on a single set table; setup and teardown excluded from phase durations",
+    "rows_per_phase": 2000,
+    "key_bytes": 8,
+    "value_bytes": 8,
+    "warmup_iterations_in_each_process": 4,
+    "sources": {
+      "ucell": {
+        "path": "tests/performance/measure/src/crud.cer",
+        "sha256": "aace22f5f77921b3ef333ca22f3603607867313ff3838e121f7db007b6a47391"
+      },
+      "otp": {
+        "path": "tests/performance/measure/erlang/paired_crud.erl",
+        "sha256": "603de73a85518e20c25fb6315485d117df30a0f85f8e7693171ee71e2273cc2e"
+      }
+    },
+    "paths": {
+      "ucell_default": "CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT=0, managed std_table",
+      "ucell_native": "CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT=1, managed std_table",
+      "otp": "ETS set / ets:insert, ets:lookup_element, ets:delete"
+    },
+    "summary_rows_per_second": {
+      "otp": {
+        "insert": {
+          "median": 8936550.491510278,
+          "min": 5437737.9010331705,
+          "max": 9225092.250922509
+        },
+        "read": {
+          "median": 22421524.66367713,
+          "min": 12091898.428053204,
+          "max": 22471910.11235955
+        },
+        "update": {
+          "median": 15772870.662460567,
+          "min": 8861320.336730173,
+          "max": 15885623.510722796
+        },
+        "delete": {
+          "median": 14566642.388929352,
+          "min": 8424599.831508003,
+          "max": 14903129.657228017
+        }
+      },
+      "ucell-default": {
+        "insert": {
+          "median": 1237164.4191513052,
+          "min": 1207073.450419458,
+          "max": 1251329.537633736
+        },
+        "read": {
+          "median": 284592.1794069099,
+          "min": 281131.83677485556,
+          "max": 289293.25657418923
+        },
+        "update": {
+          "median": 1188636.6337810531,
+          "min": 58975.30409141172,
+          "max": 1217581.88238159
+        },
+        "delete": {
+          "median": 1401541.695865452,
+          "min": 1372683.5964310227,
+          "max": 1462415.9110851127
+        }
+      },
+      "ucell-native": {
+        "insert": {
+          "median": 1237011.3805047006,
+          "min": 1210873.6453351092,
+          "max": 1267989.6024852595
+        },
+        "read": {
+          "median": 417118.5450905147,
+          "min": 409752.0999795124,
+          "max": 424538.3145828911
+        },
+        "update": {
+          "median": 1186521.1200759374,
+          "min": 1124985.937675779,
+          "max": 1214329.083181542
+        },
+        "delete": {
+          "median": 1466275.659824047,
+          "min": 1357773.2518669383,
+          "max": 1480823.3377758034
+        }
+      }
+    },
+    "trials": [
+      {
+        "runtime": "otp",
+        "trial": 1,
+        "rows": 2000,
+        "insert_ns": 216800,
+        "read_ns": 89000,
+        "update_ns": 127400,
+        "traverse_ns": 89600,
+        "delete_ns": 137300
+      },
+      {
+        "runtime": "ucell-default",
+        "trial": 1,
+        "rows": 2000,
+        "jit_frames": "resumable",
+        "insert_ns": 1651500,
+        "read_ns": 7012900,
+        "update_ns": 33912500,
+        "traverse_ns": 3570500,
+        "delete_ns": 1367600
+      },
+      {
+        "runtime": "ucell-native",
+        "trial": 1,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1616800,
+        "read_ns": 4867000,
+        "update_ns": 1711300,
+        "traverse_ns": 2635900,
+        "delete_ns": 1364000
+      },
+      {
+        "runtime": "ucell-default",
+        "trial": 2,
+        "rows": 2000,
+        "jit_frames": "resumable",
+        "insert_ns": 1656900,
+        "read_ns": 7015600,
+        "update_ns": 1674900,
+        "traverse_ns": 3564900,
+        "delete_ns": 1451300
+      },
+      {
+        "runtime": "ucell-native",
+        "trial": 2,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1651700,
+        "read_ns": 4806700,
+        "update_ns": 1685600,
+        "traverse_ns": 2788100,
+        "delete_ns": 1393400
+      },
+      {
+        "runtime": "otp",
+        "trial": 2,
+        "rows": 2000,
+        "insert_ns": 218600,
+        "read_ns": 89100,
+        "update_ns": 126000,
+        "traverse_ns": 89600,
+        "delete_ns": 135100
+      },
+      {
+        "runtime": "ucell-native",
+        "trial": 3,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1613600,
+        "read_ns": 4881000,
+        "update_ns": 1647000,
+        "traverse_ns": 2666800,
+        "delete_ns": 1355000
+      },
+      {
+        "runtime": "otp",
+        "trial": 3,
+        "rows": 2000,
+        "insert_ns": 332100,
+        "read_ns": 151000,
+        "update_ns": 204800,
+        "traverse_ns": 143300,
+        "delete_ns": 202100
+      },
+      {
+        "runtime": "ucell-default",
+        "trial": 3,
+        "rows": 2000,
+        "jit_frames": "resumable",
+        "insert_ns": 1607800,
+        "read_ns": 7114100,
+        "update_ns": 1682600,
+        "traverse_ns": 3568800,
+        "delete_ns": 1457000
+      },
+      {
+        "runtime": "otp",
+        "trial": 4,
+        "rows": 2000,
+        "insert_ns": 367800,
+        "read_ns": 165400,
+        "update_ns": 225700,
+        "traverse_ns": 155900,
+        "delete_ns": 237400
+      },
+      {
+        "runtime": "ucell-default",
+        "trial": 4,
+        "rows": 2000,
+        "jit_frames": "resumable",
+        "insert_ns": 1638000,
+        "read_ns": 7094600,
+        "update_ns": 1713900,
+        "traverse_ns": 3641800,
+        "delete_ns": 1427000
+      },
+      {
+        "runtime": "ucell-native",
+        "trial": 4,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1611100,
+        "read_ns": 4794800,
+        "update_ns": 1769500,
+        "traverse_ns": 2631600,
+        "delete_ns": 1435100
+      },
+      {
+        "runtime": "ucell-default",
+        "trial": 5,
+        "rows": 2000,
+        "jit_frames": "resumable",
+        "insert_ns": 1612800,
+        "read_ns": 7027600,
+        "update_ns": 1660100,
+        "traverse_ns": 3512500,
+        "delete_ns": 1370200
+      },
+      {
+        "runtime": "ucell-native",
+        "trial": 5,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1577300,
+        "read_ns": 4736500,
+        "update_ns": 1777800,
+        "traverse_ns": 2671900,
+        "delete_ns": 1356800
+      },
+      {
+        "runtime": "otp",
+        "trial": 5,
+        "rows": 2000,
+        "insert_ns": 218500,
+        "read_ns": 89000,
+        "update_ns": 125900,
+        "traverse_ns": 87900,
+        "delete_ns": 136600
+      },
+      {
+        "runtime": "ucell-native",
+        "trial": 6,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1620100,
+        "read_ns": 4711000,
+        "update_ns": 1665100,
+        "traverse_ns": 2559600,
+        "delete_ns": 1350600
+      },
+      {
+        "runtime": "otp",
+        "trial": 6,
+        "rows": 2000,
+        "insert_ns": 223800,
+        "read_ns": 89300,
+        "update_ns": 126600,
+        "traverse_ns": 87400,
+        "delete_ns": 134200
+      },
+      {
+        "runtime": "ucell-default",
+        "trial": 6,
+        "rows": 2000,
+        "jit_frames": "resumable",
+        "insert_ns": 1616600,
+        "read_ns": 7087700,
+        "update_ns": 1748000,
+        "traverse_ns": 3811400,
+        "delete_ns": 1401500
+      },
+      {
+        "runtime": "otp",
+        "trial": 7,
+        "rows": 2000,
+        "insert_ns": 226800,
+        "read_ns": 89200,
+        "update_ns": 126800,
+        "traverse_ns": 88100,
+        "delete_ns": 151700
+      },
+      {
+        "runtime": "ucell-default",
+        "trial": 7,
+        "rows": 2000,
+        "jit_frames": "resumable",
+        "insert_ns": 1598300,
+        "read_ns": 6913400,
+        "update_ns": 1642600,
+        "traverse_ns": 3638900,
+        "delete_ns": 1442800
+      },
+      {
+        "runtime": "ucell-native",
+        "trial": 7,
+        "rows": 2000,
+        "jit_frames": "native-stack",
+        "insert_ns": 1635900,
+        "read_ns": 4778000,
+        "update_ns": 1671100,
+        "traverse_ns": 2608700,
+        "delete_ns": 1473000
+      }
+    ]
+  },
+  "timers": {
+    "workload": "one producer, register a 60 s timer, cancel it immediately and verify success, no expiry delivery",
+    "pairs_per_round": 2000,
+    "warmup_pairs_in_each_process": 2000,
+    "clocks": {
+      "ucell": "std::time::Instant",
+      "otp": "os:perf_counter(nanosecond)"
+    },
+    "paths": {
+      "ucell": {
+        "api": "cel_timer::TimerService::schedule/cancel, callback",
+        "capacity": 2000,
+        "source_sha256": "11b4e8ef2ebb016a893720dc8fc1d3c7b24ac10906b2bc7a86e2126be2f67763",
+        "binary_sha256": "3ab1bb14f1a3ef14bd0a51c7ffd73f61462c496f3144ede15ddd1bebca8750a7"
+      },
+      "otp": {
+        "api": "erlang:send_after/3 to self, erlang:cancel_timer/1",
+        "source_sha256": "b0033f78c40b4d7bad8917debdc5038e8e9a607e87f7f37db1b6955ec1a44397"
+      }
+    },
+    "scratch_harness": "target/erlang-throughput-20261205",
+    "summary_pairs_per_second": {
+      "otp": {
+        "median": 5980861.244019139,
+        "min": 5003752.814610958,
+        "max": 6013229.104028864
+      },
+      "ucell": {
+        "median": 3805899.1436726926,
+        "min": 3684598.3787767133,
+        "max": 3808073.115003808
+      }
+    },
+    "trials": [
+      {
+        "runtime": "otp",
+        "trial": 1,
+        "pairs": 2000,
+        "elapsed_ns": 334800
+      },
+      {
+        "runtime": "ucell",
+        "trial": 1,
+        "pairs": 2000,
+        "elapsed_ns": 542800
+      },
+      {
+        "runtime": "ucell",
+        "trial": 2,
+        "pairs": 2000,
+        "elapsed_ns": 525400
+      },
+      {
+        "runtime": "otp",
+        "trial": 2,
+        "pairs": 2000,
+        "elapsed_ns": 365000
+      },
+      {
+        "runtime": "otp",
+        "trial": 3,
+        "pairs": 2000,
+        "elapsed_ns": 333300
+      },
+      {
+        "runtime": "ucell",
+        "trial": 3,
+        "pairs": 2000,
+        "elapsed_ns": 525400
+      },
+      {
+        "runtime": "ucell",
+        "trial": 4,
+        "pairs": 2000,
+        "elapsed_ns": 526300
+      },
+      {
+        "runtime": "otp",
+        "trial": 4,
+        "pairs": 2000,
+        "elapsed_ns": 334400
+      },
+      {
+        "runtime": "otp",
+        "trial": 5,
+        "pairs": 2000,
+        "elapsed_ns": 333200
+      },
+      {
+        "runtime": "ucell",
+        "trial": 5,
+        "pairs": 2000,
+        "elapsed_ns": 530100
+      },
+      {
+        "runtime": "ucell",
+        "trial": 6,
+        "pairs": 2000,
+        "elapsed_ns": 525500
+      },
+      {
+        "runtime": "otp",
+        "trial": 6,
+        "pairs": 2000,
+        "elapsed_ns": 332600
+      },
+      {
+        "runtime": "otp",
+        "trial": 7,
+        "pairs": 2000,
+        "elapsed_ns": 399700
+      },
+      {
+        "runtime": "ucell",
+        "trial": 7,
+        "pairs": 2000,
+        "elapsed_ns": 525200
+      }
+    ]
+  },
+  "median_rate_ratio_otp_to_ucell": {
+    "default_table": {
+      "insert": 7.223413762287757,
+      "read": 78.78475336322869,
+      "update": 13.269716088328076,
+      "delete": 10.393299344501091
+    },
+    "native_table": {
+      "insert": 7.224307417336909,
+      "read": 53.753363228699556,
+      "update": 13.293375394321766,
+      "delete": 9.934450109249818
+    },
+    "timer": 1.5714712918660287
+  }
+}

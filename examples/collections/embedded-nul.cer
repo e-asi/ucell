@@ -1,4 +1,3 @@
-main()->i64 {
-    print("A\0B");
-    return 0;
-}
+main(): i64 ->
+    print("A\0B"),
+    0.

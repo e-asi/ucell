@@ -1,0 +1,121 @@
+name: Actor runtime performance smoke
+
+# Dedicated development branch only. Hosted runners are correctness smoke
+# environments, not publication-quality performance measurement machines.
+on:
+  push:
+    branches: [opt/actor-runtime-performance-20261129]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: actor-perf-smoke-${{ github.ref }}
+  # Preserve an already-running validation while the next fix is queued.
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Erlang and native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y erlang-base erlang-dev clang
+          mkdir -p target/actor-perf-smoke target/erl-bench
+          {
+            git rev-parse HEAD
+            rustc -Vv
+            cargo -V
+            clang --version
+            erl -noshell -eval 'io:format("OTP ~s ERTS ~s~n",[erlang:system_info(otp_release),erlang:system_info(version)]),halt().'
+            lscpu
+            free -h
+          } > target/actor-perf-smoke/environment.txt
+      - name: Actor request correctness regression
+        run: |
+          set -o pipefail
+          cargo test --locked -p cel-nested-vm --lib mutual_concurrent_direct_requests_never_deadlock_workers -- --test-threads=1 |& tee target/actor-perf-smoke/mutual-request.log
+          cargo test --locked -p cel-nested-vm --lib direct_cancel_retires_parked_turn_and_queued_call_without_target_lock -- --test-threads=1 |& tee target/actor-perf-smoke/direct-cancel.log
+          cargo test --locked -p cel-nested-vm --lib direct_receive_timeout_wakes_without_reply_or_subsequent_messages -- --test-threads=1 |& tee target/actor-perf-smoke/timeout.log
+          cargo test --locked -p cel-nested-vm --lib lock_free_direct_send_never_blocks_on_busy_target_actor_and_delivers_all_messages -- --test-threads=1 |& tee target/actor-perf-smoke/direct-send.log
+          cargo test --locked -p cel-nested-vm --lib value_builtin_waits_for_slice_credit_and_charges_its_input_once -- --test-threads=1 |& tee target/actor-perf-smoke/shared-credit.log
+          cargo test --locked -p cel-nested-vm --lib cooperative_word_loop_observes_shared_cancellation_while_running -- --test-threads=1 |& tee target/actor-perf-smoke/shared-cancel.log
+          cargo test --locked -p cel-nested-vm --lib aggregate_leaf_reads_unprojected_records_and_replays_wrong_variant -- --test-threads=1 |& tee target/actor-perf-smoke/scalar-differential.log
+          cargo test --locked -p cel-nested-vm --lib scalar_kernel_differential_fuzz_matches_generic_jit -- --test-threads=1 |& tee target/actor-perf-smoke/scalar-fuzz.log
+          cargo test --locked -p cel-nested-vm --lib readonly_container_loops_enter_scalar_kernel_and_skip_redundant_vec_scans -- --test-threads=1 |& tee target/actor-perf-smoke/scalar-views.log
+          cargo test --locked -p cel-net --lib linux_accept::tests:: -- --test-threads=1 |& tee target/actor-perf-smoke/linux-accept.log
+          cargo test --locked -p cel-nested-vm --lib vyukov_mpsc_ -- --test-threads=1 |& tee target/actor-perf-smoke/mpsc.log
+          cargo test --locked -p cel-nested-vm --lib eager_request_ -- --test-threads=1 |& tee target/actor-perf-smoke/eager-request.log
+          cargo test --locked -p cel-nested-vm --lib mailbox_quota_ -- --test-threads=1 |& tee target/actor-perf-smoke/mailbox-quota.log
+          cargo test --locked -p cel-nested-vm --lib detached_send_default_elision_checks_all_execution_limits -- --test-threads=1 |& tee target/actor-perf-smoke/send-limits.log
+          cargo test --locked -p cel-nested-vm --lib coordinated_upgrade_refreshes_new_direct_send_routes -- --test-threads=1 |& tee target/actor-perf-smoke/upgrade-routes.log
+          cargo test --locked -p cel-net --lib native_epoll_full_duplex_read_write_turns_are_bounded_and_pinned -- --test-threads=1 |& tee target/actor-perf-smoke/linux-duplex.log
+      - name: Actor fast path and resource retirement regression
+        run: |
+          set -o pipefail
+          cargo test --locked -p cel-nested-vm --lib owner_index_retirement_preserves_foreign_handles_and_exact_reservations -- --test-threads=1 |& tee target/actor-perf-smoke/owner-index.log
+          cargo test --locked -p cel-nested-vm --lib local_request_payload_transfers_and_restores_without_losing_receiver -- --test-threads=1 |& tee target/actor-perf-smoke/request-payload.log
+          cargo test --locked -p cel-nested-vm --lib handler_lookup_matches_sorted_contract_for_dense_sparse_and_unknown_ids -- --test-threads=1 |& tee target/actor-perf-smoke/handler-index.log
+          cargo test --locked -p cel-nested-vm --lib owner_retirement_returns_each_quota_after_its_own_last_reader -- --test-threads=1 |& tee target/actor-perf-smoke/owner-reclaim.log
+      - name: Compact directory, Worker reuse, lifecycle and native message regressions
+        run: |
+          set -o pipefail
+          cargo test --locked -p cel-mailbox --lib reference_ -- --test-threads=1 |& tee target/actor-perf-smoke/ref-blocks.log
+          cargo test --locked -p cel-net --lib linux_stream::tests:: -- --test-threads=1 |& tee target/actor-perf-smoke/epoll-queue.log
+          cargo test --locked -p cel-nested-vm --lib segmented_actor_directory_ -- --test-threads=1 |& tee target/actor-perf-smoke/compact-directory.log
+          cargo test --locked -p cel-nested-vm --lib worker_register_pool_ -- --test-threads=1 |& tee target/actor-perf-smoke/register-pool.log
+          cargo test --locked -p cel-nested-vm --lib actor_exit_events_ -- --test-threads=1 |& tee target/actor-perf-smoke/exit-events.log
+          cargo test --locked -p cel-nested-vm --lib scalar_hot_state_ -- --test-threads=1 |& tee target/actor-perf-smoke/hot-state.log
+          cargo test --locked -p cel-nested-vm --lib hot_burst_never_reuses_old_code_after_upgrade -- --test-threads=1 |& tee target/actor-perf-smoke/burst-upgrade.log
+          cargo test --locked -p cel-scheduler --lib -- --test-threads=1 |& tee target/actor-perf-smoke/scheduler.log
+      - name: Standard library integration regression
+        run: |
+          set -o pipefail
+          cargo test --locked --no-fail-fast -p cel-eval --test mutex_std --test term_wire -- --test-threads=1 |& tee target/actor-perf-smoke/stdlib-integration.log
+      - name: Verify no regression filter matched zero tests
+        run: |
+          failed=0
+          for log in target/actor-perf-smoke/*.log; do
+            case "$(basename "$log")" in
+              erlc.log) continue ;;
+            esac
+            if ! grep -Eq 'running [1-9][0-9]* test' "$log"; then
+              echo "ERROR: $log matched 0 tests!" >&2
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Performance gate and archive self-test
+        run: |
+          node --test tests/performance/regression-gate.test.cjs tests/performance/compare.test.cjs
+          node tests/performance/handler-jit/analyze.mjs --json > /dev/null
+      - name: Build Release benchmarks
+        run: |
+          cargo build --release --locked -p cel-eval --example p0_p2_bench --example p1_bench --example shell_session_bench --example ets_random_concurrency_bench --example actor_overload_timer_bench --example service_soak_upgrade_observer_bench
+          erlc +recv_opt_info -o target/erl-bench tests/performance/erlang/p0_p2_compare.erl tests/performance/erlang/p1_compare.erl |& tee target/actor-perf-smoke/erlc.log
+      - name: Matched workload smoke (2 workers, no speed threshold)
+        run: |
+          set -o pipefail
+          timeout 180s target/release/examples/p0_p2_bench --workers 2 --pairs 2 --per-pair 2000 --million 5000 | tee target/actor-perf-smoke/cel-p0-p2.jsonl
+          timeout 180s erl -noshell +S 2:2 +P 2000000 -pa target/erl-bench -eval 'p0_p2_compare:main().' -extra --pairs 2 --per-pair 2000 --million 5000 | tee target/actor-perf-smoke/erlang-p0-p2.jsonl
+          timeout 180s target/release/examples/p1_bench --workers 2 | tee target/actor-perf-smoke/cel-p1.jsonl
+          timeout 180s erl -noshell +S 2:2 -pa target/erl-bench -eval 'p1_compare:main().' | tee target/actor-perf-smoke/erlang-p1.jsonl
+          timeout 180s target/release/examples/shell_session_bench --quick | tee target/actor-perf-smoke/shell-session.jsonl
+          timeout 180s target/release/examples/ets_random_concurrency_bench --quick | tee target/actor-perf-smoke/ets-random-concurrency.jsonl
+          timeout 180s target/release/examples/actor_overload_timer_bench --quick | tee target/actor-perf-smoke/actor-overload-timer.jsonl
+          timeout 180s target/release/examples/service_soak_upgrade_observer_bench --quick | tee target/actor-perf-smoke/service-soak-upgrade.jsonl
+      - name: Preserve smoke diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: actor-runtime-perf-smoke
+          path: target/actor-perf-smoke/
+          if-no-files-found: ignore

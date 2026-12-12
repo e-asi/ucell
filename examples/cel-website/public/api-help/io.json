@@ -1,0 +1,184 @@
+{
+  "enum Device": {
+    "description": {
+      "zh": "可写输出设备。文件设备沿用 file:open/2 返回的句柄。",
+      "en": "A standard output, standard error or open file destination."
+    }
+  },
+  "io:write/1": {
+    "description": {
+      "zh": "向标准输出写入字符串（不换行）。",
+      "en": "Writes a String to standard output without a trailing newline."
+    },
+    "example": {
+      "source": "main(): void ->\n    io:write(\"Hello, Cel!\").",
+      "execution": "online"
+    }
+  },
+  "io:println/1": {
+    "description": {
+      "zh": "向标准输出写入字符串并换行。",
+      "en": "Writes a String to standard output followed by a newline."
+    },
+    "example": {
+      "source": "main(): void ->\n    io:println(\"Hello, Cel!\").",
+      "execution": "online"
+    }
+  },
+  "io:write_i64/1": {
+    "description": {
+      "zh": "向标准输出写入 `i64` 整数（不换行）。",
+      "en": "Writes a i64 to standard output without a trailing newline."
+    },
+    "example": {
+      "source": "main(): void ->\n    io:write_i64(6 * 7).",
+      "execution": "online"
+    }
+  },
+  "io:println_i64/1": {
+    "description": {
+      "zh": "向标准输出写入 `i64` 整数并换行。",
+      "en": "Writes a i64 to standard output followed by a newline."
+    },
+    "example": {
+      "source": "main(): void ->\n    io:println_i64(6 * 7).",
+      "execution": "online"
+    }
+  },
+  "io:write_u64/1": {
+    "description": {
+      "zh": "向标准输出写入 `u64` 无符号整数（不换行）。",
+      "en": "Writes a u64 to standard output without a trailing newline."
+    },
+    "example": {
+      "source": "main(): void ->\n    io:write_u64(string:length(\"hello\")).",
+      "execution": "online"
+    }
+  },
+  "io:println_u64/1": {
+    "description": {
+      "zh": "向标准输出写入 `u64` 无符号整数并换行。",
+      "en": "Writes a u64 to standard output followed by a newline."
+    },
+    "example": {
+      "source": "main(): void ->\n    io:println_u64(string:length(\"hello\")).",
+      "execution": "online"
+    }
+  },
+  "io:write_bool/1": {
+    "description": {
+      "zh": "向标准输出写入布尔值（不换行）。",
+      "en": "Writes a bool to standard output without a trailing newline."
+    },
+    "example": {
+      "source": "main(): void ->\n    io:write_bool(3 < 5).",
+      "execution": "online"
+    }
+  },
+  "io:println_bool/1": {
+    "description": {
+      "zh": "向标准输出写入布尔值并换行。",
+      "en": "Writes a bool to standard output followed by a newline."
+    },
+    "example": {
+      "source": "main(): void ->\n    io:println_bool(3 < 5).",
+      "execution": "online"
+    }
+  },
+  "io:format/2": {
+    "description": {
+      "zh": "按格式串将参数写入当前输出，换行使用 `~n`。保留原值时对拥有型参数使用 clone。",
+      "en": "Writes formatted arguments to standard output. Use ~n for a newline."
+    },
+    "example": {
+      "source": "main(): void ->\n    io:format(\"Total: ~B~n\", [6 * 7]).",
+      "execution": "online"
+    }
+  },
+  "io:put_chars/1": {
+    "description": {
+      "zh": "原样写入 UTF-8 文本。",
+      "en": "Writes text to standard output."
+    },
+    "example": {
+      "source": "main(): void ->\n    io:put_chars(\"Hello, Cel!\").",
+      "execution": "online"
+    }
+  },
+  "io:nl/0": {
+    "description": {
+      "zh": "在当前输出写入一个换行符。",
+      "en": "Writes a newline to standard output."
+    },
+    "example": {
+      "source": "main(): void ->\n    io:write(\"first line\"),\n    io:nl(),\n    io:write(\"second line\").",
+      "execution": "online"
+    }
+  },
+  "io:format/1": {
+    "description": {
+      "zh": "写入没有数据参数的格式串。",
+      "en": "Writes a format string, expanding ~~ and ~n without data arguments."
+    },
+    "example": {
+      "source": "main(): void ->\n    io:format(\"Welcome~n\").",
+      "execution": "online"
+    }
+  },
+  "io:get_line/1": {
+    "description": {
+      "zh": "输出提示后读取一行 UTF-8 文本，保留换行符。EOF 返回 Ok(None)。",
+      "en": "Displays a prompt and reads one line. End of input returns None."
+    },
+    "example": {
+      "source": "main(): Result<Option<String>, String> ->\n    io:get_line(\"Name? \").",
+      "execution": "local",
+      "note": {
+        "zh": "将程序保存为 main.cer，用 cel run main.cer 运行后在终端输入一行文字。",
+        "en": "Save as main.cer, run cel run main.cer, and type a line in the terminal."
+      }
+    }
+  },
+  "io:get_chars/2": {
+    "description": {
+      "zh": "最多读取 count 个 Unicode 标量。文件结束前的短读保留实际文本。",
+      "en": "Displays a prompt and reads up to the requested character count."
+    },
+    "example": {
+      "source": "main(): Result<Option<String>, String> ->\n    io:get_chars(\"Initials? \", 2).",
+      "execution": "local",
+      "note": {
+        "zh": "将程序保存为 main.cer，用 cel run main.cer 运行后在终端输入一行文字。",
+        "en": "Save as main.cer, run cel run main.cer, and type a line in the terminal."
+      }
+    }
+  },
+  "io:put_chars/2": {
+    "description": {
+      "zh": "向指定设备写文本。文件和标准错误的写入失败以 Err 返回。",
+      "en": "Writes text to the given output device."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    io:put_chars(io::Device::Stdout, \"Hello, Cel!\").",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "io:format/3": {
+    "description": {
+      "zh": "将格式化结果写入指定设备，多个参数可以具有不同类型。",
+      "en": "Formats arguments and writes the result to the supplied output device."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    io:format(io::Device::Stdout, \"Total: ~B~n\", [6 * 7]).",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  }
+}

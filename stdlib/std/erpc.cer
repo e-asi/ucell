@@ -1,0 +1,95 @@
+//! serve-node 可将 erpc::Endpoint 以 cel.erpc 名导出，仅公开 Invoke，并用启动参数列出 module:function/arity。
+//! 对已注册的 Cel 节点调用公开函数。服务端启动时明确指定模块、函数、元数和允许解码的 atom。
+module erpc.
+import term;
+export [Endpoint, start/2, call/5, call_bytes/5, multicall/5].
+
+/// 只执行已配置的模块函数，入参和回复使用 UCT 编码。
+actor Endpoint {
+    state { exports: Vec<{atom,atom,u64}> = vec:new(), atoms: Vec<atom> = vec:new(), ready: bool = false }
+
+    Init(exports: Vec<{atom,atom,u64}>, atoms: Vec<atom>): bool ->
+        if state.ready -> return false; end,
+        state.exports = exports, state.atoms = atoms,
+        state.ready = register(self(Endpoint), Endpoint, "cel.erpc"),
+        state.ready.
+
+    Invoke(mod_name: atom, fun_name: atom, args: Vec<Binary>): Result<Binary,String> ->
+        allowed = false,
+        for entry in clone(state.exports) {
+            {m,f,n} = entry;
+            if m == mod_name andalso f == fun_name andalso n == len(args) -> allowed = true end
+        },
+        mod_text = binary:to_utf8(term:atom_to_binary(mod_name))?,
+        if not state.ready ->
+            // serve-node 的只读启动参数由本地部署者提供，格式为 module:function/arity。
+            fun_text = binary:to_utf8(term:atom_to_binary(fun_name))?,
+            key = io_lib:format("~s:~s/~B",[clone(mod_text),fun_text,len(args)]),
+            allowed = lists:member(key,std::env::args())
+        end,
+        if not allowed -> return Err("function is not exported by this RPC endpoint"); end,
+        values: Vec<Term> = vec:new(),
+        for arg in args { vec:push(values, term:binary_to_term_with_atoms(arg,clone(state.atoms))?); },
+        if not code:is_loaded(clone(mod_text))? -> _ = code:ensure_loaded(mod_text)? end,
+        result = code:apply(mod_name,fun_name,values)?,
+        term:term_to_binary(result).
+}
+
+/// 在本节点注册 RPC 服务。已有同名服务时返回 Err，保留原服务的配置。
+start(exports: Vec<{atom,atom,u64}>, allowed_atoms: Vec<atom>): Result<ActorRef<Endpoint>,String> ->
+    endpoint = spawn(Endpoint),
+    ready = call(endpoint, Endpoint::Init(exports,allowed_atoms)),
+    if ready -> Ok(endpoint); _ -> stop(endpoint,Endpoint), Err("RPC endpoint already registered") end.
+
+encode(args: Vec<Term>): Result<Vec<Binary>,String> ->
+    values: Vec<Binary> = vec:new(),
+    for arg in args { vec:push(values,term:term_to_binary(arg)?); }, Ok(values).
+
+/// 在已连接节点调用允许的函数。返回传输错误、远端错误或超时，超时后取消本地等待。
+/// 返回的自定义 atom 需要使用原始字节入口 call_bytes/5 后显式解码。
+call(node: String, mod_name: atom, fun_name: atom, args: Vec<Term>, timeout_ms: u64): Result<Term,String> ->
+    bytes = call_bytes(node,mod_name,fun_name,encode(args)?,timeout_ms)?,
+    term:binary_to_term(bytes).
+
+/// 在并行投递后按节点输入顺序收集回复，所有节点共享同一等待期限。
+multicall(nodes: Vec<String>, mod_name: atom, fun_name: atom, args: Vec<Term>, timeout_ms: u64): Result<Vec<Result<Term,String>>,String> ->
+    encoded = encode(args)?,
+    refs: Vec<Result<Ref,String>> = vec:new(),
+    start = time:monotonic_ms(),
+    for name in nodes {
+        attempt = dispatch(name,mod_name,fun_name,clone(encoded));
+        vec:push(refs,attempt);
+    },
+    replies: Vec<Result<Term,String>> = vec:new(),
+    for pending in refs {
+        answer = collect(pending,start,timeout_ms);
+        vec:push(replies,answer);
+    },
+    Ok(replies).
+
+/// 透传 UCT 编码的参数与返回值，调用方可用自己的 atom 白名单解码。
+call_bytes(node: String, mod_name: atom, fun_name: atom, args: Vec<Binary>, timeout_ms: u64): Result<Binary,String> ->
+    ref = dispatch(node,mod_name,fun_name,args)?, wait(ref,timeout_ms).
+
+dispatch(node: String, m: atom, f: atom, args: Vec<Binary>): Result<Ref,String> ->
+    if node == distributed:self_node() ->
+        case whereis(Endpoint,"cel.erpc") of
+            Some(local) -> return try_request(local,Endpoint::Invoke(m,f,args));
+            None -> return Err("RPC endpoint is not registered");
+        end
+    end,
+    if not distributed:is_connected(clone(node)) -> return Err("RPC node is not connected"); end,
+    endpoint = remote(Endpoint,node,"cel.erpc")?,
+    Ok(remote_request(endpoint, Endpoint::Invoke(m,f,args))).
+
+wait(ref: Ref, timeout_ms: u64): Result<Binary,String> ->
+    case receive(ref,Endpoint::Invoke,timeout_ms) of
+        Ok(Some(result)) -> result;
+        Ok(None) -> cancel_request(ref), Err("RPC timeout");
+        Err(message) -> Err(message)
+    end.
+
+collect(pending: Result<Ref,String>, started: u64, timeout_ms: u64): Result<Term,String> ->
+    ref = pending?, elapsed = time:monotonic_ms() - started,
+    left: u64 = 0, if elapsed < timeout_ms -> left = timeout_ms - elapsed end,
+    raw = wait(ref,left)?, term:binary_to_term(raw).

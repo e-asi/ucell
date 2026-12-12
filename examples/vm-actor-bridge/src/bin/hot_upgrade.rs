@@ -3,32 +3,21 @@
 //! This demo does not certify signed native libraries or distributed CAS.
 use std::sync::Arc;
 use std::time::{Duration,Instant};
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::actor::ActorPlan;
-use ucell_nested_vm::vm_actor_cooperative::CooperativeVmActor;
-use ucell_runtime::Vm;
-use ucell_schema::Value as WireValue;
-use ucellc_mir::sum_layout::Value;
-use ucellc_parser::parse;
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::actor::ActorPlan;
+use cel_nested_vm::vm_actor_cooperative::CooperativeVmActor;
+use cel_runtime::Vm;
+use cel_schema::Value as WireValue;
+use celc_mir::sum_layout::Value;
+use celc_parser::parse;
 
 fn main(){
     let previous=parse(include_str!("../../program.cer"))
         .expect("Counter v1 .cer source");
     let old=Arc::new(ActorPlan::compile(&previous,"Counter",1)
         .expect("v1 typed MIR"));
-    let updated=parse(r#"
-        actor Counter {
-            state {
-                count:u64=0
-                previous:u64=99
-            }
-            on Put(next:u64)->u64 {
-                state.previous=state.count;
-                state.count=next;
-                return state.previous;
-            }
-        }
-    "#).expect("Counter v2 .cer source");
+    let updated=parse(include_str!("../../program-v2.cer"))
+        .expect("Counter v2 .cer source");
     let next=Arc::new(ActorPlan::compile(&updated,"Counter",2)
         .expect("v2 typed MIR"));
     let mut vm=Vm::new(2,1).expect("VM runtime");

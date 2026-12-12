@@ -6,9 +6,9 @@ use std::net::{TcpListener,TcpStream};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use ucell_code_lifetime::{CodeImage,CodeRegistry};
-use ucell_schema::{Field,Kind,Schema,Value};
-use ucell_upgrade::VersionedCell;
+use cel_code_lifetime::{CodeImage,CodeRegistry};
+use cel_schema::{Field,Kind,Schema,Value};
+use cel_upgrade::VersionedCell;
 
 fn schema(version:u32)->Schema{
  let mut fields=vec![Field{id:1,name:"gold".into(),kind:Kind::I64,default:None}];
@@ -20,18 +20,18 @@ fn schema(version:u32)->Schema{
 fn response(cell:&VersionedCell,command:&str)->String{
  let tokens:Vec<&str>=command.split_whitespace().collect();
  let result=cell.dispatch(|value|{
-  let Value::Record(fields)=value else{return Err(ucell_upgrade::UpgradeError::MigrationRejected);};
+  let Value::Record(fields)=value else{return Err(cel_upgrade::UpgradeError::MigrationRejected);};
   match tokens.as_slice(){
    ["DEPOSIT",amount]=>{
-    let amount=amount.parse::<i64>().map_err(|_|ucell_upgrade::UpgradeError::MigrationRejected)?;
-    if amount<0{return Err(ucell_upgrade::UpgradeError::MigrationRejected);}
-    let Some(Value::I64(gold))=fields.get_mut(&1) else{return Err(ucell_upgrade::UpgradeError::MigrationRejected);};
-    *gold=gold.checked_add(amount).ok_or(ucell_upgrade::UpgradeError::MigrationRejected)?;
+    let amount=amount.parse::<i64>().map_err(|_|cel_upgrade::UpgradeError::MigrationRejected)?;
+    if amount<0{return Err(cel_upgrade::UpgradeError::MigrationRejected);}
+    let Some(Value::I64(gold))=fields.get_mut(&1) else{return Err(cel_upgrade::UpgradeError::MigrationRejected);};
+    *gold=gold.checked_add(amount).ok_or(cel_upgrade::UpgradeError::MigrationRejected)?;
     Ok(gold.to_string())
    }
    ["GOLD"]=>Ok(format!("{:?}",fields.get(&1))),
    ["ENERGY"]=>Ok(format!("{:?}",fields.get(&2))),
-   _=>Err(ucell_upgrade::UpgradeError::MigrationRejected),
+   _=>Err(cel_upgrade::UpgradeError::MigrationRejected),
   }
  });
  result.unwrap_or_else(|error|format!("ERROR {error:?}"))

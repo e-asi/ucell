@@ -1,15 +1,15 @@
-:load protocol.typed_codec
-:load protocol.json_record
-:load protocol.record_contract
-codec:Strict<JsonRecordCodec>=Strict{inner:JsonRecordCodec{limit:100}};
-saved:Result<Record,String>=decode_record(clone(codec),"{\"name\":\"shell\",\"count\":7}");
-callback=fn[codec:Strict<JsonRecordCodec>=clone(codec),saved:Result<Record,String>=clone(saved)]()->Result<String,String>{text=Encode::encode(saved?);value:Record=decode_record(codec,text)?;return Ok(Encode::encode(value));};
-callback()
-:reload
-callback()
-:drop saved
-:drop codec
-callback()
-:drop callback
-:bindings
-:quit
+load("protocol.typed_codec").
+load("protocol.json_record").
+load("protocol.record_contract").
+codec:Strict<JsonRecordCodec>=Strict{inner:JsonRecordCodec{limit:100}}.
+saved:Result<Record,String>=decode_record(clone(codec),"{\"name\":\"shell\",\"count\":7}").
+callback=fn[codec:Strict<JsonRecordCodec>=clone(codec),saved:Result<Record,String>=clone(saved)](): Result<String,String> -> text=Encode::encode(saved?), value:Record=decode_record(codec,text)?, return Ok(Encode::encode(value)) end.
+callback().
+reload().
+callback().
+drop("saved").
+drop("codec").
+callback().
+drop("callback").
+bindings().
+quit().

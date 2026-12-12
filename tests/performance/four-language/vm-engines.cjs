@@ -8,7 +8,7 @@ const { micro, mix } = require('./workloads.cjs');
 const directory = process.argv[2];
 if (!directory) throw new Error('usage: node vm-engines.cjs FOUR_LANGUAGE_OUTPUT');
 const output = path.resolve(directory);
-const worker = path.join(output, 'ucell-vm-worker' + (process.platform === 'win32' ? '.exe' : ''));
+const worker = path.join(output, 'cel-vm-worker' + (process.platform === 'win32' ? '.exe' : ''));
 const modes = ['mir', 'bytecode', 'bytecode_stack', 'erlang'];
 const cases = [
     ['integer_branch', 8192, 16],
@@ -38,8 +38,13 @@ function measure(mode, name, size, batch) {
     const lines = child.stdout.trim().split(/\r?\n/);
     if (lines.length !== warmup + samples) throw new Error(`${mode}/${name} sample count`);
     return lines.map(line => {
-        if (!/^\d+,\d+,\d+,\d+,\d+$/.test(line)) throw new Error(`bad sample: ${line}`);
-        return line.split(',').map(Number);
+        const fields = line.split(',');
+        if (![5, 7].includes(fields.length) || !fields.slice(0, 5).every(field => /^\d+$/.test(field)))
+            throw new Error(`bad sample: ${line}`);
+        const expectedBackend = mode.replace('_', '-');
+        if (!erl && fields.length === 7 && (fields[5] !== expectedBackend || fields[6] !== 'yes'))
+            throw new Error(`expected metered ${expectedBackend}, got ${line}`);
+        return fields.slice(0, 5).map(Number);
     });
 }
 

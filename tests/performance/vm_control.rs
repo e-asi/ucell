@@ -7,22 +7,19 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use ucell_nested_vm::eval::{Error, Options, Program};
-use ucellc_mir::sum_layout::Value;
+use cel_nested_vm::eval::{Error, Options, Program};
+use celc_mir::sum_layout::Value;
 
 #[global_allocator]
-static ALLOCATOR: ucell_allocator::RuntimeAllocator = ucell_allocator::RuntimeAllocator;
+static ALLOCATOR: cel_allocator::RuntimeAllocator = cel_allocator::RuntimeAllocator;
 
 fn prepare(source: &str) -> Program {
-    let ast = ucellc_parser::parse(source).unwrap();
-    Program::new(ucellc_mir::nested::lower(&ast).unwrap()).unwrap()
+    let ast = celc_parser::parse(source).unwrap();
+    Program::new(celc_mir::nested::lower(&ast).unwrap()).unwrap()
 }
 
 fn options() -> Options {
-    Options {
-        fuel: 200_000_000_000,
-        ..Options::default()
-    }
+    Options::default()
 }
 
 fn throughput(program: &Program, entry: &str, args: &[Value]) {

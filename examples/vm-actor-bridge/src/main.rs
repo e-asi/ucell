@@ -2,13 +2,13 @@
 //! Cooperative, version-pinned MIR Handler demonstration, not LLVM/JIT.
 use std::sync::Arc;
 use std::time::Duration;
-use ucell_code_lifetime::CodeImage;
-use ucell_nested_vm::actor::ActorPlan;
-use ucell_nested_vm::vm_actor_cooperative::CooperativeVmActor;
-use ucell_runtime::Vm;
-use ucell_schema::Value as WireValue;
-use ucellc_mir::sum_layout::Value;
-use ucellc_parser::parse;
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::actor::ActorPlan;
+use cel_nested_vm::vm_actor_cooperative::CooperativeVmActor;
+use cel_runtime::Vm;
+use cel_schema::Value as WireValue;
+use celc_mir::sum_layout::Value;
+use celc_parser::parse;
 
 fn main(){
     let ast=parse(include_str!("../program.cer")).expect("valid Actor source");
@@ -33,7 +33,7 @@ fn main(){
     assert_eq!(plan.contract().read_state_field(&stored,1).unwrap(),
         Value::U64(9));
     assert!(actor.executed_slices()>2);
-    println!("ucell VM Actor: revision={revision} state.count=9 slices={}",
+    println!("cel VM Actor: revision={revision} state.count=9 slices={}",
         actor.executed_slices());
     vm.shutdown();
 }

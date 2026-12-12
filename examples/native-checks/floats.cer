@@ -1,12 +1,10 @@
-measure(value: f32) -> {f32, f64} {
-    narrow = 1.0 + value;
-    {narrow % 2.0, 1.25e-1 * 2.0}
-}
+measure(value: f32): {f32, f64} ->
+    narrow = 1.0 + value,
+    {narrow % 2.0, 1.25e-1 * 2.0}.
 
-main() -> i64 {
-    {narrow, wide} = measure(2.25);
-    nan = 0.0 / 0.0;
+main(): i64 ->
+    {narrow, wide} = measure(2.25),
+    nan = 0.0 / 0.0,
     if narrow == 1.25 andalso wide >= 0.25 andalso nan != nan andalso -0.0 == 0.0 -> 42;
        _ -> 1
-    end
-}
+    end.

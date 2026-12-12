@@ -1,0 +1,25 @@
+[package]
+name = "celc-mir"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64ct = { version = "=1.8.3", features = ["alloc"] }
+hmac = "0.12"
+memchr = "=2.8.3"
+ring = "0.17"
+sha1 = "0.10"
+sha2 = "0.10"
+celc-parser = { path = "../celc-parser" }
+serde_json = { version = "=1.0.151", features = ["arbitrary_precision"] }
+
+unicode-segmentation = "1"
+unicode-normalization = "0.1"
+unicode-casefold = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+
+iri-string = "0.7"
+regex = "1"
+sha2-stream = { package = "sha2", version = "0.11" }
+sha1-stream = { package = "sha1", version = "0.11" }

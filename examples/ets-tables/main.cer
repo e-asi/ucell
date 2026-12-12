@@ -1,0 +1,58 @@
+// Erlang ETS 风格 4 种共享表示例：set / ordered_set / bag / duplicate_bag、
+// 访问权限、命名表注册与 heir 自动继承。
+
+actor SupervisorHeir {
+    Id(): Result<u64, String> ->
+        table:self_id().
+    UpdateConfig(table: u64, key: Binary, val: Binary): Result<bool, String> ->
+        table:put(table, key, val).
+}
+
+actor ConfigOwner {
+    Init(heir_id: u64): Result<u64, String> ->
+        t = table:new(64, 16384)?,
+        assert(table:put(t, <<"env">>, <<"prod">>)?),
+        assert(table:set_access(t, "protected")?),
+        assert(table:register_name(t, "app_config")?),
+        assert(table:set_heir(t, heir_id)?),
+        Ok(t).
+}
+
+main(): Result<u64, String> ->
+    // 1. set 表 + protected 权限 + 命名注册 + heir 自动继承
+    heir = spawn(SupervisorHeir),
+    heir_id = call(heir, SupervisorHeir::Id())?,
+    owner = spawn(ConfigOwner),
+    cfg = call(owner, ConfigOwner::Init(heir_id))?,
+    stop(owner, ConfigOwner),
+    // owner 退出后表自动移交给 heir，数据与命名表继续有效
+    assert(table:owner_id(cfg)? == heir_id),
+    assert(call(heir, SupervisorHeir::UpdateConfig(cfg, <<"env">>, <<"v2">>))?),
+    assert(case table:lookup_name("app_config")? of Some(h) -> h == cfg; None -> false end),
+
+    // 2. ordered_set 表：有序导航、前缀扫描与区间查询
+    idx = ordered_set_table:new(64, 16384)?,
+    assert(ordered_set_table:put(idx, <<"user:02">>, <<"bob">>)?),
+    assert(ordered_set_table:put(idx, <<"user:01">>, <<"alice">>)?),
+    assert(ordered_set_table:put(idx, <<"user:03">>, <<"carol">>)?),
+    users = ordered_set_table:prefix(idx, <<"user:">>, 10)?,
+
+    // 3. bag 表（一键多不重复值）与 duplicate_bag 表（允许重复值）
+    tags = bag_table:new(64, 8192)?,
+    assert(bag_table:insert(tags, <<"post:1">>, <<"ets">>)?),
+    assert(not bag_table:insert(tags, <<"post:1">>, <<"ets">>)?),
+    assert(bag_table:insert(tags, <<"post:1">>, <<"cel">>)?),
+
+    events = duplicate_bag_table:new(64, 8192)?,
+    assert(duplicate_bag_table:insert(events, <<"click">>, <<"btn_a">>)?),
+    assert(duplicate_bag_table:insert(events, <<"click">>, <<"btn_a">>)?),
+
+    total = len(users) + bag_table:size(tags)? + duplicate_bag_table:size(events)?,
+    assert(ordered_set_table:close(idx)?),
+    assert(bag_table:close(tags)?),
+    assert(duplicate_bag_table:close(events)?),
+    stop(heir, SupervisorHeir),
+    print("ets-tables total="),
+    print_u64(total),
+    print("\n"),
+    Ok(total).

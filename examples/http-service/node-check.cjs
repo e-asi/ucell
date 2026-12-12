@@ -1,11 +1,12 @@
 // Finite F4 integration check: the SAME HTTP source on two native TCP nodes.
 // Fixed public cookie/signing key are fixtures only. No performance workload.
+const { replaceOnce } = require('./fixture-source.cjs');
 const fs=require('fs'),path=require('path'),net=require('net'),http=require('http'),crypto=require('crypto'),assert=require('assert/strict');
 const {spawn,spawnSync}=require('child_process');
 const root=path.resolve(__dirname,'../..'),native=!process.argv.includes('--managed');
-const work=fs.mkdtempSync(path.join(root,'target',`http-node-${process.pid}-${native?'native':'managed'}-`)),binary=path.resolve(process.env.UCELL_TEST_BINARY||path.join(root,'target/debug/ucell.exe'));
+const work=fs.mkdtempSync(path.join(root,'target',`http-node-${process.pid}-${native?'native':'managed'}-`)),binary=path.resolve(process.env.CEL_TEST_BINARY||path.join(root,'target/debug/cel.exe'));
 fs.mkdirSync(path.join(work,'package/src'),{recursive:true});fs.mkdirSync(path.join(work,'package/metadata'),{recursive:true});
-const env={...process.env,UCELL_F4_FIXTURE_COOKIE:'public-f4-integration-cookie'},children=[],sockets=new Set();
+const env={...process.env,CEL_F4_FIXTURE_COOKIE:'public-f4-integration-cookie'},children=[],sockets=new Set();
 const pause=ms=>new Promise(r=>setTimeout(r,ms)),relative=p=>path.relative(root,p).split(path.sep).join('/');
 let blocked=false,proxy,front,back;
 function start(name,exe,args){
@@ -25,21 +26,23 @@ async function ready(p){await until(async()=>{if(front.closed)throw Error(front.
 function checked(args){const result=spawnSync(binary,args,{cwd:root,env,windowsHide:true,encoding:'utf8',timeout:20000});assert.equal(result.status,0,result.stdout+result.stderr);return result;}
 const seed=Buffer.alloc(32,94),key=crypto.createPrivateKey({key:Buffer.concat([Buffer.from('302e020100300506032b657004220420','hex'),seed]),format:'der',type:'pkcs8'});
 fs.writeFileSync(path.join(work,'fixture.seed'),seed);fs.writeFileSync(path.join(work,'fixture.pub'),crypto.createPublicKey(key).export({format:'der',type:'spki'}).subarray(-32));
-const source=fs.readFileSync(path.join(__dirname,'main.cer'),'utf8'),next=source.replace('@id(2) requests:u64=0;','@id(2) requests:u64=0;@id(3) published:u64=2;').replace('"ok"=>std::json::boolean(true)','"ok"=>std::json::boolean(true),"version"=>std::json::unsigned(state.published)')
- // Only the generated fixture adds a slow operation to exercise expiration.
- .replace('state.requests+=1;','state.requests+=1;if str_eq(target,"/__f4_slow") -> begin std::time::sleep_ms(250);return text_response(200,"slow",close); end end ');assert.notEqual(next,source);
+const source=fs.readFileSync(path.join(__dirname,'main.cer'),'utf8');
+const schema=replaceOnce(source, 'requests:u64=0;', 'requests:u64=0;published:u64=2;');
+const health=replaceOnce(schema, '"ok"=>std::json::boolean(true)', '"ok"=>std::json::boolean(true),"version"=>std::json::unsigned(state.published)');
+// Only the generated fixture adds a slow operation to exercise expiration.
+const next=replaceOnce(health, 'state.requests+=1,', 'state.requests+=1, if str_eq(target,"/__f4_slow") -> std::time::sleep_ms(250), return text_response(200,"slow",close); end,');
 const initial=path.join(work,'initial.cer'),updated=path.join(work,'updated.cer'),bundle=path.join(work,'next.arb');fs.writeFileSync(initial,source);fs.writeFileSync(updated,next);
-fs.writeFileSync(path.join(work,'package/ucell.toml'),'name = "http-node-fixture"\nversion = "2.0.0"\n');
-fs.writeFileSync(path.join(work,'package/metadata/spawn-entries.txt'),'UCELL-SOURCE-SPAWN-1\nrecords|src/main.cer|Records|1|Handle|no-io|-\n');
-function sign(text,counter){fs.writeFileSync(path.join(work,'package/src/main.cer'),text);const tmp=path.join(work,'complete.arb');checked(['bundle','sign',path.join(work,'package'),'ucell-source-v1',path.join(work,'fixture.seed'),'fixture-only',String(counter),tmp]);fs.renameSync(tmp,bundle);}
+fs.writeFileSync(path.join(work,'package/cel.toml'),'name = "http-node-fixture"\nversion = "2.0.0"\n');
+fs.writeFileSync(path.join(work,'package/metadata/spawn-entries.txt'),'CEL-SOURCE-SPAWN-1\nrecords|src/main.cer|Records|1|Handle|no-io|-\n');
+function sign(text,counter){fs.writeFileSync(path.join(work,'package/src/main.cer'),text);const tmp=path.join(work,'complete.arb');checked(['bundle','sign',path.join(work,'package'),'cel-source-v1',path.join(work,'fixture.seed'),'fixture-only',String(counter),tmp]);fs.renameSync(tmp,bundle);}
 async function main(){
  const discovery=await port(),listener=await port(),httpPort=await port();
  proxy=net.createServer(incoming=>{if(blocked){incoming.destroy();return;}const outgoing=net.connect(listener,'127.0.0.1');for(const s of [incoming,outgoing]){sockets.add(s);s.on('error',()=>{});s.on('close',()=>sockets.delete(s));}incoming.on('close',()=>outgoing.destroy());outgoing.on('close',()=>incoming.destroy());incoming.pipe(outgoing).pipe(incoming);});
  await new Promise(r=>proxy.listen(0,'127.0.0.1',r));const advertised=proxy.address().port;
- const daemon=start('discovery',path.resolve(process.env.UCELL_TEST_NODED||path.join(root,'target/debug/ucell-noded.exe')),['--listen',`127.0.0.1:${discovery}`]);await until(()=>daemon.stdout.includes('listening'),'discovery startup');
- const nodeArgs=['--discovery',`127.0.0.1:${discovery}`,'--cookie-env','UCELL_F4_FIXTURE_COOKIE','--node-timeout-ms','30000','--node-reconnect-ms','50','--node-reconnect-max-ms','100','--node-heartbeat-ms','250','--node-dead-ms','1000','--node-credit-frames','2'];
+ const daemon=start('discovery',path.resolve(process.env.CEL_TEST_NODED||path.join(root,'target/debug/cel-noded.exe')),['--listen',`127.0.0.1:${discovery}`]);await until(()=>daemon.stdout.includes('listening'),'discovery startup');
+ const nodeArgs=['--discovery',`127.0.0.1:${discovery}`,'--cookie-env','CEL_F4_FIXTURE_COOKIE','--node-timeout-ms','30000','--node-reconnect-ms','50','--node-reconnect-max-ms','100','--node-heartbeat-ms','250','--node-dead-ms','1000','--node-credit-frames','2'];
  const backArgs=['serve-node',initial,'--actor','Records','--export','records','--export-handler','Handle','--node','beta@127.0.0.1','--accept','alpha@127.0.0.1',...nodeArgs,'--node-listen',`127.0.0.1:${listener}`,'--node-advertise',`127.0.0.1:${advertised}`,'--upgrade-bundle',bundle,'--upgrade-trust','fixture-only='+path.join(work,'fixture.pub'),'--upgrade-entry','records'];
- const checkDir=path.join(work,'check-only');const checkArgs=backArgs.slice(0,backArgs.indexOf('--upgrade-bundle'));checkArgs[checkArgs.indexOf('UCELL_F4_FIXTURE_COOKIE')]='UCELL_F4_CHECK_ONLY_UNSET';checked([...checkArgs,'--check','--native-segments',checkDir]);assert(!fs.existsSync(checkDir));
+ const checkDir=path.join(work,'check-only');const checkArgs=backArgs.slice(0,backArgs.indexOf('--upgrade-bundle'));checkArgs[checkArgs.indexOf('CEL_F4_FIXTURE_COOKIE')]='CEL_F4_CHECK_ONLY_UNSET';checked([...checkArgs,'--check','--native-segments',checkDir]);assert(!fs.existsSync(checkDir));
  if(native)backArgs.push('--native-segments',path.join(work,'backend-native'));back=start('backend',binary,backArgs);
  const config=path.join(work,'service.conf');fs.writeFileSync(config,`[server]\nhost=127.0.0.1\nport=${httpPort}\n[service]\nworkers=2\nrequest_ms=3000\nwrite_ms=1000\n[records]\nnode=beta@127.0.0.1\nexport=records\n`);
  function startFront(file,schema,name){const args=['run',file,'--allow-io','--service','--control-handler','Server::Run','--control-handler','Worker::Run','--request-timeout-ms','1000','--node','alpha@127.0.0.1','--connect','beta@127.0.0.1',...nodeArgs,'--schema-version',String(schema),'--json'];if(native)args.push('--native-segments',path.join(work,name+'-native'));args.push('--',relative(config));return start(name,binary,args);}
@@ -57,30 +60,32 @@ async function main(){
  // be imported (see the reference service's local shutdown handling).
  await ok(httpPort,'POST','/shutdown');await until(()=>front.closed,'front-v1 shutdown',5000);assert.equal(front.code,0,front.stdout+front.stderr);
  front=startFront(updated,2,'front-v2');await ready(httpPort);assert.equal(JSON.parse(await ok(httpPort,'GET','/health')).version,2);assert.deepEqual(JSON.parse(await ok(httpPort,'GET','/record')),value);
- const before=back.events.length;sign(next.replace('published:u64=2','published:u64=3'),2);await until(()=>back.events.slice(before).some(e=>e.event==='publication'&&!e.ok),'counter replay rejection');assert.equal(JSON.parse(await ok(httpPort,'GET','/health')).version,2);
+ const before=back.events.length;sign(replaceOnce(next, 'published:u64=2','published:u64=3'),2);await until(()=>back.events.slice(before).some(e=>e.event==='publication'&&!e.ok),'counter replay rejection');assert.equal(JSON.parse(await ok(httpPort,'GET','/health')).version,2);
  await ok(httpPort,'POST','/shutdown');await until(()=>front.closed,'front-v2 shutdown',5000);assert.equal(front.code,0,front.stdout+front.stderr);
  const marker=path.join(work,'monitor-armed'),probeSource=path.join(work,'probe.cer');
- fs.writeFileSync(probeSource,next.slice(0,next.indexOf('fn send_close('))+`
-fn main()->Result<bool,String>{
- target=remote(Records,"beta@127.0.0.1","records")?;
+ const helpersEnd = next.indexOf('\nsend_close(');
+ assert(helpersEnd >= 0, 'missing send_close declaration');
+ fs.writeFileSync(probeSource,next.slice(0,helpersEnd)+`
+main(): Result<bool,String> ->
+ target=remote(Records,"beta@127.0.0.1","records")?,
  // The finite remote budget must report an error, leaving control usable.
- expired=remote_request(target,Records::Handle("GET","/__f4_slow",<<>>,true));
- case receive(expired,Records::Handle,2000) of Ok(value) -> begin return Err("deadline did not publish a failure"); end; Err(error) -> begin assert(str_contains(error,"DeadlineExceeded") orelse str_contains(error,"Cancelled")); end end
+ expired=remote_request(target,Records::Handle("GET","/__f4_slow",<<>>,true)),
+ case receive(expired,Records::Handle,2000) of Ok(value) -> begin return Err("deadline did not publish a failure"); end; Err(error) -> begin assert(str_contains(error,"DeadlineExceeded") orelse str_contains(error,"Cancelled")); end end,
  // Explicitly cancelled replies must never satisfy a subsequent Ref.
- cancelled=remote_request(target,Records::Handle("GET","/__f4_slow",<<>>,true));
- case receive(cancelled,Records::Handle,1)? of Some(value) -> begin return Err("slow reply arrived early"); end; None -> begin cancel_request(cancelled); end end
- std::time::sleep_ms(300);
- fast=remote_request(target,Records::Handle("GET","/record",<<>>,true));
- case receive(fast,Records::Handle,2000)? of Some(value) -> begin assert(str_contains(std::text::decode_utf8(value?)?,"remote-record")); end; None -> begin return Err("fresh reply lost"); end end
- monitor=monitor_remote(target,Records);
- barrier=remote_request(target,Records::Handle("GET","/health",<<>>,true));
- case receive(barrier,Records::Handle,2000)? of Some(value) -> begin value?; end; None -> begin return Err("monitor barrier lost"); end end
- std::fs::write_text("${relative(marker)}","armed")?;
- case remote_down(monitor,Records,5000) of Some(event) -> begin assert(str_eq(event.kind,"node_down")); end; None -> begin return Err("monitor missed disconnect"); end end
- demonitor_remote(monitor,Records);
- stale=remote_request(target,Records::Handle("GET","/record",<<>>,true));
- case receive(stale,Records::Handle,2000) of Err(error) -> begin end; Ok(value) -> begin return Err("stale reference was accepted"); end end
- attempts:u64=0;
+ cancelled=remote_request(target,Records::Handle("GET","/__f4_slow",<<>>,true)),
+ case receive(cancelled,Records::Handle,1)? of Some(value) -> begin return Err("slow reply arrived early"); end; None -> begin cancel_request(cancelled); end end,
+ std::time::sleep_ms(300),
+ fast=remote_request(target,Records::Handle("GET","/record",<<>>,true)),
+ case receive(fast,Records::Handle,2000)? of Some(value) -> begin assert(str_contains(std::text::decode_utf8(value?)?,"remote-record")); end; None -> begin return Err("fresh reply lost"); end end,
+ monitor=monitor_remote(target,Records),
+ barrier=remote_request(target,Records::Handle("GET","/health",<<>>,true)),
+ case receive(barrier,Records::Handle,2000)? of Some(value) -> begin value?; end; None -> begin return Err("monitor barrier lost"); end end,
+ std::fs::write_text("${relative(marker)}","armed")?,
+ case remote_down(monitor,Records,5000) of Some(event) -> begin assert(str_eq(event.kind,"node_down")); end; None -> begin return Err("monitor missed disconnect"); end end,
+ demonitor_remote(monitor,Records),
+ stale=remote_request(target,Records::Handle("GET","/record",<<>>,true)),
+ case receive(stale,Records::Handle,2000) of Err(error) -> begin end; Ok(value) -> begin return Err("stale reference was accepted"); end end,
+ attempts:u64=0,
  while attempts<50{
   case remote(Records,"beta@127.0.0.1","records") of
    Ok(reconnected) -> begin pending=remote_request(reconnected,Records::Handle("GET","/record",<<>>,true));
@@ -88,9 +93,9 @@ fn main()->Result<bool,String>{
    end; Err(error) -> begin end
   end
   std::time::sleep_ms(50);attempts+=1;
- }
- return Err("reimport never recovered");
-}`);
+ },
+ Err("reimport never recovered").
+`);
  const probeArgs=['run',probeSource,'--allow-io','--service','--request-timeout-ms','100','--node','alpha@127.0.0.1','--connect','beta@127.0.0.1',...nodeArgs,'--schema-version','2','--json'];if(native)probeArgs.push('--native-segments',path.join(work,'probe-native'));
  const probe=start('probe',binary,probeArgs);await until(()=>{if(probe.closed)throw Error(probe.stdout+probe.stderr);return fs.existsSync(marker);},'monitor setup');
  blocked=true;for(const s of sockets)s.destroy();await pause(150);blocked=false;

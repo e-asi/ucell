@@ -1,5 +1,5 @@
 //! HTTP/1.x 请求与响应的解析、HTTP/1.1 报文构造和分块解码。
-module std_http.
+module http.
 export_all.
 
 /// 解析请求行与请求头。

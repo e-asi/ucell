@@ -1,4 +1,4 @@
-//! Erlang 风格 `rand`、`logger` 与 `pg` 模块单元测试（100% 走 Cranelift JIT）。
+//! 从公共接口验证随机数、日志和跨 Actor 的进程组。
 
 test_rand_deterministic_and_ops(): bool ->
     s0 = rand:seed(42),
@@ -27,16 +27,40 @@ test_logger_levels_and_structured_format(): bool ->
         andalso logger:should_log(logger:level_info(), logger:level_error())
         andalso (not logger:should_log(logger:level_warning(), logger:level_debug())).
 
-test_pg_process_groups(): bool ->
-    g0: pg::Scope<i64> = pg:new(),
-    g1 = pg:join(g0, "room_1", 101),
-    g2 = pg:join(g1, "room_1", 102),
-    g3 = pg:join(g2, "room_1", 101),
-    g4 = pg:join(g3, "room_2", 201),
-    g5 = pg:leave(clone(g4), "room_1", 101),
-    g6 = pg:leave(clone(g5), "room_2", 201),
-    pg:member_count(clone(g4), "room_1") == 2
-        andalso pg:has_member(clone(g4), "room_1", 102)
-        andalso len(pg:which_groups(g4)) == 2
-        andalso pg:member_count(g5, "room_1") == 1
-        andalso len(pg:which_groups(g6)) == 1.
+actor PgMember {
+    Join(group: String): Result<u64,String> ->
+        id = sys:self_id()?, _ = pg:join('rooms',group,id)?, Ok(id).
+}
+
+test_pg_process_groups(): Result<bool,String> ->
+    _ = pg:start('rooms')?,
+    {watch, initial} = pg:monitor('rooms',"room")?,
+    worker = spawn(PgMember),
+    id = call(worker,PgMember::Join("room"))?,
+    _ = pg:join('rooms',"room",id)?,
+    joined = pg:member_count('rooms',"room")?,
+    _ = pg:leave('rooms',"room",id)?,
+    remaining = pg:member_count('rooms',"room")?,
+    stop(worker,PgMember),
+    deadline = time:monotonic_ms()+2000,
+    groups = pg:which_groups('rooms')?,
+    while len(groups)>0 andalso time:monotonic_ms()<deadline {
+        time:sleep_ms(5);
+        groups = pg:which_groups('rooms')?;
+    },
+    changes: u64 = 0,
+    while option:is_some(pg:poll(watch)?) { changes += 1; },
+    _ = pg:demonitor(watch)?,
+    Ok(len(initial)==0 andalso joined==2 andalso remaining==1 andalso len(groups)==0 andalso changes==4).
+
+test_pg_default_scope_batch_and_monitors(): Result<bool,String> ->
+    id = sys:self_id()?,
+    {watch,before} = pg:monitor_scope()?,
+    ids: Vec<u64> = vec:new(), vec:push(ids,id), vec:push(ids,id),
+    _ = pg:join("batch",clone(ids))?,
+    present = pg:get_local_members("batch")?,
+    identity = pg:self_pid()?, _ = pg:leave("batch",identity)?, one = pg:get_members("batch")?,
+    left = pg:leave("batch",ids)?, absent = pg:leave("batch",id)?,
+    first = pg:poll(watch)?, _ = pg:demonitor(watch)?,
+    Ok(len(before)==0 andalso len(present)==2 andalso len(one)==1 andalso left andalso not absent
+        andalso option:is_some(first) andalso len(pg:which_local_groups()?)==0).

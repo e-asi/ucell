@@ -1,14 +1,11 @@
 module app.math;
 
 // Exported scalar helper. Other modules may import this explicitly.
-twice<T>(value: T) -> T {
-    return value + value;
-}
+twice<T>(value: T): T ->
+    value + value.
 
-internal_offset(value: i64) -> i64 {
-    return value + 3;
-}
+internal_offset(value: i64): i64 ->
+    value + 3.
 
-shifted(value: i64) -> i64 {
-    return internal_offset(value);
-}
+shifted(value: i64): i64 ->
+    internal_offset(value).

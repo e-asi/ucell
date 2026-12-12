@@ -1,0 +1,13 @@
+[package]
+name = "celc-project"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
+celc-parser = { path = "../celc-parser" }
+celc-async-mir = { path = "../celc-async-mir" }
+
+[dev-dependencies]
+celc-llvm = { path = "../celc-llvm" }

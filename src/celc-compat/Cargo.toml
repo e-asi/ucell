@@ -1,0 +1,10 @@
+[package]
+name = "celc-compat"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+celc-parser = { path = "../celc-parser" }
+celc-actor = { path = "../celc-actor" }
+cel-schema = { path = "../cel-schema" }

@@ -9,7 +9,7 @@ const { Worker } = require('node:worker_threads');
 const { micro, processCases, fileFixture, echoPayload, mix } = require('./workloads.cjs');
 
 const root = path.resolve(__dirname, '../../..');
-const languages = ['rust', 'erlang', 'ucell', 'cpp'];
+const languages = ['rust', 'erlang', 'cel', 'cpp'];
 const ex = name => name + (process.platform === 'win32' ? '.exe' : '');
 const cpp = process.env.CXX || 'clang++';
 
@@ -26,20 +26,22 @@ function run(executable, args, cwd = root, timeout = 180_000) {
 }
 
 function options(args) {
-    const config = { quick: false, withNative: false, cases: [] };
+    const config = { quick: false, withNative: false, cases: [], groups: [] };
     while (args.length) {
         const flag = args.shift();
         if (flag === '--quick') config.quick = true;
+        else if (flag === '--list') config.list = true;
         else if (flag === '--with-native') config.withNative = true;
         else if (flag === '--baseline') {
             const value = args.shift();
             if (!value || value.startsWith('--')) throw new Error('--baseline needs a directory');
             config.baseline = path.resolve(value);
         }
-        else if (['--case', '--output', '--samples', '--warmup', '--batch', '--seed'].includes(flag)) {
+        else if (['--case', '--group', '--output', '--samples', '--warmup', '--batch', '--seed'].includes(flag)) {
             const value = args.shift();
             if (!value || value.startsWith('--')) throw new Error(`${flag} needs a value`);
             if (flag === '--case') config.cases.push(value);
+            else if (flag === '--group') config.groups.push(value);
             else if (flag === '--output') config.output = path.resolve(value);
             else {
                 const number = Number(value);
@@ -54,6 +56,9 @@ function options(args) {
     for (const name of config.cases) {
         if (![...micro, ...processCases].some(workload => workload.name === name)) throw new Error(`unknown case ${name}`);
     }
+    for (const group of config.groups) {
+        if (!micro.some(workload => workload.group === group)) throw new Error(`unknown group ${group}`);
+    }
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     config.output ??= path.join(root, 'target', `four-language-${stamp}`);
     config.batch ??= config.quick ? 4 : 16;
@@ -64,66 +69,71 @@ function options(args) {
 }
 
 function valueRuntimeLibrary() {
-    if (process.env.UCELL_VALUE_RUNTIME_LIBRARY) {
-        const file = path.resolve(root, process.env.UCELL_VALUE_RUNTIME_LIBRARY);
+    if (process.env.CEL_VALUE_RUNTIME_LIBRARY) {
+        const file = path.resolve(root, process.env.CEL_VALUE_RUNTIME_LIBRARY);
         if (!fs.existsSync(file)) throw new Error(`native value runtime library not found: ${file}`);
         return file;
     }
-    const build = run('cargo', ['build', '--release', '--locked', '-p', 'ucell-value-runtime', '--message-format=json']);
-    const filename = process.platform === 'win32' ? 'ucell_value_runtime.lib' : 'libucell_value_runtime.a';
+    const build = run('cargo', ['build', '--release', '--locked', '-p', 'cel-value-runtime', '--message-format=json'], root, 600_000);
+    const filename = process.platform === 'win32' ? 'cel_value_runtime.lib' : 'libcel_value_runtime.a';
     const library = build.stdout.split(/\r?\n/).map(JSON.parse)
-        .filter(entry => entry.reason === 'compiler-artifact' && entry.target.name === 'ucell_value_runtime')
+        .filter(entry => entry.reason === 'compiler-artifact' && entry.target.name === 'cel_value_runtime')
         .flatMap(entry => entry.filenames).find(file => path.basename(file) === filename);
     if (!library) throw new Error('Cargo did not report the Release native value runtime library');
     return library;
 }
 
 function build(output, needsMicro, withNative) {
-    console.log('Building Rust, Erlang, ucell and C++ workers');
-    const cargo = run('cargo', ['build', '--release', '--locked', '-p', 'ucell', '--message-format=json']);
+    console.log('Building Rust, Erlang, cel and C++ workers');
+    const cargo = run('cargo', ['build', '--release', '--locked', '-p', 'cel', '--message-format=json'], root, 600_000);
     const messages = cargo.stdout.split(/\r?\n/).filter(Boolean).map(JSON.parse);
     const artifacts = messages.filter(x => x.reason === 'compiler-artifact');
     const nativeLinkPaths = [...new Set(
         messages.filter(x => x.reason === 'build-script-executed').flatMap(x => x.linked_paths || [])
     )];
-    const cli = artifacts.find(x => x.target.name === 'ucell' && x.executable)?.executable;
-    if (!cli) throw new Error('Cargo did not report the ucell executable');
+    const cli = artifacts.find(x => x.target.name === 'cel' && x.executable)?.executable;
+    if (!cli) throw new Error('Cargo did not report the cel executable');
     const rust = path.join(output, ex('rust-worker'));
-    const ucell = path.join(output, ex('ucell-vm-worker'));
+    const cel = path.join(output, ex('cel-vm-worker'));
     const native = path.join(output, ex('cpp-worker'));
     const rustFlags = ['--edition=2021', '-O', '-C', 'lto=thin', '-C', 'codegen-units=1', '-C', 'target-cpu=native'];
     const rustSource = path.join(__dirname, 'worker.rs');
     run('rustc', [...rustFlags, rustSource, '-o', rust]);
     if (needsMicro) {
-        const flags = ['--cfg', 'ucell_vm'];
-        for (const crate of ['ucell_nested_vm', 'ucellc_mir', 'ucellc_parser', 'ucell_allocator', 'ucellc_llvm']) {
+        const flags = ['--cfg', 'cel_vm'];
+        const depDirs = new Set(
+            artifacts.flatMap(x => x.filenames)
+                .filter(file => /\.(rlib|rmeta|dll|so|dylib)$/.test(file))
+                .map(file => path.dirname(file))
+        );
+        for (const crate of ['cel_nested_vm', 'celc_mir', 'celc_parser', 'cel_allocator', 'celc_llvm']) {
             const files = artifacts.filter(x => x.target.name.replaceAll('-', '_') === crate)
                 .flatMap(x => x.filenames).filter(file => file.endsWith('.rlib'));
             if (files.length !== 1) throw new Error(`expected one Release library for ${crate}`);
             flags.push('--extern', `${crate}=${files[0]}`);
-            if (crate === 'ucell_nested_vm') flags.push('-L', `dependency=${path.dirname(files[0])}`);
         }
+        for (const dir of depDirs) flags.push('-L', `dependency=${dir}`);
         for (const p of nativeLinkPaths) flags.push('-L', p);
-        run('rustc', [...rustFlags, ...flags, rustSource, '-o', ucell]);
+        run('rustc', [...rustFlags, ...flags, rustSource, '-o', cel]);
     }
     const sockets = process.platform === 'win32' ? '-lws2_32' : '-pthread';
     const cppFlags = ['-O3', '-DNDEBUG', '-std=c++20', '-ffp-contract=off', '-march=native', path.join(__dirname, 'worker.cpp'), sockets];
     run(cpp, [...cppFlags, '-o', native]);
     run('erlc', ['-o', output, path.join(__dirname, 'four_bench.erl')]);
-    const workers = { rust, ucell, cpp: native, cli };
+    const workers = { rust, cel, cpp: native, cli };
     if (needsMicro && withNative) {
-        const ir = path.join(output, 'ucell-native.ll');
-        workers.ucell_native = path.join(output, ex('ucell-native-worker'));
-        run(ucell, ['emit-library-llvm', ir]);
+        const ir = path.join(output, 'cel-native.ll');
+        workers.cel_native = path.join(output, ex('cel-native-worker'));
+        run(cel, ['emit-library-llvm', ir]);
         // Heap and value-codec intrinsics resolve through the native value runtime.
         const emitted = fs.readFileSync(ir, 'utf8');
-        const runtime = ['@ucell_heap_codec_v1(', '@ucell_value_codec_v1('].some(name => emitted.includes(name))
+        const runtime = ['@cel_heap_codec_v1(', '@cel_value_codec_v1('].some(name => emitted.includes(name))
             ? valueRuntimeLibrary() : null;
         if (runtime) workers.nativeValueRuntime = runtime;
         const link = runtime ? ['-x', 'none', runtime] : [];
         if (runtime && process.platform === 'win32')
-            link.push('-fms-runtime-lib=dll', '-lkernel32', '-luserenv', '-lbcrypt', '-lntdll', '-ladvapi32');
-        run(cpp, [...cppFlags, '-DUCELL_AOT_BENCH', ir, ...link, '-o', workers.ucell_native]);
+            link.push('-fms-runtime-lib=dll', '-lkernel32', '-luserenv', '-lbcrypt', '-lntdll', '-ladvapi32', '-lsynchronization');
+        run(cpp, [...cppFlags, '-DCEL_AOT_BENCH', ir, ...link, '-o', workers.cel_native]);
     }
     return workers;
 }
@@ -188,15 +198,15 @@ function pivot(summary, withNative) {
         const key = `${row.case}/${row.size}`;
         if (!byWorkload.has(key)) {
             const { profile, case: name, size, unit } = row;
-            const comparison = { profile, case: name, size, unit, rust_us: null, erlang_us: null, ucell_us: null, cpp_us: null, ucell_backend: null, ucell_metered: null };
-            if (withNative) comparison.ucell_native_us = null;
+            const comparison = { profile, case: name, size, unit, rust_us: null, erlang_us: null, cel_us: null, cpp_us: null, cel_backend: null, cel_metered: null };
+            if (withNative) comparison.cel_native_us = null;
             byWorkload.set(key, comparison);
         }
         const entry = byWorkload.get(key);
         entry[`${row.language}_us`] = Number(row.median_us.toFixed(3));
-        if (row.language === 'ucell') {
-            entry.ucell_backend = row.backend ?? null;
-            entry.ucell_metered = row.metered ?? null;
+        if (row.language === 'cel') {
+            entry.cel_backend = row.backend ?? null;
+            entry.cel_metered = row.metered ?? null;
         }
     }
     return [...byWorkload.values()];
@@ -217,11 +227,11 @@ function compareBaseline(before, after) {
     return after.map(row => {
         const previous = index.get(key(row));
         const compared = { ...row };
-        for (const language of [...languages, 'ucell_native']) {
+        for (const language of [...languages, 'cel_native']) {
             const column = `${language}_us`;
             const past = Number(previous?.[column]);
             const current = Number(row[column]);
-            compared[`${language}_pct`] = Number.isFinite(past) && past > 0 && Number.isFinite(current)
+            compared[`${language}_pct`] = Number.isFinite(past) && past > 0 && Number.isFinite(current) && current > 0
                 ? Number((((current - past) / past) * 100).toFixed(1))
                 : null;
         }
@@ -231,13 +241,19 @@ function compareBaseline(before, after) {
 
 function main() {
     const config = options(process.argv.slice(2));
-    const selected = workload => config.cases.length === 0 || config.cases.includes(workload.name);
+    const selected = workload => (!config.cases.length && !config.groups.length)
+        || config.cases.includes(workload.name) || config.groups.includes(workload.group);
+    if (config.list) {
+        for (const workload of [...micro, ...processCases].filter(selected)) {
+            console.log(`${workload.name}\t${workload.group ?? (workload.sizes ? 'kernel' : 'process')}`);
+        }
+        return;
+    }
     const kernels = micro.filter(selected);
     const processes = processCases.filter(selected);
     fs.mkdirSync(path.dirname(config.output), { recursive: true });
     fs.mkdirSync(config.output);
-    const workers = build(config.output, kernels.length !== 0, config.withNative);
-    const kernelBackends = workers.ucell_native ? [...languages, 'ucell_native'] : languages;
+    const workers = build(config.output, kernels.length !== 0, config.withNative && kernels.some(w => w.native !== false));
     const rows = [];
     let offset = 0;
     function add(profile, workload, size, language, sample, invocations, elapsed, digest, fuel = null, peak = null, backend = null, metered = null) {
@@ -248,6 +264,7 @@ function main() {
     }
 
     for (const workload of kernels) {
+        const kernelBackends = workers.cel_native && workload.native !== false ? [...languages, 'cel_native'] : languages;
         for (const size of config.quick ? workload.sizes.slice(0, 1) : workload.sizes) {
             if (workload.powerOfTwo && (size & (size - 1)) !== 0)
                 throw new Error(`${workload.name} requires power-of-two sizes, got ${size}`);
@@ -265,11 +282,11 @@ function main() {
                         throw new Error(`malformed ${language} row: ${line}`);
                     }
                     const [trial, elapsed, digest, fuel, peak] = parts.slice(0, 5).map(Number);
-                    const backend = parts.length === 7 ? parts[5] : (language === 'ucell_native' ? 'aot' : null);
-                    const metered = parts.length === 7 ? parts[6] : (language === 'ucell_native' ? 'no' : null);
+                    const backend = parts.length === 7 ? parts[5] : (language === 'cel_native' ? 'aot' : null);
+                    const metered = parts.length === 7 ? parts[6] : (language === 'cel_native' ? 'no' : null);
                     if (trial !== sample || digest !== expected) throw new Error(`${language}/${workload.name}/${size} sample ${sample}: expected digest ${expected}, got ${digest}`);
                     add('kernel', workload, size, language, sample, config.batch, elapsed, digest,
-                        language === 'ucell' ? fuel : null, language === 'ucell' ? peak : null, backend, metered);
+                        language === 'cel' ? fuel : null, language === 'cel' ? peak : null, backend, metered);
                 }
             }
             console.log(`Verified ${workload.name}/${size} on all ${kernelBackends.length} backends`);
@@ -292,16 +309,16 @@ function main() {
                 for (const language of ordered(offset++)) {
                     if (files && fs.existsSync(outputFile)) fs.unlinkSync(outputFile);
                     let result, digest, fuel = null, peak = null;
-                    if (language === 'ucell') {
+                    if (language === 'cel') {
                         const args = ['run', path.join(__dirname, `${workload.name}.cer`), '--json', '--timeout-ms', '15000'];
                         if (files) args.push('--allow-io', '--io-root', ioDir);
                         if (network) args.push('--allow-io', '--actor', 'Client', '--handler', 'Run', '--arg', JSON.stringify(`127.0.0.1:${echo.port}`));
                         result = run(workers.cli, args);
                         const reply = JSON.parse(result.stdout);
-                        if (!reply.ok || reply.stdout) throw new Error(`ucell ${workload.name}: ${result.stdout}`);
+                        if (!reply.ok || reply.stdout) throw new Error(`cel ${workload.name}: ${result.stdout}`);
                         const value = reply.result?.value;
                         const payload = value?.variant === 'Ok' ? value.value : value;
-                        if (typeof payload !== 'string' || !/^\d+$/.test(payload)) throw new Error(`invalid ucell result: ${result.stdout}`);
+                        if (typeof payload !== 'string' || !/^\d+$/.test(payload)) throw new Error(`invalid cel result: ${result.stdout}`);
                         digest = Number(payload);
                         fuel = reply.stats?.fuelUsed ?? null;
                         peak = reply.stats?.peakLogicalMemoryBytes ?? null;
@@ -325,17 +342,17 @@ function main() {
     csv(path.join(config.output, 'samples.csv'), rows);
     const summary = summarize(rows);
     csv(path.join(config.output, 'summary.csv'), summary);
-    const comparison = pivot(summary, Boolean(workers.ucell_native));
+    const comparison = pivot(summary, Boolean(workers.cel_native));
     csv(path.join(config.output, 'comparison.csv'), comparison);
     if (config.baseline) {
         const file = path.join(config.baseline, 'comparison.csv');
         if (!fs.existsSync(file)) throw new Error(`baseline comparison not found: ${file}`);
         const delta = compareBaseline(readCsv(file), comparison);
         csv(path.join(config.output, 'comparison-delta.csv'), delta);
-        const moved = delta.filter(row => [...languages, 'ucell_native']
+        const moved = delta.filter(row => [...languages, 'cel_native']
             .some(language => Math.abs(row[`${language}_pct`] ?? 0) >= 5));
         for (const row of moved) {
-            const parts = [...languages, 'ucell_native']
+            const parts = [...languages, 'cel_native']
                 .filter(language => Math.abs(row[`${language}_pct`] ?? 0) >= 5)
                 .map(language => `${language} ${row[`${language}_pct`] > 0 ? '+' : ''}${row[`${language}_pct`]}%`);
             console.log(`  ${row.case}/${row.size}: ${parts.join(', ')}`);
@@ -343,7 +360,7 @@ function main() {
         console.log(`Compared ${delta.length} rows against ${config.baseline} (${moved.length} moved >=5%)`);
     }
     const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-    const sources = fs.readdirSync(__dirname).filter(name => /\.(cer|cjs|cpp|erl|rs)$/.test(name));
+    const sources = fs.readdirSync(__dirname).filter(name => /\.(cer|cjs|cpp|erl|hrl|inc|rs)$/.test(name));
     const { nativeValueRuntime, ...executables } = workers;
     const metadata = {
         timestamp_utc: new Date().toISOString(), host: { os: os.version(), arch: os.arch(), cpu: os.cpus()[0]?.model, logical_cpus: os.cpus().length },

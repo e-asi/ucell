@@ -1,8 +1,6 @@
-module hello;
-add(a: i64, b: i64) -> i64 {
-    return a + b;
-}
-main() -> i64 {
-    answer: i64 = add(20, 22);
-    return answer - 42;
-}
+module hello.
+add(a: i64, b: i64): i64 ->
+    a + b.
+main(): i64 ->
+    answer: i64 = add(20, 22),
+    answer - 42.

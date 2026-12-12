@@ -145,7 +145,7 @@ function fileFixture() {
     return { inputs, output };
 }
 
-const echoPayload = 'ucell-bench:loopback\n';
+const echoPayload = 'cel-bench:loopback\n';
 const processCases = [
     { name: 'startup', size: 1, unit: 'processes', expected: 42 },
     { name: 'startup_medium', size: 1, unit: 'processes', expected: 42 },
@@ -154,5 +154,7 @@ const processCases = [
     { name: 'worker_fanout', size: 4, unit: 'workers', expected: values(4, i => integerBranch(4096, 37 + i)).reduce(mix, 0) },
     { name: 'tcp_echo', size: Buffer.byteLength(echoPayload), unit: 'request_bytes', expected: Buffer.byteLength(echoPayload) },
 ];
+
+micro.push(...require('./scalar-workloads.cjs'), ...require('./binary-workloads.cjs')(mix));
 
 module.exports = { micro, processCases, fileFixture, echoPayload, mix };

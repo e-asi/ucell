@@ -1,0 +1,151 @@
+name: Release binaries
+
+# Builds portable Windows, Linux, and macOS release archives whenever a `v*`
+# tag is pushed (or a release is published from the GitHub UI). Also supports
+# manual dry-run builds via `workflow_dispatch`.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux-x64:
+    name: build (linux-x64 / glibc 2.28)
+    runs-on: ubuntu-22.04
+    # AlmaLinux/RHEL 8 baseline (glibc 2.28) so linux-x64 binaries run natively
+    # on Rocky Linux 8/9/10, RHEL 8/9, Ubuntu 20.04+, and Debian 11+ with full
+    # mimalloc and dlopen support.
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-x64-glibc228-v1
+
+      - name: Package Linux x64 release
+        shell: bash
+        run: |
+          bash ./scripts/release-linux.sh --clean --out dist --target x86_64-unknown-linux-gnu
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  build:
+    name: build (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            script: windows
+            extra_args: ""
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            script: linux
+            extra_args: ""
+          - label: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            script: macos
+            extra_args: ""
+          - label: macos-x64
+            os: macos-14
+            target: x86_64-apple-darwin
+            script: macos
+            extra_args: "--skip-tests"
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.label }}-v1
+
+      - name: Package Windows release
+        if: matrix.script == 'windows'
+        shell: pwsh
+        run: |
+          ./scripts/release-windows.ps1 -Clean -OutputDirectory dist -TargetTriple ${{ matrix.target }}
+
+      - name: Package Linux release
+        if: matrix.script == 'linux'
+        shell: bash
+        run: |
+          bash ./scripts/release-linux.sh --clean --out dist --target ${{ matrix.target }} ${{ matrix.extra_args }}
+
+      - name: Package macOS release
+        if: matrix.script == 'macos'
+        shell: bash
+        run: |
+          bash ./scripts/release-macos.sh --clean --out dist --target ${{ matrix.target }} ${{ matrix.extra_args }}
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.label }}
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: publish GitHub Release
+    needs: [build-linux-x64, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          cat *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          ls -lh
+
+      - name: Create GitHub Release and upload assets
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            release-assets/*.zip
+            release-assets/*.zip.sha256
+            release-assets/*.tar.gz
+            release-assets/*.tar.gz.sha256
+            release-assets/SHA256SUMS.txt

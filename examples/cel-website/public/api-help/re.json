@@ -1,0 +1,88 @@
+{
+  "struct Pattern": {
+    "description": {
+      "zh": "捕获模式可跨调用复用。语法采用 Rust regex 的 Unicode 正则子集，支持命名组。\n反向引用与前后查找会返回编译错误。",
+      "en": "A reusable compiled capture pattern supporting named groups and the Unicode subset of Rust regex."
+    }
+  },
+  "re:run/2": {
+    "description": {
+      "zh": "查找首次匹配的 `{字节偏移, 字节长度}`，未匹配返回 `Ok(None)`，对应 Erlang `re:run/2`。",
+      "en": "Return the byte offset and byte length of the first match, or Ok(None) if no match exists."
+    },
+    "example": {
+      "source": "main(): Result<Option<{u64, u64}>, String> ->\n    re:run(\"task-12-retry-3\", \"[0-9]+\").\n",
+      "execution": "online"
+    }
+  },
+  "re:is_match/2": {
+    "description": {
+      "zh": "判断字符串是否匹配正则。",
+      "en": "Test whether the regular expression matches anywhere in the text."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    re:is_match(\"task-12-retry-3\", \"[0-9]+\").\n",
+      "execution": "online"
+    }
+  },
+  "re:find_all/2": {
+    "description": {
+      "zh": "返回所有不重叠匹配的子串。",
+      "en": "Return the text of each non-overlapping match."
+    },
+    "example": {
+      "source": "main(): Result<Vec<String>, String> ->\n    re:find_all(\"task-12-retry-3\", \"[0-9]+\").\n",
+      "execution": "online"
+    }
+  },
+  "re:replace/3": {
+    "description": {
+      "zh": "替换首次匹配的子串，对应 Erlang `re:replace/3`。",
+      "en": "Replace the first substring matched by the expression."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    re:replace(\"task-12-retry-3\", \"[0-9]+\", \"#\").\n",
+      "execution": "online"
+    }
+  },
+  "re:replace_all/3": {
+    "description": {
+      "zh": "全局替换所有匹配子串，对应 Erlang `re:replace/4`（`global`）。",
+      "en": "Replace every matching substring."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    re:replace_all(\"task-12-retry-3\", \"[0-9]+\", \"#\").\n",
+      "execution": "online"
+    }
+  },
+  "re:split/2": {
+    "description": {
+      "zh": "按正则切分字符串，对应 Erlang `re:split/2`。",
+      "en": "Split the string wherever the expression matches."
+    },
+    "example": {
+      "source": "main(): Result<Vec<String>, String> ->\n    re:split(\"red, green; blue\", \"[,;] *\").\n",
+      "execution": "online"
+    }
+  },
+  "re:compile/1": {
+    "description": {
+      "zh": "验证并缓存捕获模式。模式最长 4096 字节。",
+      "en": "Validate and cache a capture pattern. The pattern may contain at most 4,096 UTF-8 bytes."
+    },
+    "example": {
+      "source": "main(): Result<re::Pattern, String> ->\n    re:compile(\"[0-9]+\").\n",
+      "execution": "online"
+    }
+  },
+  "re:run/3": {
+    "description": {
+      "zh": "从 UTF-8 字节边界 offset 查找。第零组是整段匹配，未参与匹配的组为 None。",
+      "en": "Search from a UTF-8 character boundary at the given byte offset. Group zero is the full match. Unmatched capture groups are None."
+    },
+    "example": {
+      "source": "main() -> Result<Option<Vec<Option<{u64, u64}>>>, String> {\n    compiled = re:compile(\"task-([0-9]+)\")?;\n    return re:run(\"task-12-retry-3\", compiled, 0);\n}\n",
+      "execution": "online"
+    }
+  }
+}

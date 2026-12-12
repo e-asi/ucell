@@ -1,12 +1,12 @@
 //! 当前运行域的分片共享表。支持版本化条件更新、独立读取快照和批量操作。
 //!
-//! 多个本地 Actor 可以使用同一个表句柄读写缓存、路由或配置。一个表最多有 32 个分片，同一分片允许并发读。一次更新只锁住对应分片。新增、删除或改变记录长度还会更新全表配额。等长覆盖和已有计数器的加减只需分片锁。表及其记录由宿主管理，Shared GC 不扫描行内容。
+//! 多个本地 Actor 可以使用同一个表句柄读写缓存、路由或配置。表的分片允许并发读，更新按键定位到对应分片。新增、删除或改变记录长度还会更新全表配额。等长覆盖和已有计数器的加减使用分片内修改。表及其记录由宿主管理。
 //!
 //! ## 键和值
 //!
-//! 底层键和值都是 `Binary`，按字节比较键。固定键可写成 `<<1, 2>>`，文本键可用 `std_binary:from_utf8("routes")` 构造。`key(term)` 将任意 Term 变体编码成带类型标签的键，编码结果限 4,096 字节。例如，`U8(1)`、`UInt(1)` 和 `Int(1)` 对应三个不同的键。Map 用作键时，键值对的插入顺序也参与字节比较。频繁查询同一个复合键时，可以保留编码结果。原始字节键与编码键共用命名空间。
+//! 底层键和值都是 `Binary`，按字节比较键。固定键可写成 `<<1, 2>>`，文本键可用 `binary:from_utf8("routes")` 构造。`key(term)` 将任意 Term 变体编码成带类型标签的键，编码结果限 4,096 字节。例如，`U8(1)`、`UInt(1)` 和 `Int(1)` 对应三个不同的键。Map 用作键时，键值对的插入顺序也参与字节比较。频繁查询同一个复合键时，可以保留编码结果。原始字节键与编码键共用命名空间。
 //!
-//! `put_term(table,key,value)` 在写入前编码 Term。`get_term(table,key)` 返回 `Result<Option<std_term::Term>,String>`。有业务 atom 或 atom Map 键时，使用 `get_term_with_atoms(table,key,allowed)`。字节行可存放应用自定义的结构体编码。一次读取先在分片读锁内取得记录的不可变引用，再在锁外复制返回的字节。修改返回的值后可用版本号决定是否写回。[Term 编解码](std_term.md)
+//! `put_term(table,key,value)` 在写入前编码 Term。`get_term(table,key)` 返回 `Result<Option<term::Term>,String>`。有业务 atom 或 atom Map 键时，使用 `get_term_with_atoms(table,key,allowed)`。字节行可存放应用自定义的结构体编码。一次读取先在分片读锁内取得记录的不可变引用，再在锁外复制返回的字节。修改返回的值后可用版本号决定是否写回。[Term 编解码](term.md)
 //!
 //! ## 操作
 //!
@@ -26,26 +26,30 @@
 //!
 //! ```cer
 //! fn main() -> Result<i64, String> {
-//!     table = std_table:new(1024, 1048576)?;
-//!     key = std_binary:from_utf8("requests");
-//!     std_table:init_counter(table, clone(key), 0)?;
-//!     total = std_table:update_counter(table, key, 3)?;
-//!     std_table:close(table)?;
+//!     table = table:new(1024, 1048576)?;
+//!     key = binary:from_utf8("requests");
+//!     table:init_counter(table, clone(key), 0)?;
+//!     total = table:update_counter(table, key, 3)?;
+//!     table:close(table)?;
 //!     return Ok(total);
 //! }
 //! ```
 //!
 //! ## 限额和生命周期
 //!
-//! 单表可申请 1 至 1,048,576 条、1 字节至 64 MiB。所有表申请的上限在同一运行域合计最多 1,048,576 条、256 MiB，同时最多有 4,096 个表、原子量和锁句柄。建表按需分配存储，字节配额计算键和值的长度；哈希桶、版本和分配器开销另计。单键最大 4,096 字节，单值最大 512 KiB。每批最多 256 个键，批量写入的键值合计、批量读取的返回载荷各限 512 KiB。
+//! 无参数 new() 创建按需增长的表。需要显式配额时使用 new(max_entries,max_bytes)。各表分别配置容量，无参数建表按实际用量计入统计。字节配额计算键和值的长度，哈希桶、版本和分配器开销另计。资源槽及可表示值受运行域和运行条件约束。批量读取返回输入位置对应的快照，批量写入可在触及表配额时部分完成。
 //!
 //! 持有句柄的最后一个变量离开作用域时，表仍归创建 Actor 所有。表行只保存字节，不会为编码进去的整数句柄维持任何资源的生命期。当前接口供同一运行域使用，表由创建者负责关闭。单键接口提供独立的原子操作，批量操作不提供整表快照或跨键事务。[Actor 数据所有权与回收](../language/Actor数据所有权与回收.md)
 //!
-//! 关闭或创建者退出时，宿主先使句柄失效。小表可直接释放，大表交给同域的后台线程释放，Actor 可以先处理后续消息。已分配的桶也计入大小，因此一张曾经很大、后来删空的表仍可在后台释放。创建者一次退出时，如果遗留超过 64 张表、已分配桶的容量总和超过 1,024，或键值合计超过 1 MiB，整批会交给后台线程。表占用的域配额在存储交还分配器后归还。如果所有配额此前都已用尽，紧接着申请同样大小的新表可能暂时返回配额错误。服务关闭会等待后台释放完成。
-module std_table.
+//! 关闭或创建者退出时，宿主先使句柄失效。小表可直接释放，大表交给同域的后台线程释放，Actor 可以先处理后续消息。已分配的桶也计入大小，因此一张曾经很大、后来删空的表仍可在后台释放。创建者一次退出时，如果遗留超过 64 张表、已分配桶的容量总和超过 1,024，或键值合计超过 1 MiB，整批会交给后台线程。表占用的域配额在存储交还分配器后归还。如果同域的资源句柄均已占满，申请新句柄需等待回收。服务关闭会等待后台释放完成。
+module table.
 export_all.
 
-/// 创建当前 Actor 拥有的分片表。上限分别为 1,048,576 条和 64 MiB。
+/// 创建按需增长的表，容量由可用内存决定。
+new(): Result<u64, String> ->
+    std::table::new_unbounded().
+
+/// 创建当前 Actor 拥有的分片表。容量按调用者显式指定的条数和键值字节数执行。
 new(max_entries: u64, max_bytes: u64): Result<u64, String> ->
     std::table::new(max_entries, max_bytes).
 
@@ -93,35 +97,161 @@ get_counter(table: u64, key: Binary): Result<Option<i64>, String> ->
 update_counter(table: u64, key: Binary, delta: i64): Result<i64, String> ->
     std::table::update_counter(table, key, delta).
 
-/// 按输入顺序返回各键的独立快照，最多 256 个键、512 KiB 输出。
+/// 按输入顺序返回各键的独立快照。
 get_many(table: u64, keys: Vec<Binary>): Result<Vec<Option<Binary>>, String> ->
     std::table::get_many(table, keys).
 
-/// 按顺序写入，返回已写入的前缀长度。遇到表配额停止。最多 256 对、512 KiB 输入。
+/// 按顺序写入，返回已写入的前缀长度。触及表配额时停止。
 put_many(table: u64, keys: Vec<Binary>, values: Vec<Binary>): Result<u64, String> ->
     std::table::put_many(table, keys, values).
 
-/// 将任意 Term 变体编码为不超过 4096 字节的键。键比较按 UCT 字节，包括类型标签和 Map 插入顺序。
-key(value: std_term::Term): Result<Binary, String> ->
-    encoded = std_term:term_to_binary(value)?,
-    if len(encoded) <= 4096 -> Ok(encoded); _ -> Err("encoded table key exceeds 4096 bytes") end.
+/// 将任意 Term 变体编码为二进制键。键比较按 UCT 字节，包括类型标签和 Map 插入顺序。
+key(value: term::Term): Result<Binary, String> ->
+    term:term_to_binary(value).
 
 /// 编码完整 Term，成功后一次替换目标条目。
-put_term(table: u64, key: Binary, value: std_term::Term): Result<bool, String> ->
-    bytes = std_term:term_to_binary(value)?,
+put_term(table: u64, key: Binary, value: term::Term): Result<bool, String> ->
+    bytes = term:term_to_binary(value)?,
     std::table::put(table, key, bytes).
 
 /// 读取并还原 Term，使用标准解码器的默认 atom 集合。
-get_term(table: u64, key: Binary): Result<Option<std_term::Term>, String> ->
+get_term(table: u64, key: Binary): Result<Option<term::Term>, String> ->
     case std::table::get(table, key)? of
-        Some(bytes) -> value = std_term:binary_to_term(bytes)?, Ok(Some(value));
+        Some(bytes) -> value = term:binary_to_term(bytes)?, Ok(Some(value));
         None -> Ok(None)
     end.
 
 /// 读取包含业务 atom 的 Term。allowed 列出额外允许的 atom。
-get_term_with_atoms(table: u64, key: Binary, allowed: Vec<atom>): Result<Option<std_term::Term>, String> ->
+get_term_with_atoms(table: u64, key: Binary, allowed: Vec<atom>): Result<Option<term::Term>, String> ->
     case std::table::get(table, key)? of
-        Some(bytes) -> value = std_term:binary_to_term_with_atoms(bytes, allowed)?, Ok(Some(value));
+        Some(bytes) -> value = term:binary_to_term_with_atoms(bytes, allowed)?, Ok(Some(value));
         None -> Ok(None)
     end.
 
+/// 返回当前表内条目数量。
+size(table: u64): Result<u64, String> ->
+    std::table::len(table).
+
+/// 返回当前表已占用的逻辑键值字节数。
+used_bytes(table: u64): Result<u64, String> ->
+    std::table::used_bytes(table).
+
+/// 清空全表并返回删除的条目数量。
+clear(table: u64): Result<u64, String> ->
+    std::table::clear(table).
+
+/// 有界分片游标扫描。cursor=0 表示从头开始；返回的新 cursor=0 表示扫描结束。
+scan(table: u64, cursor: u64, limit: u64): Result<{u64, Vec<{Binary, Binary}>}, String> ->
+    std::table::scan(table, cursor, limit).
+
+/// 设置访问权限："public"、"protected" 或 "private"（仅创建者可修改）。
+set_access(table: u64, mode: String): Result<bool, String> ->
+    std::table::set_access(table, mode).
+
+/// 为表注册域内唯一名称（1..=128 字节）。名称已被占用返回 false。
+register_name(table: u64, name: String): Result<bool, String> ->
+    std::table::register_name(table, name).
+
+/// 按名称查找同域已注册的 set 表句柄。
+lookup_name(name: String): Result<Option<u64>, String> ->
+    std::table::whereis(name).
+
+/// 返回当前 Actor 的域内所有者 ID（同时登记为可接收表移交/继承的活跃 Actor）。
+self_id(): Result<u64, String> ->
+    std::table::self_id().
+
+/// 返回当前表的所有者 Actor ID。
+owner_id(table: u64): Result<u64, String> ->
+    std::table::owner_id(table).
+
+/// 设置继承 Actor（ETS `heir`）。创建者退出时表将自动移交给该继承者；传入 0 可清除继承者。
+set_heir(table: u64, heir: u64): Result<bool, String> ->
+    std::table::set_heir(table, heir).
+
+/// 立即将表的所有权移交给同域另一活跃 Actor（ETS `give_away`）。
+give_away(table: u64, new_owner: u64): Result<bool, String> ->
+    std::table::give_away(table, new_owner).
+
+/// MEM-16: 返回当前运行域共享表内存归因 `{table_count, live_entries, live_bytes, reserved_bytes}`。
+memory_stats(): Result<{u64, u64, u64, u64}, String> ->
+    std::table::memory_stats().
+
+/// 类型化便捷接口：按 String 键写入 String 值（UTF-8 自动编解码）。
+put_str(table: u64, key: String, value: String): Result<bool, String> ->
+    std::table::put(table, std::text::encode_utf8(key), std::text::encode_utf8(value)).
+
+/// 类型化便捷接口：按 String 键读取 String 值。
+get_str(table: u64, key: String): Result<Option<String>, String> ->
+    case std::table::get(table, std::text::encode_utf8(key))? of
+        Some(bytes) -> decoded = std::text::decode_utf8(bytes)?, Ok(Some(decoded));
+        None -> Ok(None)
+    end.
+
+/// 类型化便捷接口：按 String 键删除条目。
+remove_str(table: u64, key: String): Result<bool, String> ->
+    std::table::remove(table, std::text::encode_utf8(key)).
+
+/// 类型化便捷接口：按 String 键写入大端 8 字节 u64 值。
+put_u64(table: u64, key: String, value: u64): Result<bool, String> ->
+    std::table::put(table, std::text::encode_utf8(key), <<value:64/big>>).
+
+/// 类型化便捷接口：按 String 键读取大端 8 字节 u64 值。
+get_u64(table: u64, key: String): Result<Option<u64>, String> ->
+    case std::table::get(table, std::text::encode_utf8(key))? of
+        Some(<<v:64/big>>) -> Ok(Some(v));
+        Some(_) -> Err("invalid u64 table value length");
+        None -> Ok(None)
+    end.
+
+/// 类型化便捷接口：按 String 键写入大端 8 字节 i64 值。
+put_i64(table: u64, key: String, value: i64): Result<bool, String> ->
+    std::table::put(table, std::text::encode_utf8(key), <<value:64/signed-big>>).
+
+/// 类型化便捷接口：按 String 键读取大端 8 字节 i64 值。
+get_i64(table: u64, key: String): Result<Option<i64>, String> ->
+    case std::table::get(table, std::text::encode_utf8(key))? of
+        Some(<<v:64/signed-big>>) -> Ok(Some(v));
+        Some(_) -> Err("invalid i64 table value length");
+        None -> Ok(None)
+    end.
+
+/// 类型化便捷接口：按 String 键写入 1 字节 bool 值。
+put_bool(table: u64, key: String, value: bool): Result<bool, String> ->
+    b: u64 = if value -> 1; _ -> 0 end,
+    std::table::put(table, std::text::encode_utf8(key), <<b:8>>).
+
+/// 类型化便捷接口：按 String 键读取 1 字节 bool 值。
+get_bool(table: u64, key: String): Result<Option<bool>, String> ->
+    case std::table::get(table, std::text::encode_utf8(key))? of
+        Some(<<0:8>>) -> Ok(Some(false));
+        Some(<<1:8>>) -> Ok(Some(true));
+        Some(_) -> Err("invalid bool table value");
+        None -> Ok(None)
+    end.
+
+/// 类型化便捷接口：按大端 8 字节 u64 键写入 u64 值（走 JIT 融合快路径）。
+put_u64_by_u64(table: u64, key: u64, value: u64): Result<bool, String> ->
+    std::table::put(table, <<key:64/big>>, <<value:64/big>>).
+
+/// 类型化便捷接口：按大端 8 字节 u64 键读取 u64 值（走 JIT 融合快路径）。
+get_u64_by_u64(table: u64, key: u64): Result<Option<u64>, String> ->
+    case std::table::get(table, <<key:64/big>>)? of
+        Some(<<v:64/big>>) -> Ok(Some(v));
+        Some(_) -> Err("invalid u64 table value length");
+        None -> Ok(None)
+    end.
+
+/// 类型化便捷接口：按大端 8 字节 u64 键写入 String 值。
+put_str_by_u64(table: u64, key: u64, value: String): Result<bool, String> ->
+    std::table::put(table, <<key:64/big>>, std::text::encode_utf8(value)).
+
+/// 类型化便捷接口：按大端 8 字节 u64 键读取 String 值。
+get_str_by_u64(table: u64, key: u64): Result<Option<String>, String> ->
+    case std::table::get(table, <<key:64/big>>)? of
+        Some(bytes) -> decoded = std::text::decode_utf8(bytes)?, Ok(Some(decoded));
+        None -> Ok(None)
+    end.
+
+/// 类型化便捷接口：按大端 8 字节 u64 键删除条目。
+remove_u64(table: u64, key: u64): Result<bool, String> ->
+    std::table::remove(table, <<key:64/big>>).

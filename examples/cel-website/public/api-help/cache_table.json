@@ -1,0 +1,233 @@
+{
+  "cache_table:new/2": {
+    "description": {
+      "zh": "创建按条目数和逻辑字节数限容的缓存表，达到容量时按采样 LRU 策略淘汰条目。",
+      "en": "Create an actor-owned table with limits on the number of entries and total key and value bytes."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    cache_table:size(t).\n",
+      "previousDefault": "7xtq07",
+      "execution": "online"
+    }
+  },
+  "cache_table:close/1": {
+    "description": {
+      "zh": "由所有者关闭表，使原句柄和已登记的名称失效。",
+      "en": "Close the table and invalidate its handles. Closing a table already closed returns false."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    cache_table:close(t).\n",
+      "previousDefault": "oebzk6",
+      "execution": "online"
+    }
+  },
+  "cache_table:size/1": {
+    "description": {
+      "zh": "返回目前登记的条目数。",
+      "en": "Return the current number of entries."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:size(t).\n",
+      "previousDefault": "1hzf75j",
+      "execution": "online"
+    }
+  },
+  "cache_table:used_bytes/1": {
+    "description": {
+      "zh": "返回表为数据负载记账的逻辑字节数。",
+      "en": "Return the number of logical bytes occupied by the stored keys and values."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:used_bytes(t).\n",
+      "previousDefault": "2gzinb",
+      "execution": "online"
+    }
+  },
+  "cache_table:clear/1": {
+    "description": {
+      "zh": "删除表内所有条目，返回实际删除的数量，表句柄仍然有效。",
+      "en": "Remove all entries and return the number removed."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:clear(t).\n",
+      "previousDefault": "1cgk3pd",
+      "execution": "online"
+    }
+  },
+  "cache_table:set_access/2": {
+    "description": {
+      "zh": "由所有者设置表的访问模式，可取 public、protected 或 private。",
+      "en": "Set access to public, protected or private. Only the owner can change the mode."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    cache_table:set_access(t, \"private\").\n",
+      "previousDefault": "19dcxe3",
+      "execution": "online"
+    }
+  },
+  "cache_table:register_name/2": {
+    "description": {
+      "zh": "为表登记域内名称。名称已被占用时返回 false。",
+      "en": "Register a domain-local name of 1 to 128 bytes. Return false if that name is taken."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    cache_table:register_name(t, \"scoreboard\").\n",
+      "previousDefault": "1r5l996",
+      "execution": "online"
+    }
+  },
+  "cache_table:lookup_name/1": {
+    "description": {
+      "zh": "按名称查找同一运行域内的表句柄，未登记时返回 None。",
+      "en": "Look up a registered table of this kind in the current runtime domain."
+    },
+    "example": {
+      "source": "main(): Result<Option<u64>, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:register_name(t, \"scoreboard\")?,\n    cache_table:lookup_name(\"scoreboard\").\n",
+      "previousDefault": "ofjfa0",
+      "execution": "online"
+    }
+  },
+  "cache_table:self_id/0": {
+    "description": {
+      "zh": "返回当前 Actor 的域内所有者 ID，可用于表的继承与移交。",
+      "en": "Return the current actor’s domain-local ID and register it as eligible to receive table ownership."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    cache_table:self_id().\n",
+      "previousDefault": "1d4d7fg",
+      "execution": "online"
+    }
+  },
+  "cache_table:owner_id/1": {
+    "description": {
+      "zh": "返回当前拥有此表的 Actor ID。",
+      "en": "Return the domain-local ID of the actor that currently owns the table."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    cache_table:owner_id(t).\n",
+      "previousDefault": "1l1agcj",
+      "execution": "online"
+    }
+  },
+  "cache_table:set_heir/2": {
+    "description": {
+      "zh": "指定所有者退出时接管表的 Actor，传入 0 可清除继承者。",
+      "en": "Name the actor that will inherit the table when the owner exits. Pass 0 to clear the heir."
+    },
+    "example": {
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> cache_table:self_id().\n    Close(t: u64): Result<bool, String> -> cache_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    peer_id = call(peer, Recipient::Id())?,\n    cache_table:set_heir(t, peer_id).\n",
+      "previousDefault": "39iouy",
+      "execution": "online"
+    }
+  },
+  "cache_table:give_away/2": {
+    "description": {
+      "zh": "将所有权立即移交给同一运行域内的另一活跃 Actor。",
+      "en": "Transfer ownership immediately to another live actor in this runtime domain."
+    },
+    "example": {
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> cache_table:self_id().\n    Close(t: u64): Result<bool, String> -> cache_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    peer_id = call(peer, Recipient::Id())?,\n    _ = cache_table:give_away(t, peer_id)?,\n    call(peer, Recipient::Close(t)).\n",
+      "previousDefault": "81nj9l",
+      "execution": "online"
+    }
+  },
+  "cache_table:put/3": {
+    "description": {
+      "zh": "写入或替换不设过期时间的缓存值。",
+      "en": "Store the value without an expiry. At capacity the cache can evict entries using sampled recency."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    cache_table:put(t, <<\"score\">>, <<\"gold\">>).\n",
+      "previousDefault": "usqyfa",
+      "execution": "online"
+    }
+  },
+  "cache_table:put_ex/4": {
+    "description": {
+      "zh": "写入缓存并设置以毫秒计的存活时间，ttl_ms 为 0 表示不过期。",
+      "en": "Store the value with a time to live in milliseconds."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000).\n",
+      "previousDefault": "12clo1v",
+      "execution": "online"
+    }
+  },
+  "cache_table:get/2": {
+    "description": {
+      "zh": "读取尚未过期的缓存值，键缺失或已过期时返回 None。",
+      "en": "Read a live cached value. Missing and expired entries return None."
+    },
+    "example": {
+      "source": "main(): Result<Option<Binary>, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:get(t, <<\"score\">>).\n",
+      "previousDefault": "1w7ff8r",
+      "execution": "online"
+    }
+  },
+  "cache_table:ttl/2": {
+    "description": {
+      "zh": "返回剩余存活毫秒数。永不过期的条目返回 Some(0)，不存在或已过期的条目返回 None。",
+      "en": "Read remaining lifetime in milliseconds. Some(0) denotes a persistent entry. Missing and expired entries return None."
+    },
+    "example": {
+      "source": "main(): Result<Option<u64>, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:ttl(t, <<\"score\">>).\n",
+      "previousDefault": "e162a7",
+      "execution": "online"
+    }
+  },
+  "cache_table:persist/2": {
+    "description": {
+      "zh": "移除有效条目的过期时间，键缺失或已过期时返回 false。",
+      "en": "Clear the expiry on a live entry and return whether the key was live."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:persist(t, <<\"score\">>).\n",
+      "previousDefault": "e4u2mj",
+      "execution": "online"
+    }
+  },
+  "cache_table:touch/2": {
+    "description": {
+      "zh": "刷新有效条目的最近访问时间以供 LRU 淘汰使用，保留原有过期期限。",
+      "en": "Refresh the recency of a live entry for eviction purposes."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:touch(t, <<\"score\">>).\n",
+      "previousDefault": "1lni9ts",
+      "execution": "online"
+    }
+  },
+  "cache_table:remove/2": {
+    "description": {
+      "zh": "删除指定键，返回是否实际移除了条目。",
+      "en": "Remove the cached key and report whether it was removed."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:remove(t, <<\"score\">>).\n",
+      "previousDefault": "1gn7zyb",
+      "execution": "online"
+    }
+  },
+  "cache_table:evict_expired/2": {
+    "description": {
+      "zh": "在扫描预算内主动清除至多 budget 个过期条目，返回实际清除数。",
+      "en": "Evict expired entries within the supplied work budget and return the number removed."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:evict_expired(t, 4).\n",
+      "previousDefault": "cfl81f",
+      "execution": "online"
+    }
+  },
+  "cache_table:stats/1": {
+    "description": {
+      "zh": "返回 `{hits, misses, evictions, expirations}` 缓存统计四元组。",
+      "en": "Return the cumulative counts of hits, misses, evictions and expirations, in that order."
+    },
+    "example": {
+      "source": "main(): Result<{u64, u64, u64, u64}, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:stats(t).\n",
+      "previousDefault": "1b94axo",
+      "execution": "online"
+    }
+  }
+}

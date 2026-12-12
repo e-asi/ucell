@@ -1,21 +1,19 @@
 // Direct execution development source; native/VM execution deferred.
-keep<T>(value:T)->T { return value; }
+keep<T>(value:T): T -> value.
 
-factorial(value:u64)->u64 {
-    if value<=1  ->  return 1;  end
-    return value*factorial(value-1);
-}
+factorial(value:u64): u64 ->
+    if value<=1  ->  return 1;  end,
+    value*factorial(value-1).
 
 struct Document { title:String, tags:Vec<String>, bytes:Binary }
 
-main()->Map<String,u64> {
-    tags:Vec<String>=vec_new();
-    vec_push(tags,keep("alpha"));
-    vec_push(tags,keep("beta"));
-    document=Document{title:keep("Typed MIR execution"),tags:tags,bytes:<<0,255,42>>};
-    print(document.title);print("\n");
-    moved=keep(document);
-    results:Map<String,u64>=#{"factorial"=>factorial(6),"tags"=>len(moved.tags)};
-    map_put(results,"bytes",len(binary_concat(moved.bytes,<<10>>)));
-    return results;
-}
+main(): Map<String,u64> ->
+    tags:Vec<String>=vec_new(),
+    vec_push(tags,keep("alpha")),
+    vec_push(tags,keep("beta")),
+    document=Document{title:keep("Typed MIR execution"),tags:tags,bytes:<<0,255,42>>},
+    print(document.title), print("\n"),
+    moved=keep(document),
+    results:Map<String,u64>=#{"factorial"=>factorial(6),"tags"=>len(moved.tags)},
+    map_put(results,"bytes",len(binary_concat(moved.bytes,<<10>>))),
+    results.

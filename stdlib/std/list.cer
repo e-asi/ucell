@@ -1,6 +1,6 @@
 //! 不可变单向链表模块，配合 `[a, b | tail]` 字面量与模式匹配使用。
-module std_list.
-export [List, Link, new/0, cons/2, uncons/1].
+module list.
+export [List, Link, new/0, cons/2, uncons/1, from_vec/1, to_vec/1, foldl/3, foldr/3, map/2, filter/2].
 
 /// 递归单向链表：`Empty` 为空表，`Cons` 为表头与尾部链接。
 enum List<T> { Empty, Cons(Link<T>) }
@@ -21,9 +21,9 @@ cons<T>(head: T, tail: List<T>): Result<List<T>, String> ->
 uncons<T>(list: List<T>): Result<Option<{T, List<T>}>, String> ->
     case list of
         List::Empty -> Ok(None);
-        List::Cons(link) ->
-            tail: List<T> = heap_unbox(clone(link.tail))?,
-            Ok(Some({link.head, tail}))
+        List::Cons(Link { head, tail }) ->
+            unboxed: List<T> = heap_unbox(tail)?,
+            Ok(Some({head, unboxed}))
     end.
 
 // Private linker target for the compiler-generated tail binding.
@@ -67,6 +67,27 @@ skip_pattern_prefix<T>(list: List<T>, count: u64): List<T> ->
     },
     rest.
 
+
+pattern_is_cons<T>(list: List<T>): u64 ->
+    case list of
+        List::Empty -> 0;
+        List::Cons(_) -> 1
+    end.
+
+pattern_head<T>(list: List<T>): T ->
+    case list of
+        List::Cons(link) -> link.head;
+        List::Empty ->
+            assert(false),
+            pattern_head(List::Empty)
+    end.
+
+pattern_tail<T>(list: List<T>): List<T> ->
+    case list of
+        List::Cons(link) -> read_pattern_tail(link.tail);
+        List::Empty -> List::Empty
+    end.
+
 // Private constructor used by list literals, which produce a List<T> directly.
 build_literal_link<T>(head: T, tail: List<T>): List<T> ->
     built: Result<List<T>, String> = cons(head, tail),
@@ -76,3 +97,46 @@ build_literal_link<T>(head: T, tail: List<T>): List<T> ->
             assert(false),
             List::Empty
     end.
+
+/// 从向量末尾向前构造链表，保留输入顺序。
+from_vec<T>(xs: Vec<T>): Result<List<T>, String> ->
+    acc: List<T> = new(),
+    i = len(xs),
+    while i > 0 { i -= 1; acc = cons(clone(xs[i]), acc)?; },
+    Ok(acc).
+
+/// 按链接顺序生成向量，传播堆节点读取错误。
+to_vec<T>(xs: List<T>): Result<Vec<T>, String> ->
+    out: Vec<T> = vec:new(),
+    rest = xs,
+    while true {
+        case uncons(rest)? of
+            Some({x, tail}) -> vec:push(out, x), rest = tail;
+            None -> return Ok(out);
+        end;
+    },
+    Ok(out).
+
+/// 从表头开始累加，保留空表的初值。
+foldl<T, A>(f: Fn<T, A, A>, initial: A, xs: List<T>): Result<A, String> ->
+    rest = xs,
+    acc = initial,
+    while true {
+        case uncons(rest)? of
+            Some({x, tail}) -> acc = f(x, acc), rest = tail;
+            None -> return Ok(acc);
+        end;
+    },
+    Ok(acc).
+
+/// 从尾部开始折叠，回调接收元素和累加值。
+foldr<T, A>(f: Fn<T, A, A>, initial: A, xs: List<T>): Result<A, String> ->
+    Ok(lists:foldr(f, initial, to_vec(xs)?)).
+
+/// 转换链表元素并按原顺序构造结果链表。
+map<T, U>(f: Fn<T, U>, xs: List<T>): Result<List<U>, String> ->
+    from_vec(lists:map(f, to_vec(xs)?)).
+
+/// 返回满足谓词的元素组成的链表。
+filter<T>(pred: Fn<T, bool>, xs: List<T>): Result<List<T>, String> ->
+    from_vec(lists:filter(pred, to_vec(xs)?)).

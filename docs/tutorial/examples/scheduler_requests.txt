@@ -1,0 +1,7 @@
+Ready(1250)
+Schedule(1, 1000, 250)
+Schedule(2, 1000, 500)
+Schedule(3, 1100, 150)
+Ready(1250)
+Ready(1500)
+:stop

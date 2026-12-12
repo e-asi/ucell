@@ -1,41 +1,37 @@
-module list_literal_patterns;
-import std.list;
+module list_literal_patterns.
+import list;
 
-value_after_marker() -> List<i64> {
-    print("once");
-    [1, 42]
-}
+value_after_marker(): List<i64> ->
+    print("once"),
+    [1, 42].
 
-number(items: List<i64>) -> i64 {
-    return case items of
+number(items: List<i64>): i64 ->
+    case items of
         [1, 99] -> 99;
         [1, b] -> b;
         [2, b] -> b + 1;
         [-1, b] -> -b;
         _ -> 0
-    end;
-}
+    end.
 
-payload(items: List<atom>) -> List<atom> {
+payload(items: List<atom>): List<atom> ->
     case items of
         ['ready' | tail] -> tail;
         ['waiting' | _] -> [];
         _ -> ['unknown']
-    end
-}
+    end.
 
-main() -> i64 {
-    assert(number(value_after_marker()) == 42);
-    assert(number([2, 41]) == 42);
-    assert(number([-1, -42]) == 42);
-    assert(number([1]) == 0);
-    assert(number([1, 42, 0]) == 0);
-    ready = payload(['ready', 'ok']);
-    assert(case ready of ['ok'] -> true; _ -> false end);
-    waiting = payload(['waiting', 'ok']);
-    assert(case waiting of [] -> true; _ -> false end);
-    bytes: List<u8> = [1, 42];
-    assert(case bytes of [1, value] -> value == 42; _ -> false end);
-    assert(case [true, false] of [true, false] -> true; _ -> false end);
-    42
-}
+main(): i64 ->
+    assert(number(value_after_marker()) == 42),
+    assert(number([2, 41]) == 42),
+    assert(number([-1, -42]) == 42),
+    assert(number([1]) == 0),
+    assert(number([1, 42, 0]) == 0),
+    ready = payload(['ready', 'ok']),
+    assert(case ready of ['ok'] -> true; _ -> false end),
+    waiting = payload(['waiting', 'ok']),
+    assert(case waiting of [] -> true; _ -> false end),
+    bytes: List<u8> = [1, 42],
+    assert(case bytes of [1, value] -> value == 42; _ -> false end),
+    assert(case [true, false] of [true, false] -> true; _ -> false end),
+    42.

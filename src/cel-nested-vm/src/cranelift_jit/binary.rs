@@ -1,0 +1,1655 @@
+//! Managed `Binary` (`CowBinary`: inline small-bytes up to 23 bytes, or `Arc<Vec<u8>>` + `(start, end)` sub-binary view)
+//! runtime helpers for Tier 1 Cranelift JIT.
+//!
+//! - Small binaries (<= 23 bytes, including 8-byte keys/values `<<i:64/big>>`) stay inline with zero heap allocation.
+//! - `binary:slice` and `rest/binary` pattern matching are O(1) zero-copy sub-binary views.
+//! - `clone(bin)` is an O(1) inline copy or `Arc::clone` with zero byte copy.
+//! - `binary:push` / `binary:push_pair` append in-place in O(1) when inline or exclusively owned.
+
+use std::cell::UnsafeCell;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use celc_mir::sum_layout::max_heap_bytes;
+
+#[derive(Debug)]
+struct SharedInner {
+    buf: UnsafeCell<Vec<u8>>,
+    pinned: AtomicBool,
+}
+
+/// Thread-safe handle for copy-on-write byte buffers owned by a single active
+/// (possibly suspended and work-stolen) JIT invocation. Views never escape a
+/// single `JitContext` concurrently across threads; `Arc` ensures atomic
+/// reference counting when a suspended invocation migrates between workers.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedBytes(Arc<SharedInner>);
+
+// SAFETY: A `JitContext` (and every `CowBinary` inside it) is exclusively owned
+// by one worker thread at a time; migrating it between workers transfers sole
+// ownership of all handles sharing `SharedBytes`.
+unsafe impl Send for SharedBytes {}
+
+impl SharedBytes {
+    #[inline]
+    #[allow(clippy::arc_with_non_send_sync)]
+    fn new(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(SharedInner {
+            buf: UnsafeCell::new(bytes),
+            pinned: AtomicBool::new(false),
+        }))
+    }
+    #[inline]
+    fn get(&self) -> *mut Vec<u8> {
+        self.0.buf.get()
+    }
+    #[inline]
+    fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+    #[inline]
+    fn as_ptr(&self) -> *const SharedInner {
+        Arc::as_ptr(&self.0)
+    }
+    #[inline]
+    fn is_pinned(&self) -> bool {
+        self.0.pinned.load(Ordering::Relaxed)
+    }
+    #[inline]
+    fn mark_pinned(&self) {
+        self.0.pinned.store(true, Ordering::Relaxed);
+    }
+}
+
+use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
+
+pub(super) const INLINE_BIN_CAP: usize = 23;
+
+#[derive(Clone, Debug)]
+pub enum CowBinary {
+    Inline {
+        len: u8,
+        buf: [u8; INLINE_BIN_CAP],
+    },
+    Shared {
+        // Only the active single-threaded JIT invocation holds these views.
+        // Slices [start..end] are immutable forever; appends only extend past
+        // vec.len() when end == vec.len() and !data.is_pinned(), returning a new handle.
+        data: SharedBytes,
+        start: usize,
+        end: usize,
+    },
+    /// Immutable sub-slice into a `SharedBytes` buffer pinned in `JitContext::pinned_binary_buffers`.
+    /// Zero refcount churn on clone/slice; never mutated in-place (its `binary_caps` is always 0).
+    PinnedSlice {
+        ptr: *const u8,
+        len: usize,
+    },
+    /// Zero-copy view of an immutable `celc_mir::sum_layout::SharedBytes` passed across
+    /// Actor/host boundaries without copying large payloads.
+    External {
+        data: celc_mir::sum_layout::SharedBytes,
+        start: usize,
+        end: usize,
+    },
+    /// Zero-copy view of an immutable `Arc<[u8]>` (e.g. `cel_table::SmallBytes::Heap`)
+    /// returned from shared tables without allocating or copying payload bytes.
+    ArcSlice {
+        data: Arc<[u8]>,
+        start: usize,
+        end: usize,
+    },
+}
+
+// SAFETY: `PinnedSlice` pointers refer exclusively to immutable buffers kept alive by
+// `JitContext::pinned_binary_buffers`, which moves together with `JitContext::binaries`.
+unsafe impl Send for CowBinary {}
+
+impl CowBinary {
+    #[inline]
+    pub fn empty() -> Self {
+        Self::Inline { len: 0, buf: [0; INLINE_BIN_CAP] }
+    }
+
+    #[inline]
+    pub fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() <= INLINE_BIN_CAP {
+            let mut buf = [0u8; INLINE_BIN_CAP];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline { len: bytes.len() as u8, buf }
+        } else {
+            Self::from_vec(bytes.to_vec())
+        }
+    }
+
+    #[inline]
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        if bytes.len() <= INLINE_BIN_CAP {
+            let mut buf = [0u8; INLINE_BIN_CAP];
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            Self::Inline { len: bytes.len() as u8, buf }
+        } else {
+            let end = bytes.len();
+            Self::Shared { data: SharedBytes::new(bytes), start: 0, end }
+        }
+    }
+
+    #[inline]
+    pub fn from_shared(bytes: &celc_mir::sum_layout::SharedBytes) -> Self {
+        let slice = bytes.as_slice();
+        if slice.len() <= INLINE_BIN_CAP {
+            let mut buf = [0u8; INLINE_BIN_CAP];
+            buf[..slice.len()].copy_from_slice(slice);
+            Self::Inline { len: slice.len() as u8, buf }
+        } else {
+            Self::External {
+                data: bytes.clone(),
+                start: 0,
+                end: slice.len(),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn to_shared_bytes(&self) -> celc_mir::sum_layout::SharedBytes {
+        match self {
+            Self::External { data, start, end } if *start == 0 && *end == data.len() => {
+                data.clone()
+            }
+            Self::ArcSlice { data, start, end } if *start == 0 && *end == data.len() => {
+                celc_mir::sum_layout::SharedBytes::from(Arc::clone(data))
+            }
+            _ => celc_mir::sum_layout::SharedBytes::from(self.as_slice()),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..*len as usize],
+            Self::Shared { data, start, end } => unsafe { &(&*data.get())[*start..*end] },
+            Self::PinnedSlice { ptr, len } => {
+                if *len == 0 {
+                    &[]
+                } else {
+                    unsafe { std::slice::from_raw_parts(*ptr, *len) }
+                }
+            }
+            Self::External { data, start, end } => &data.as_slice()[*start..*end],
+            Self::ArcSlice { data, start, end } => &data[*start..*end],
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len as usize,
+            Self::Shared { start, end, .. } => end - start,
+            Self::PinnedSlice { len, .. } => *len,
+            Self::External { start, end, .. } => end - start,
+            Self::ArcSlice { start, end, .. } => end - start,
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn capacity(&self) -> usize {
+        match self {
+            Self::Inline { .. } => INLINE_BIN_CAP,
+            Self::Shared { data, .. } => unsafe { (&*data.get()).capacity() },
+            Self::PinnedSlice { len, .. } => *len,
+            Self::External { start, end, .. } => end - start,
+            Self::ArcSlice { start, end, .. } => end - start,
+        }
+    }
+
+    #[inline]
+    pub fn slice_view(&self, start: usize, end: usize) -> Option<Self> {
+        if start > end || end > self.len() {
+            return None;
+        }
+        let sub_len = end - start;
+        if let Self::PinnedSlice { ptr, .. } = self {
+            let sub_ptr = if sub_len == 0 { *ptr } else { unsafe { ptr.add(start) } };
+            return Some(Self::PinnedSlice { ptr: sub_ptr, len: sub_len });
+        }
+        if sub_len <= INLINE_BIN_CAP {
+            let mut buf = [0u8; INLINE_BIN_CAP];
+            buf[..sub_len].copy_from_slice(&self.as_slice()[start..end]);
+            return Some(Self::Inline { len: sub_len as u8, buf });
+        }
+        match self {
+            Self::Inline { .. } => unreachable!("sub_len > INLINE_BIN_CAP"),
+            Self::PinnedSlice { .. } => unreachable!(),
+            Self::Shared { data, start: base, .. } => Some(Self::Shared {
+                data: data.clone(),
+                start: *base + start,
+                end: *base + end,
+            }),
+            Self::External { data, start: base, .. } => Some(Self::External {
+                data: data.clone(),
+                start: *base + start,
+                end: *base + end,
+            }),
+            Self::ArcSlice { data, start: base, .. } => Some(Self::ArcSlice {
+                data: Arc::clone(data),
+                start: *base + start,
+                end: *base + end,
+            }),
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.as_slice().to_vec()
+    }
+}
+
+impl Deref for CowBinary {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+const BIN_CHUNK_SHIFT: usize = 10;
+const BIN_CHUNK_SIZE: usize = 1 << BIN_CHUNK_SHIFT;
+const BIN_CHUNK_MASK: usize = BIN_CHUNK_SIZE - 1;
+
+/// Segmented arena for `CowBinary` values with stable element addresses.
+/// Inline binary buffers (`CowBinary::Inline`) never relocate on growth, so
+/// `JitContext::binary_headers` pointers remain valid without O(N) fixups.
+#[derive(Default)]
+pub struct BinaryPool {
+    chunks: Vec<Vec<CowBinary>>,
+    len: usize,
+}
+
+impl BinaryPool {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { chunks: Vec::new(), len: 0 }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.chunks.len() << BIN_CHUNK_SHIFT
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&CowBinary> {
+        if idx >= self.len {
+            return None;
+        }
+        Some(&self.chunks[idx >> BIN_CHUNK_SHIFT][idx & BIN_CHUNK_MASK])
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, idx: usize) -> Option<&mut CowBinary> {
+        if idx >= self.len {
+            return None;
+        }
+        Some(&mut self.chunks[idx >> BIN_CHUNK_SHIFT][idx & BIN_CHUNK_MASK])
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: CowBinary) {
+        let c = self.len >> BIN_CHUNK_SHIFT;
+        if c == self.chunks.len() {
+            self.chunks.push(Vec::with_capacity(BIN_CHUNK_SIZE));
+        }
+        self.chunks[c].push(value);
+        self.len += 1;
+    }
+
+    /// # Safety
+    /// Caller must ensure `self.len < self.capacity()`.
+    #[inline(always)]
+    pub unsafe fn push_unchecked_ptr(&mut self, value: CowBinary) -> *const CowBinary {
+        let id = self.len;
+        let c = id >> BIN_CHUNK_SHIFT;
+        let off = id & BIN_CHUNK_MASK;
+        let chunk = self.chunks.get_unchecked_mut(c);
+        let slot = chunk.as_mut_ptr().add(off);
+        slot.write(value);
+        chunk.set_len(off + 1);
+        self.len = id + 1;
+        slot
+    }
+
+    /// Truncate logical length to `new_len` while retaining allocated chunk
+    /// capacities so subsequent pushes reuse hot L2/L3 memory without reallocating.
+    pub fn truncate(&mut self, new_len: usize) {
+        if new_len >= self.len {
+            return;
+        }
+        let start_chunk = new_len >> BIN_CHUNK_SHIFT;
+        let start_off = new_len & BIN_CHUNK_MASK;
+        let end_chunk = (self.len - 1) >> BIN_CHUNK_SHIFT;
+        self.chunks[start_chunk].truncate(start_off);
+        for chunk in &mut self.chunks[start_chunk + 1..=end_chunk] {
+            chunk.clear();
+        }
+        self.len = new_len;
+    }
+
+    pub fn try_reserve(&mut self, extra: usize) -> Result<(), std::collections::TryReserveError> {
+        let target = self.len.saturating_add(extra);
+        let need_chunks = (target.saturating_add(BIN_CHUNK_MASK)) >> BIN_CHUNK_SHIFT;
+        if need_chunks > self.chunks.len() {
+            self.chunks.try_reserve(need_chunks - self.chunks.len())?;
+            while self.chunks.len() < need_chunks {
+                let mut v = Vec::new();
+                v.try_reserve_exact(BIN_CHUNK_SIZE)?;
+                self.chunks.push(v);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reserve(&mut self, extra: usize) {
+        let target = self.len.saturating_add(extra);
+        let need_chunks = (target.saturating_add(BIN_CHUNK_MASK)) >> BIN_CHUNK_SHIFT;
+        if need_chunks > self.chunks.len() {
+            self.chunks.reserve(need_chunks - self.chunks.len());
+            while self.chunks.len() < need_chunks {
+                self.chunks.push(Vec::with_capacity(BIN_CHUNK_SIZE));
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        let used_chunks = (self.len + BIN_CHUNK_MASK) >> BIN_CHUNK_SHIFT;
+        for chunk in self.chunks.iter_mut().take(used_chunks) {
+            chunk.clear();
+        }
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = &CowBinary> {
+        self.chunks.iter().flat_map(|c| c.iter())
+    }
+}
+
+impl std::ops::Index<usize> for BinaryPool {
+    type Output = CowBinary;
+    #[inline]
+    fn index(&self, idx: usize) -> &Self::Output {
+        &self.chunks[idx >> BIN_CHUNK_SHIFT][idx & BIN_CHUNK_MASK]
+    }
+}
+
+impl std::ops::IndexMut<usize> for BinaryPool {
+    #[inline]
+    fn index_mut(&mut self, idx: usize) -> &mut Self::Output {
+        &mut self.chunks[idx >> BIN_CHUNK_SHIFT][idx & BIN_CHUNK_MASK]
+    }
+}
+
+#[inline]
+fn check_alloc(ctx: &mut JitContext, extra_bytes: usize) -> bool {
+    if ctx.max_memory_bytes == usize::MAX {
+        ctx.heap_bytes = ctx.heap_bytes.saturating_add(extra_bytes);
+        return true;
+    }
+    ctx.sync_pure_heap_bytes();
+    let next = ctx.heap_bytes.saturating_add(extra_bytes);
+    if next > ctx.max_memory_bytes {
+        ctx.fault = FAULT_MEMORY;
+        return false;
+    }
+    ctx.heap_bytes = next;
+    true
+}
+
+#[inline]
+fn try_alloc_vec(ctx: &mut JitContext, cap: usize) -> Option<Vec<u8>> {
+    if !check_alloc(ctx, cap) {
+        return None;
+    }
+    let mut owned = Vec::new();
+    if owned.try_reserve(cap).is_err() {
+        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(cap);
+        ctx.fault = FAULT_MEMORY;
+        return None;
+    }
+    Some(owned)
+}
+
+#[inline]
+fn try_reserve_checked(ctx: &mut JitContext, vec: &mut Vec<u8>, extra: usize, charged: usize) -> bool {
+    if vec.try_reserve(extra).is_err() {
+        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(charged);
+        ctx.fault = FAULT_MEMORY;
+        return false;
+    }
+    true
+}
+
+#[inline]
+pub(super) fn binary_slice_headers(headers: &[super::vec::VecHeader<u8>], idx: usize) -> Option<&[u8]> {
+    let hdr = headers.get(idx)?;
+    if hdr.len == 0 {
+        return Some(&[]);
+    }
+    Some(unsafe { std::slice::from_raw_parts(hdr.ptr, hdr.len as usize) })
+}
+
+#[inline]
+pub(super) fn binary_slice<'a>(ctx: &'a JitContext, idx: usize) -> Option<&'a [u8]> {
+    binary_slice_headers(&ctx.binary_headers, idx)
+}
+
+#[inline]
+fn compute_write_cap(view: &CowBinary) -> u64 {
+    match view {
+        CowBinary::Shared { data, start, end } if *start == 0 && data.strong_count() == 1 => {
+            let vec = unsafe { &*data.get() };
+            if vec.len() == *end {
+                vec.capacity().min(max_heap_bytes()) as u64
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+#[inline]
+pub(super) fn sync_binary_len(ctx: &mut JitContext, idx: usize) {
+    let Some(&cap) = ctx.binary_caps.get(idx) else { return; };
+    if cap == 0 {
+        return;
+    }
+    let hdr_len = ctx.binary_headers[idx].len as usize;
+    if let Some(CowBinary::Shared { data, start, end }) = ctx.binaries.get_mut(idx) {
+        if *start == 0 && *end != hdr_len {
+            let vec = unsafe { &mut *data.get() };
+            debug_assert!(hdr_len <= vec.capacity());
+            unsafe { vec.set_len(hdr_len); }
+            *end = hdr_len;
+        }
+    }
+}
+
+#[inline]
+fn invalidate_binary_cap(ctx: &mut JitContext, idx: usize) {
+    sync_binary_len(ctx, idx);
+    if let Some(cap) = ctx.binary_caps.get_mut(idx) {
+        *cap = 0;
+    }
+}
+
+#[inline]
+pub(super) fn push_view(ctx: &mut JitContext, view: CowBinary) -> Option<u64> {
+    if !check_alloc(ctx, size_of::<super::vec::VecHeader<u8>>()) {
+        return None;
+    }
+    let id = ctx.binaries.len();
+    let wcap = compute_write_cap(&view);
+    if id == ctx.binaries.capacity() {
+        if ctx.binaries.try_reserve(BIN_CHUNK_SIZE).is_err() {
+            ctx.fault = FAULT_MEMORY;
+            return None;
+        }
+    }
+    ctx.binaries.push(view);
+    let slice = ctx.binaries[id].as_slice();
+    let hdr_realloc = ctx.binary_headers.len() == ctx.binary_headers.capacity();
+    ctx.binary_headers.push(super::vec::VecHeader {
+        ptr: slice.as_ptr(),
+        len: slice.len() as u64,
+    });
+    if hdr_realloc {
+        ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
+    }
+    let cap_realloc = ctx.binary_caps.len() == ctx.binary_caps.capacity();
+    ctx.binary_caps.push(wcap);
+    if cap_realloc {
+        ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
+    }
+    Some(id as u64)
+}
+
+#[inline]
+pub(super) fn reserve_additional(ctx: &mut JitContext, extra: usize) {
+    if extra == 0 {
+        return;
+    }
+    let len = ctx.binaries.len();
+    if len + extra > ctx.binaries.capacity() {
+        ctx.binaries.reserve(extra);
+    }
+    if len + extra > ctx.binary_headers.capacity() {
+        ctx.binary_headers.reserve(extra);
+        ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
+    }
+    if len + extra > ctx.binary_caps.capacity() {
+        ctx.binary_caps.reserve(extra);
+        ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
+    }
+}
+
+#[inline(always)]
+pub(super) fn push_inline_8(ctx: &mut JitContext, word_bytes: [u8; 8]) -> Option<u64> {
+    let mut buf = [0u8; INLINE_BIN_CAP];
+    buf[..8].copy_from_slice(&word_bytes);
+    let view = CowBinary::Inline { len: 8, buf };
+    let id = ctx.binaries.len();
+    if id < ctx.binaries.capacity()
+        && ctx.binary_headers.len() < ctx.binary_headers.capacity()
+        && ctx.binary_caps.len() < ctx.binary_caps.capacity()
+        && ctx.heap_cells_len == ctx.heap_pure_base_len
+        && ctx.cons_bytes_len == ctx.cons_bytes_base
+    {
+        let next = ctx.heap_bytes.saturating_add(size_of::<super::vec::VecHeader<u8>>());
+        if next > ctx.max_memory_bytes {
+            ctx.fault = FAULT_MEMORY;
+            return None;
+        }
+        ctx.heap_bytes = next;
+        ctx.binaries.push(view);
+        let ptr = match &ctx.binaries[id] {
+            CowBinary::Inline { buf, .. } => buf.as_ptr(),
+            _ => unreachable!(),
+        };
+        ctx.binary_headers.push(super::vec::VecHeader { ptr, len: 8 });
+        ctx.binary_caps.push(0);
+        return Some(id as u64);
+    }
+    push_view(ctx, view)
+}
+
+/// Pushes a slice when caller has already reserved `ctx.binaries` / `ctx.binary_headers`
+/// and pre-checked `ctx.heap_bytes` for the header + any >23B payload.
+#[inline(always)]
+pub(super) fn push_slice_prechecked(ctx: &mut JitContext, bytes: &[u8]) -> u64 {
+    let id = ctx.binaries.len();
+    let len = bytes.len();
+    if len <= INLINE_BIN_CAP {
+        let mut buf = [0u8; INLINE_BIN_CAP];
+        // SAFETY: `len <= INLINE_BIN_CAP`, non-overlapping stack buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr(), len);
+        }
+        let view = CowBinary::Inline { len: len as u8, buf };
+        // SAFETY: caller called `reserve_additional`, so `id < ctx.binaries.capacity()`.
+        let slot = unsafe { ctx.binaries.push_unchecked_ptr(view) };
+        let ptr = match unsafe { &*slot } {
+            CowBinary::Inline { buf, .. } => buf.as_ptr(),
+            _ => unreachable!(),
+        };
+        ctx.binary_headers.push(super::vec::VecHeader { ptr, len: len as u64 });
+        ctx.binary_caps.push(0);
+        return id as u64;
+    }
+    let view = CowBinary::from_vec(bytes.to_vec());
+    let wcap = compute_write_cap(&view);
+    ctx.binaries.push(view);
+    let slice = ctx.binaries[id].as_slice();
+    ctx.binary_headers.push(super::vec::VecHeader {
+        ptr: slice.as_ptr(),
+        len: slice.len() as u64,
+    });
+    ctx.binary_caps.push(wcap);
+    id as u64
+}
+
+pub(super) extern "C" fn jit_binary_mark(ctx: *mut JitContext) -> u64 {
+    let ctx = unsafe { &*ctx };
+    let bin_len = ctx.binaries.len() as u64;
+    let pinned_len = ctx.pinned_binary_buffers.len() as u64;
+    if bin_len >= (1u64 << 44) || pinned_len >= (1u64 << 20) {
+        return u64::MAX;
+    }
+    (bin_len << 20) | pinned_len
+}
+
+pub(super) extern "C" fn jit_vec_map_mark(ctx: *mut JitContext) -> u64 {
+    let ctx = unsafe { &*ctx };
+    let vec_len = ctx.vecs.len() as u64;
+    let map_len = ctx.maps.len() as u64;
+    if vec_len >= (1u64 << 32) || map_len >= (1u64 << 32) {
+        return u64::MAX;
+    }
+    (vec_len << 32) | map_len
+}
+
+pub(super) extern "C" fn jit_binary_rewind(ctx: *mut JitContext, bin_mark: u64, vm_mark: u64, saved_heap: u64) {
+    let ctx = unsafe { &mut *ctx };
+    let min_heap = (saved_heap as usize).min(ctx.heap_bytes);
+    if bin_mark != u64::MAX {
+        let saved_bin_len = (bin_mark >> 20) as usize;
+        let saved_pinned_len = (bin_mark & 0xF_FFFF) as usize;
+        let cur_len = ctx.binaries.len();
+        if saved_bin_len < cur_len {
+            ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+            let freed_count = cur_len - saved_bin_len;
+            let mut freed_bytes = freed_count.saturating_mul(size_of::<super::vec::VecHeader<u8>>());
+            for idx in saved_bin_len..cur_len {
+                if let Some(bin) = ctx.binaries.get(idx) {
+                    match bin {
+                        CowBinary::Shared { data, .. } if data.strong_count() == 1 => {
+                            let cap = unsafe { (&*data.get()).capacity() };
+                            freed_bytes = freed_bytes.saturating_add(cap);
+                        }
+                        CowBinary::ArcSlice { data, .. } => {
+                            freed_bytes = freed_bytes.saturating_add(data.len());
+                        }
+                        CowBinary::External { data, .. } => {
+                            freed_bytes = freed_bytes.saturating_add(data.len());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed_bytes);
+            ctx.binaries.truncate(saved_bin_len);
+            ctx.binary_headers.truncate(saved_bin_len);
+            ctx.binary_caps.truncate(saved_bin_len);
+            if saved_pinned_len < ctx.pinned_binary_buffers.len() {
+                ctx.pinned_binary_buffers.truncate(saved_pinned_len);
+            }
+            for slot in &mut ctx.scratch_bin_handles {
+                if *slot != u64::MAX && (*slot as usize) >= saved_bin_len {
+                    *slot = u64::MAX;
+                }
+            }
+        }
+    }
+    if vm_mark != u64::MAX {
+        let saved_vec_len = (vm_mark >> 32) as usize;
+        let saved_map_len = (vm_mark & 0xFFFF_FFFF) as usize;
+        if saved_vec_len < ctx.vecs.len() {
+            ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+            let mut freed_vec_bytes = 0usize;
+            for v in &ctx.vecs[saved_vec_len..] {
+                freed_vec_bytes = freed_vec_bytes
+                    .saturating_add(v.data.capacity().saturating_mul(size_of::<u64>()));
+            }
+            ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed_vec_bytes);
+            ctx.vecs.truncate(saved_vec_len);
+            ctx.vec_headers.truncate(saved_vec_len);
+            ctx.vec_caps.truncate(saved_vec_len);
+            if ctx.scratch_vec_handle != u64::MAX && (ctx.scratch_vec_handle as usize) >= saved_vec_len {
+                ctx.scratch_vec_handle = u64::MAX;
+            }
+            if ctx.scratch_vec_handle2 != u64::MAX && (ctx.scratch_vec_handle2 as usize) >= saved_vec_len {
+                ctx.scratch_vec_handle2 = u64::MAX;
+            }
+        }
+        if saved_map_len < ctx.maps.len() {
+            ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+            while ctx.maps.len() > saved_map_len {
+                if let Some(m) = ctx.maps.pop() {
+                    if m.is_unique() {
+                        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(m.estimated_bytes());
+                    }
+                }
+            }
+            ctx.map_scalar_headers.truncate(saved_map_len);
+        }
+    }
+    if ctx.heap_bytes < min_heap {
+        ctx.heap_bytes = min_heap;
+    }
+}
+
+/// Pushes a `&cel_table::SmallBytes` when caller has already reserved `ctx.binaries` /
+/// `ctx.binary_headers` / `ctx.binary_caps` and pre-checked `ctx.heap_bytes`.
+/// For >23-byte heap values, shares the underlying `Arc<[u8]>` via `CowBinary::ArcSlice`
+/// with zero heap allocation and zero byte copy.
+#[inline(always)]
+pub(super) fn push_small_bytes_ref_prechecked(
+    ctx: &mut JitContext,
+    bytes: &cel_table::SmallBytes,
+) -> u64 {
+    if let Some(arc) = bytes.as_heap_arc() {
+        let len = arc.len();
+        if len > INLINE_BIN_CAP {
+            let id = ctx.binaries.len();
+            let ptr = arc.as_ptr();
+            ctx.binaries.push(CowBinary::ArcSlice {
+                data: Arc::clone(arc),
+                start: 0,
+                end: len,
+            });
+            ctx.binary_headers.push(super::vec::VecHeader {
+                ptr,
+                len: len as u64,
+            });
+            ctx.binary_caps.push(0);
+            return id as u64;
+        }
+    }
+    push_slice_prechecked(ctx, bytes.as_slice())
+}
+
+#[inline]
+pub(super) extern "C" fn jit_binary_pack_u64(
+    ctx: *mut JitContext,
+    word: u64,
+    little: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let bytes = if little != 0 { word.to_le_bytes() } else { word.to_be_bytes() };
+    push_inline_8(ctx, bytes).unwrap_or(0)
+}
+
+#[inline]
+pub(super) extern "C" fn jit_binary_pack_u64_scratch(
+    ctx: *mut JitContext,
+    slot_idx: u8,
+    word: u64,
+    little: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let bytes = if little != 0 { word.to_le_bytes() } else { word.to_be_bytes() };
+    let si = (slot_idx & 1) as usize;
+    let existing = ctx.scratch_bin_handles[si];
+    if existing != u64::MAX {
+        if let Some(CowBinary::Inline { buf, .. }) = ctx.binaries.get_mut(existing as usize) {
+            buf[..8].copy_from_slice(&bytes);
+            return existing;
+        }
+    }
+    let h = push_inline_8(ctx, bytes).unwrap_or(0);
+    if ctx.fault == 0 {
+        ctx.scratch_bin_handles[si] = h;
+    }
+    h
+}
+
+pub(super) extern "C" fn jit_binary_from_const(
+    ctx: *mut JitContext,
+    const_id: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if ctx.const_bytes.is_null() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let pool = unsafe { &*ctx.const_bytes };
+    let Some(shared) = pool.get(const_id as usize) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let slice: &[u8] = shared.as_ref();
+    if slice.len() <= INLINE_BIN_CAP {
+        return push_inline_n(ctx, slice).unwrap_or(0);
+    }
+    let len = slice.len();
+    push_view(ctx, CowBinary::ArcSlice {
+        data: shared.clone(),
+        start: 0,
+        end: len,
+    }).unwrap_or(0)
+}
+
+pub(super) extern "C" fn jit_binary_concat_const(
+    ctx: *mut JitContext,
+    left: u64,
+    const_id: u64,
+    moved: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if ctx.const_bytes.is_null() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let pool = unsafe { &*ctx.const_bytes };
+    let Some(shared) = pool.get(const_id as usize) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let tail: &[u8] = shared.as_ref();
+    let l_idx = left as usize;
+    if moved != 0 {
+        if let Some(res) = try_append_bytes_in_place(ctx, l_idx, tail) {
+            return res;
+        }
+    }
+    append_bytes_persistent(ctx, l_idx, tail)
+}
+
+pub(super) extern "C" fn jit_fill_ephemeral_blob(
+    ctx: *mut JitContext,
+    slot_idx: u8,
+    word: u64,
+    little: u8,
+    const_id: u64,
+) -> *const u8 {
+    let ctx = unsafe { &mut *ctx };
+    let pool = unsafe { &*ctx.const_bytes };
+    let tail: &[u8] = pool[const_id as usize].as_ref();
+    let total = 8 + tail.len();
+    let buf = &mut ctx.ephemeral_blob_bufs[(slot_idx & 1) as usize];
+    if buf.len() != total {
+        buf.resize(total, 0);
+        // Copy tail once when buffer size changes, or always copy tail if const_id varies
+    }
+    let wbytes = if little != 0 { word.to_le_bytes() } else { word.to_be_bytes() };
+    unsafe {
+        std::ptr::copy_nonoverlapping(wbytes.as_ptr(), buf.as_mut_ptr(), 8);
+        std::ptr::copy_nonoverlapping(tail.as_ptr(), buf.as_mut_ptr().add(8), tail.len());
+    }
+    buf.as_ptr()
+}
+
+pub(super) extern "C" fn jit_binary_pack_u64_concat_const(
+    ctx: *mut JitContext,
+    word: u64,
+    little: u8,
+    const_id: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if ctx.const_bytes.is_null() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let pool = unsafe { &*ctx.const_bytes };
+    let Some(shared) = pool.get(const_id as usize) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let tail: &[u8] = shared.as_ref();
+    let wbytes = if little != 0 { word.to_le_bytes() } else { word.to_be_bytes() };
+    let Some(total) = 8usize.checked_add(tail.len()) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    if total > max_heap_bytes() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    if total <= INLINE_BIN_CAP {
+        let mut buf = [0u8; INLINE_BIN_CAP];
+        buf[..8].copy_from_slice(&wbytes);
+        buf[8..total].copy_from_slice(tail);
+        return push_inline_buf(ctx, buf, total).unwrap_or(0);
+    }
+    let Some(mut owned) = try_alloc_vec(ctx, total) else {
+        return 0;
+    };
+    owned.extend_from_slice(&wbytes);
+    owned.extend_from_slice(tail);
+    push_view(ctx, CowBinary::Shared {
+        data: SharedBytes::new(owned),
+        start: 0,
+        end: total,
+    }).unwrap_or(0)
+}
+
+#[inline]
+pub(super) fn push_slice(ctx: &mut JitContext, bytes: &[u8]) -> Option<u64> {
+    if bytes.len() == 8 {
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(bytes);
+        return push_inline_8(ctx, arr);
+    }
+    push_view(ctx, CowBinary::from_slice(bytes))
+}
+
+#[inline]
+pub(super) fn push_small_bytes(ctx: &mut JitContext, bytes: cel_table::SmallBytes) -> Option<u64> {
+    match bytes.into_heap_arc() {
+        Ok(arc) => {
+            let len = arc.len();
+            if len <= INLINE_BIN_CAP {
+                push_slice(ctx, &arc)
+            } else {
+                push_view(ctx, CowBinary::ArcSlice { data: arc, start: 0, end: len })
+            }
+        }
+        Err(inline) => push_slice(ctx, inline.as_slice()),
+    }
+}
+
+#[inline]
+pub(super) fn push_buffer(ctx: &mut JitContext, bytes: Vec<u8>) -> Option<u64> {
+    push_view(ctx, CowBinary::from_vec(bytes))
+}
+
+pub(super) extern "C" fn jit_binary_new(ctx: *mut JitContext) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    push_view(ctx, CowBinary::empty()).unwrap_or(0)
+}
+
+#[inline]
+fn pin_shared_binary(ctx: &mut JitContext, idx: usize) -> (*const u8, usize) {
+    invalidate_binary_cap(ctx, idx);
+    let (ptr, len) = match &ctx.binaries[idx] {
+        CowBinary::Shared { data, start, end } => {
+            if !data.is_pinned() {
+                data.mark_pinned();
+                ctx.pinned_binary_buffers.push(data.clone());
+            }
+            let base = unsafe { (&*data.get()).as_ptr() };
+            let ptr = unsafe { base.add(*start) };
+            (ptr, end - start)
+        }
+        _ => unreachable!(),
+    };
+    ctx.binaries[idx] = CowBinary::PinnedSlice { ptr, len };
+    (ptr, len)
+}
+
+#[inline(always)]
+fn push_pinned_slice(ctx: &mut JitContext, ptr: *const u8, len: usize) -> Option<u64> {
+    let id = ctx.binaries.len();
+    if id < ctx.binaries.capacity()
+        && ctx.binary_headers.len() < ctx.binary_headers.capacity()
+        && ctx.binary_caps.len() < ctx.binary_caps.capacity()
+        && ctx.heap_cells_len == ctx.heap_pure_base_len
+        && ctx.cons_bytes_len == ctx.cons_bytes_base
+    {
+        let next = ctx.heap_bytes.saturating_add(size_of::<super::vec::VecHeader<u8>>());
+        if next > ctx.max_memory_bytes {
+            ctx.fault = FAULT_MEMORY;
+            return None;
+        }
+        ctx.heap_bytes = next;
+        ctx.binaries.push(CowBinary::PinnedSlice { ptr, len });
+        ctx.binary_headers.push(super::vec::VecHeader { ptr, len: len as u64 });
+        ctx.binary_caps.push(0);
+        return Some(id as u64);
+    }
+    push_view(ctx, CowBinary::PinnedSlice { ptr, len })
+}
+
+pub(super) extern "C" fn jit_binary_clone(ctx: *mut JitContext, handle: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let idx = handle as usize;
+    match ctx.binaries.get(idx) {
+        Some(CowBinary::PinnedSlice { ptr, len }) => {
+            let (ptr, len) = (*ptr, *len);
+            push_pinned_slice(ctx, ptr, len).unwrap_or(0)
+        }
+        Some(CowBinary::Shared { .. }) => {
+            let (ptr, len) = pin_shared_binary(ctx, idx);
+            push_pinned_slice(ctx, ptr, len).unwrap_or(0)
+        }
+        Some(CowBinary::Inline { .. } | CowBinary::External { .. } | CowBinary::ArcSlice { .. }) => {
+            let view = ctx.binaries[idx].clone();
+            push_view(ctx, view).unwrap_or(0)
+        }
+        None => {
+            ctx.fault = FAULT_INVALID_VALUE;
+            0
+        }
+    }
+}
+
+#[inline]
+fn refresh_shared_headers(ctx: &mut JitContext, shared_ptr: *const SharedInner, base: *const u8) {
+    for (i, bin) in ctx.binaries.iter().enumerate() {
+        if let CowBinary::Shared { data, start, .. } = bin {
+            if data.as_ptr() == shared_ptr {
+                ctx.binary_headers[i].ptr = unsafe { base.add(*start) };
+            }
+        }
+    }
+}
+
+#[inline]
+fn append_bytes_persistent(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> u64 {
+    unsafe { append_bytes_persistent_raw(ctx, idx, extra.as_ptr(), extra.len()) }
+}
+
+/// # Safety
+/// `extra_ptr` must be valid for reads of `extra_len` bytes for the duration of the call
+/// (unless it aliases `ctx.binaries[idx]`'s own `SharedBytes`, which is handled via `extend_from_within`
+/// without creating any live `&[u8]` reference across the `&mut Vec<u8>` borrow).
+unsafe fn append_bytes_persistent_raw(
+    ctx: &mut JitContext,
+    idx: usize,
+    extra_ptr: *const u8,
+    extra_len: usize,
+) -> u64 {
+    invalidate_binary_cap(ctx, idx);
+    let Some(len) = ctx.binaries.get(idx).map(CowBinary::len) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let Some(total) = len.checked_add(extra_len) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    if total > max_heap_bytes() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    if total <= INLINE_BIN_CAP {
+        let mut buf = [0u8; INLINE_BIN_CAP];
+        buf[..len].copy_from_slice(ctx.binaries[idx].as_slice());
+        if extra_len > 0 {
+            buf[len..total].copy_from_slice(unsafe { std::slice::from_raw_parts(extra_ptr, extra_len) });
+        }
+        return push_view(ctx, CowBinary::Inline { len: total as u8, buf }).unwrap_or(0);
+    }
+    if let CowBinary::Shared { data, start, end } = &ctx.binaries[idx] {
+        let data_rc = data.clone();
+        let start = *start;
+        let end = *end;
+        let (vec_ptr, vec_len, old_cap) = unsafe {
+            let v = &*data_rc.get();
+            (v.as_ptr(), v.len(), v.capacity())
+        };
+        if !data_rc.is_pinned() && vec_len == end {
+            let extra_addr = extra_ptr as usize;
+            let base = vec_ptr as usize;
+            let aliased = extra_len > 0
+                && extra_addr >= base
+                && extra_addr < base.saturating_add(old_cap);
+            let needed = end.saturating_add(extra_len);
+            if needed > old_cap {
+                let est_new_cap = needed.max(old_cap.saturating_mul(2));
+                let delta = est_new_cap - old_cap;
+                if !check_alloc(ctx, delta) {
+                    return 0;
+                }
+                let vec = unsafe { &mut *data_rc.get() };
+                if !try_reserve_checked(ctx, vec, extra_len, delta) {
+                    return 0;
+                }
+            }
+            let (new_end, new_ptr) = if aliased {
+                let rel_start = extra_addr - base;
+                let rel_end = rel_start + extra_len;
+                let vec = unsafe { &mut *data_rc.get() };
+                vec.extend_from_within(rel_start..rel_end);
+                (vec.len(), vec.as_ptr())
+            } else {
+                let vec = unsafe { &mut *data_rc.get() };
+                if extra_len > 0 {
+                    vec.extend_from_slice(unsafe { std::slice::from_raw_parts(extra_ptr, extra_len) });
+                }
+                (vec.len(), vec.as_ptr())
+            };
+            if new_ptr != vec_ptr {
+                refresh_shared_headers(ctx, data_rc.as_ptr(), new_ptr);
+            }
+            return push_view(ctx, CowBinary::Shared { data: data_rc, start, end: new_end }).unwrap_or(0);
+        }
+    }
+    let alloc_cap = total.max(32);
+    let Some(mut owned) = try_alloc_vec(ctx, alloc_cap) else {
+        return 0;
+    };
+    owned.extend_from_slice(ctx.binaries[idx].as_slice());
+    if extra_len > 0 {
+        owned.extend_from_slice(unsafe { std::slice::from_raw_parts(extra_ptr, extra_len) });
+    }
+    push_buffer(ctx, owned).unwrap_or(0)
+}
+
+pub(super) extern "C" fn jit_binary_push(
+    ctx: *mut JitContext,
+    handle: u64,
+    byte_val: u64,
+    is_signed: u8,
+    moved: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let byte = if is_signed != 0 {
+        let signed = byte_val as i64;
+        if !(0..=255).contains(&signed) {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        }
+        signed as u8
+    } else {
+        if byte_val > 255 {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        }
+        byte_val as u8
+    };
+    let idx = handle as usize;
+    if moved != 0 && idx < ctx.binaries.len() {
+        sync_binary_len(ctx, idx);
+        let len = ctx.binaries[idx].len();
+        let Some(total) = len.checked_add(1) else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        };
+        if total > max_heap_bytes() {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        }
+        match &mut ctx.binaries[idx] {
+            CowBinary::Inline { len: ilen, buf } if total <= INLINE_BIN_CAP => {
+                buf[*ilen as usize] = byte;
+                *ilen = total as u8;
+                ctx.binary_headers[idx].ptr = buf.as_ptr();
+                ctx.binary_headers[idx].len = total as u64;
+                return handle;
+            }
+            CowBinary::Inline { len: ilen, buf } => {
+                let old_len = *ilen as usize;
+                let old_buf = *buf;
+                let req_cap = total.max(128);
+                let Some(mut owned) = try_alloc_vec(ctx, req_cap) else {
+                    return 0;
+                };
+                owned.extend_from_slice(&old_buf[..old_len]);
+                owned.push(byte);
+                let cap = owned.capacity();
+                let ptr = owned.as_ptr();
+                ctx.binaries[idx] = CowBinary::Shared {
+                    data: SharedBytes::new(owned),
+                    start: 0,
+                    end: total,
+                };
+                ctx.binary_headers[idx] = super::vec::VecHeader { ptr, len: total as u64 };
+                ctx.binary_caps[idx] = cap.min(max_heap_bytes()) as u64;
+                return handle;
+            }
+            CowBinary::Shared { data, start, end } if *start == 0 && data.strong_count() == 1 => {
+                let data_ptr = data.get();
+                let (vec_len, old_cap) = unsafe {
+                    let v = &*data_ptr;
+                    (v.len(), v.capacity())
+                };
+                if vec_len == *end {
+                    let need_grow = vec_len == old_cap;
+                    if need_grow {
+                        let grow = old_cap.max(128);
+                        if !check_alloc(ctx, grow) {
+                            return 0;
+                        }
+                        if !try_reserve_checked(ctx, unsafe { &mut *data_ptr }, grow, grow) {
+                            return 0;
+                        }
+                    }
+                    let (new_cap, new_ptr) = unsafe {
+                        let vec = &mut *data_ptr;
+                        vec.push(byte);
+                        (vec.capacity(), vec.as_ptr())
+                    };
+                    if let CowBinary::Shared { end, .. } = &mut ctx.binaries[idx] {
+                        *end = total;
+                    }
+                    ctx.binary_headers[idx] = super::vec::VecHeader { ptr: new_ptr, len: total as u64 };
+                    ctx.binary_caps[idx] = new_cap.min(max_heap_bytes()) as u64;
+                    return handle;
+                }
+            }
+            _ => {}
+        }
+    }
+    append_bytes_persistent(ctx, idx, &[byte])
+}
+
+/// Delay the first append only across infallible scalar instructions. Both
+/// handles must be consumed, so the intermediate buffer cannot be observed.
+#[allow(dead_code)]
+pub(super) fn pair_follows(
+    f: &celc_mir::nested::Function, ops: &[celc_mir::nested::Op], block: usize,
+    first: usize, intermediate: celc_mir::nested::Reg,
+    plan: &celc_mir::vector_liveness::VectorPlan,
+) -> bool {
+    use celc_mir::nested::{Binary, Op};
+    use celc_mir::sum_layout::{Value, ValueShape};
+    let mut divisor = None;
+    for (at, op) in ops.iter().enumerate().skip(first + 1).take(8) {
+        match op {
+            Op::BinaryPush { source, .. } => return *source == intermediate && plan.moves_update_source(block, at),
+            Op::Const { dest, value: Value::U64(n) } => divisor = (*n != 0).then_some(*dest),
+            Op::Binary { op: Binary::Divide | Binary::Remainder, left, right, .. }
+                if f.kinds[left.0] == ValueShape::U64 && Some(*right) == divisor => {}
+            Op::Binary { op: Binary::Bits(bit), left, .. }
+                if !bit.is_shift() && f.kinds[left.0] == ValueShape::U64 => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[inline]
+fn try_append_bytes_in_place(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> Option<u64> {
+    if idx >= ctx.binaries.len() {
+        return None;
+    }
+    sync_binary_len(ctx, idx);
+    let len = ctx.binaries[idx].len();
+    let Some(total) = len.checked_add(extra.len()) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return Some(0);
+    };
+    if total > max_heap_bytes() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return Some(0);
+    }
+    match &mut ctx.binaries[idx] {
+        CowBinary::Inline { len: ilen, buf } if total <= INLINE_BIN_CAP => {
+            buf[*ilen as usize..total].copy_from_slice(extra);
+            *ilen = total as u8;
+            ctx.binary_headers[idx].ptr = buf.as_ptr();
+            ctx.binary_headers[idx].len = total as u64;
+            return Some(idx as u64);
+        }
+        CowBinary::Inline { len: ilen, buf } => {
+            let old_len = *ilen as usize;
+            let old_buf = *buf;
+            let req_cap = total.max(128);
+            let Some(mut owned) = try_alloc_vec(ctx, req_cap) else {
+                return Some(0);
+            };
+            owned.extend_from_slice(&old_buf[..old_len]);
+            owned.extend_from_slice(extra);
+            let cap = owned.capacity();
+            let ptr = owned.as_ptr();
+            ctx.binaries[idx] = CowBinary::Shared {
+                data: SharedBytes::new(owned),
+                start: 0,
+                end: total,
+            };
+            ctx.binary_headers[idx] = super::vec::VecHeader { ptr, len: total as u64 };
+            ctx.binary_caps[idx] = cap.min(max_heap_bytes()) as u64;
+            return Some(idx as u64);
+        }
+        CowBinary::Shared { data, start, end } if *start == 0 && data.strong_count() == 1 => {
+            let data_ptr = data.get();
+            let (vec_len, old_cap) = unsafe {
+                let v = &*data_ptr;
+                (v.len(), v.capacity())
+            };
+            if vec_len == *end {
+                if total > old_cap {
+                    let grow = old_cap.max(128).max(extra.len());
+                    if !check_alloc(ctx, grow) {
+                        return Some(0);
+                    }
+                    if !try_reserve_checked(ctx, unsafe { &mut *data_ptr }, grow, grow) {
+                        return Some(0);
+                    }
+                }
+                let (new_cap, new_ptr) = unsafe {
+                    let vec = &mut *data_ptr;
+                    vec.extend_from_slice(extra);
+                    (vec.capacity(), vec.as_ptr())
+                };
+                if let CowBinary::Shared { end, .. } = &mut ctx.binaries[idx] {
+                    *end = total;
+                }
+                ctx.binary_headers[idx] = super::vec::VecHeader { ptr: new_ptr, len: total as u64 };
+                ctx.binary_caps[idx] = new_cap.min(max_heap_bytes()) as u64;
+                return Some(idx as u64);
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+#[inline(always)]
+fn push_inline_buf(ctx: &mut JitContext, buf: [u8; INLINE_BIN_CAP], n: usize) -> Option<u64> {
+    debug_assert!(n <= INLINE_BIN_CAP);
+    let view = CowBinary::Inline { len: n as u8, buf };
+    let id = ctx.binaries.len();
+    if id < ctx.binaries.capacity()
+        && id < ctx.binary_headers.capacity()
+        && id < ctx.binary_caps.capacity()
+        && ctx.heap_cells_len == ctx.heap_pure_base_len
+        && ctx.cons_bytes_len == ctx.cons_bytes_base
+    {
+        let next = ctx.heap_bytes.saturating_add(size_of::<super::vec::VecHeader<u8>>());
+        if next > ctx.max_memory_bytes {
+            ctx.fault = FAULT_MEMORY;
+            return None;
+        }
+        ctx.heap_bytes = next;
+        unsafe {
+            let bin_slot = ctx.binaries.push_unchecked_ptr(view);
+            let ptr = match &*bin_slot {
+                CowBinary::Inline { buf, .. } => buf.as_ptr(),
+                _ => std::hint::unreachable_unchecked(),
+            };
+            ctx.binary_headers.as_mut_ptr().add(id).write(super::vec::VecHeader { ptr, len: n as u64 });
+            ctx.binary_headers.set_len(id + 1);
+            ctx.binary_caps.as_mut_ptr().add(id).write(0);
+            ctx.binary_caps.set_len(id + 1);
+        }
+        return Some(id as u64);
+    }
+    push_view(ctx, view)
+}
+
+#[inline(always)]
+fn push_inline_n(ctx: &mut JitContext, bytes: &[u8]) -> Option<u64> {
+    let n = bytes.len();
+    debug_assert!(n <= INLINE_BIN_CAP);
+    let mut buf = [0u8; INLINE_BIN_CAP];
+    buf[..n].copy_from_slice(bytes);
+    push_inline_buf(ctx, buf, n)
+}
+
+pub(super) extern "C" fn jit_binary_from_u64(
+    raw: *mut JitContext,
+    packed: u64,
+    len_and_bad: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *raw };
+    if (len_and_bad & 0x80) != 0 {
+        if !check_alloc(ctx, size_of::<super::vec::VecHeader<u8>>()) {
+            return 0;
+        }
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let len = (len_and_bad & 0x7f) as usize;
+    let mut buf = [0u8; INLINE_BIN_CAP];
+    buf[..8].copy_from_slice(&packed.to_le_bytes());
+    push_inline_buf(ctx, buf, len).unwrap_or(0)
+}
+
+pub(super) extern "C" fn jit_binary_from_u64_concat(
+    raw: *mut JitContext,
+    packed: u64,
+    len_and_bad: u8,
+    right: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *raw };
+    if (len_and_bad & 0x80) != 0 {
+        if !check_alloc(ctx, size_of::<super::vec::VecHeader<u8>>()) {
+            return 0;
+        }
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let len = (len_and_bad & 0x7f) as usize;
+    let r_idx = right as usize;
+    sync_binary_len(ctx, r_idx);
+    let prefix = packed.to_le_bytes();
+    if let Some(&CowBinary::Inline { len: rlen, buf: rbuf }) = ctx.binaries.get(r_idx) {
+        let total = len + rlen as usize;
+        if total <= INLINE_BIN_CAP {
+            let mut combined = [0u8; INLINE_BIN_CAP];
+            combined[..len].copy_from_slice(&prefix[..len]);
+            combined[len..total].copy_from_slice(&rbuf[..rlen as usize]);
+            return push_inline_n(ctx, &combined[..total]).unwrap_or(0);
+        }
+    }
+    let Some(r_len) = ctx.binaries.get(r_idx).map(CowBinary::len) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let Some(total) = len.checked_add(r_len) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    if total > max_heap_bytes() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let req_cap = total.max(128);
+    let Some(mut owned) = try_alloc_vec(ctx, req_cap) else {
+        return 0;
+    };
+    owned.extend_from_slice(&prefix[..len]);
+    owned.extend_from_slice(ctx.binaries[r_idx].as_slice());
+    push_view(ctx, CowBinary::Shared {
+        data: SharedBytes::new(owned),
+        start: 0,
+        end: total,
+    }).unwrap_or(0)
+}
+
+pub(super) extern "C" fn jit_binary_push_u64(
+    raw: *mut JitContext,
+    handle: u64,
+    packed: u64,
+    len_and_bad: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *raw };
+    if (len_and_bad & 0x80) != 0 {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let len = (len_and_bad & 0x7f) as usize;
+    let bytes = packed.to_le_bytes();
+    if let Some(res) = try_append_bytes_in_place(ctx, handle as usize, &bytes[..len]) {
+        return res;
+    }
+    append_bytes_persistent(ctx, handle as usize, &bytes[..len])
+}
+
+pub(super) extern "C" fn jit_binary_push_pair(raw: *mut JitContext, handle: u64, a: u64, b: u64) -> u64 {
+    let ctx = unsafe { &mut *raw };
+    if (a | b) <= 255 {
+        let pair = [a as u8, b as u8];
+        if let Some(res) = try_append_bytes_in_place(ctx, handle as usize, &pair) {
+            return res;
+        }
+        return append_bytes_persistent(ctx, handle as usize, &pair);
+    }
+    let h1 = jit_binary_push(raw, handle, a, 0, 1);
+    if unsafe { (*raw).fault } == 0 {
+        jit_binary_push(raw, h1, b, 0, 1)
+    } else {
+        0
+    }
+}
+
+pub(super) extern "C" fn jit_binary_concat(
+    ctx: *mut JitContext,
+    left: u64,
+    right: u64,
+    moved: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let l_idx = left as usize;
+    let r_idx = right as usize;
+    sync_binary_len(ctx, r_idx);
+    if moved != 0 && l_idx != r_idx {
+        if let Some(&CowBinary::Inline { len: rlen, buf: rbuf }) = ctx.binaries.get(r_idx) {
+            if let Some(res) = try_append_bytes_in_place(ctx, l_idx, &rbuf[..rlen as usize]) {
+                return res;
+            }
+        } else if let Some(r_view) = ctx.binaries.get(r_idx).cloned() {
+            if let Some(res) = try_append_bytes_in_place(ctx, l_idx, r_view.as_slice()) {
+                return res;
+            }
+            let (r_ptr, r_len) = {
+                let s = r_view.as_slice();
+                (s.as_ptr(), s.len())
+            };
+            return unsafe { append_bytes_persistent_raw(ctx, l_idx, r_ptr, r_len) };
+        } else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        }
+    }
+    let Some(r_view) = ctx.binaries.get(r_idx).cloned() else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let (r_ptr, r_len) = {
+        let s = r_view.as_slice();
+        (s.as_ptr(), s.len())
+    };
+    unsafe { append_bytes_persistent_raw(ctx, l_idx, r_ptr, r_len) }
+}
+
+pub(super) extern "C" fn jit_binary_eq(ctx: *mut JitContext, left: u64, right: u64) -> u8 {
+    let ctx = unsafe { &*ctx };
+    if left == right {
+        return u8::from(binary_slice(ctx, left as usize).is_some());
+    }
+    match (binary_slice(ctx, left as usize), binary_slice(ctx, right as usize)) {
+        (Some(a), Some(b)) => u8::from(a == b),
+        _ => 0,
+    }
+}
+
+pub(super) extern "C" fn jit_binary_slice(
+    ctx: *mut JitContext,
+    handle: u64,
+    start_raw: u64,
+    start_signed: u8,
+    end_raw: u64,
+    end_signed: u8,
+    moved: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let parse = |raw: u64, signed: u8| -> Option<usize> {
+        if signed != 0 {
+            usize::try_from(raw as i64).ok()
+        } else {
+            usize::try_from(raw).ok()
+        }
+    };
+    let (Some(start), Some(end)) = (parse(start_raw, start_signed), parse(end_raw, end_signed)) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let idx = handle as usize;
+    match ctx.binaries.get(idx) {
+        Some(CowBinary::PinnedSlice { ptr, len }) => {
+            if start > end || end > *len {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            }
+            let sub_len = end - start;
+            let sub_ptr = if sub_len == 0 { *ptr } else { unsafe { ptr.add(start) } };
+            if moved != 0 {
+                ctx.binaries[idx] = CowBinary::PinnedSlice { ptr: sub_ptr, len: sub_len };
+                ctx.binary_headers[idx] = super::vec::VecHeader { ptr: sub_ptr, len: sub_len as u64 };
+                return handle;
+            }
+            push_pinned_slice(ctx, sub_ptr, sub_len).unwrap_or(0)
+        }
+        Some(CowBinary::Shared { .. }) => {
+            let (ptr, len) = pin_shared_binary(ctx, idx);
+            if start > end || end > len {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            }
+            let sub_len = end - start;
+            let sub_ptr = if sub_len == 0 { ptr } else { unsafe { ptr.add(start) } };
+            if moved != 0 {
+                ctx.binaries[idx] = CowBinary::PinnedSlice { ptr: sub_ptr, len: sub_len };
+                ctx.binary_headers[idx] = super::vec::VecHeader { ptr: sub_ptr, len: sub_len as u64 };
+                return handle;
+            }
+            push_pinned_slice(ctx, sub_ptr, sub_len).unwrap_or(0)
+        }
+        Some(CowBinary::External { .. } | CowBinary::ArcSlice { .. }) => {
+            let Some(view) = ctx.binaries[idx].slice_view(start, end) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            };
+            if moved != 0 {
+                ctx.binaries[idx] = view;
+                let slice = ctx.binaries[idx].as_slice();
+                ctx.binary_headers[idx] = super::vec::VecHeader { ptr: slice.as_ptr(), len: slice.len() as u64 };
+                return handle;
+            }
+            push_view(ctx, view).unwrap_or(0)
+        }
+        Some(CowBinary::Inline { .. }) => {
+            if moved != 0 {
+                let cur_len = ctx.binaries[idx].len();
+                if start > end || end > cur_len {
+                    ctx.fault = FAULT_INVALID_VALUE;
+                    return 0;
+                }
+                let sub_len = end - start;
+                if let CowBinary::Inline { len, buf } = &mut ctx.binaries[idx] {
+                    if start != 0 && sub_len != 0 {
+                        buf.copy_within(start..end, 0);
+                    }
+                    *len = sub_len as u8;
+                    ctx.binary_headers[idx] = super::vec::VecHeader { ptr: buf.as_ptr(), len: sub_len as u64 };
+                }
+                return handle;
+            }
+            let Some(view) = ctx.binaries[idx].slice_view(start, end) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            };
+            push_view(ctx, view).unwrap_or(0)
+        }
+        None => {
+            ctx.fault = FAULT_INVALID_VALUE;
+            0
+        }
+    }
+}
+
+pub(super) extern "C" fn jit_binary_slice_u64_moved(
+    ctx: *mut JitContext,
+    handle: u64,
+    start: u64,
+    end: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let start = start as usize;
+    let end = end as usize;
+    let idx = handle as usize;
+    if let Some(CowBinary::PinnedSlice { ptr, len }) = ctx.binaries.get_mut(idx) {
+        if start <= end && end <= *len {
+            let sub_len = end - start;
+            let sub_ptr = if sub_len == 0 { *ptr } else { unsafe { ptr.add(start) } };
+            *ptr = sub_ptr;
+            *len = sub_len;
+            ctx.binary_headers[idx] = super::vec::VecHeader { ptr: sub_ptr, len: sub_len as u64 };
+            return handle;
+        }
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    jit_binary_slice(ctx, handle, start as u64, 0, end as u64, 0, 1)
+}
+
+const MAX_POOLED_BINARIES: usize = 16_384;
+
+type BinaryPoolBufs = (BinaryPool, Vec<super::vec::VecHeader<u8>>, Vec<u64>);
+
+thread_local! {
+    static BINARY_POOL: std::cell::RefCell<Option<BinaryPoolBufs>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn take_pooled_buffers() -> BinaryPoolBufs {
+    BINARY_POOL
+        .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut g| g.take()))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| (BinaryPool::new(), Vec::new(), Vec::new()))
+}
+
+pub(super) fn recycle_buffers(
+    binaries: &mut BinaryPool,
+    headers: &mut Vec<super::vec::VecHeader<u8>>,
+    caps: &mut Vec<u64>,
+) {
+    let cap = binaries.capacity();
+    if cap == 0 || cap > MAX_POOLED_BINARIES {
+        return;
+    }
+    binaries.clear();
+    headers.clear();
+    caps.clear();
+    let b = std::mem::take(binaries);
+    let h = std::mem::take(headers);
+    let c = std::mem::take(caps);
+    let _ = BINARY_POOL.try_with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if guard.as_ref().is_none_or(|(eb, _, _)| eb.capacity() < cap) {
+                *guard = Some((b, h, c));
+            }
+        }
+    });
+}
+
+const _: fn() = || { fn assert_send<T: Send>() {} assert_send::<CowBinary>(); };

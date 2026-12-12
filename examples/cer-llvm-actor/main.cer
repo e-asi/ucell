@@ -1,4 +1,4 @@
-module wallet;
+module wallet.
 
 actor Wallet {
     state {
@@ -6,14 +6,12 @@ actor Wallet {
         enabled:bool = true;
     }
 
-    Deposit(amount:u64) -> u64 {
+    Deposit(amount:u64): u64 ->
         if state.enabled  -> 
             state.balance += amount
-         end
-        return state.balance;
-    }
+         end,
+        state.balance.
 
-    Query() -> u64 {
-        return state.balance;
-    }
+    Query(): u64 ->
+        state.balance.
 }

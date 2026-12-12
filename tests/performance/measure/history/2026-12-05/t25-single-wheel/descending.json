@@ -1,0 +1,98 @@
+{
+  "workload": "next_due then insert, descending deadlines in a single L1 bucket",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.1\nLLVM version: 23.1.5",
+  "flags": [
+    "--edition=2021",
+    "-C",
+    "opt-level=3",
+    "-C",
+    "codegen-units=1",
+    "-C",
+    "lto=thin"
+  ],
+  "driver_sha256": "9856E4B63D4CEFF8A7F266F658E330453E4C606AA168DB4C61C994C0A1BDE438",
+  "binaries": {
+    "before": {
+      "source_sha256": "346971C0203A0954C62B51FE70EE3BD00957386377425B85E7981F4638F2911A",
+      "exe_sha256": "8DC32B2385A1284BB6B727CC2419CF5D7D1C9ACAC8761A8F02FD277FBCBC96DE"
+    },
+    "after": {
+      "source_sha256": "37B32718857D5D669DD179C004D0F105A78E301EABF3D41F3DC258B97DAF5390",
+      "exe_sha256": "341EEC84F0F47ED8591C73417E6394D4108654FD94D3AA2864B0A91A2A19F798"
+    }
+  },
+  "samples": [
+    {
+      "cpu": 16,
+      "requests": 2000,
+      "wall_ns": 3023900,
+      "ns_per_request": 1511.95,
+      "verified": true,
+      "variant": "before",
+      "trial": 1
+    },
+    {
+      "cpu": 16,
+      "requests": 2000,
+      "wall_ns": 112000,
+      "ns_per_request": 56.0,
+      "verified": true,
+      "variant": "after",
+      "trial": 1
+    },
+    {
+      "cpu": 16,
+      "requests": 2000,
+      "wall_ns": 120000,
+      "ns_per_request": 60.0,
+      "verified": true,
+      "variant": "after",
+      "trial": 2
+    },
+    {
+      "cpu": 16,
+      "requests": 2000,
+      "wall_ns": 3056300,
+      "ns_per_request": 1528.15,
+      "verified": true,
+      "variant": "before",
+      "trial": 2
+    },
+    {
+      "cpu": 16,
+      "requests": 2000,
+      "wall_ns": 2845500,
+      "ns_per_request": 1422.75,
+      "verified": true,
+      "variant": "before",
+      "trial": 3
+    },
+    {
+      "cpu": 16,
+      "requests": 2000,
+      "wall_ns": 128800,
+      "ns_per_request": 64.4,
+      "verified": true,
+      "variant": "after",
+      "trial": 3
+    },
+    {
+      "cpu": 16,
+      "requests": 2000,
+      "wall_ns": 83900,
+      "ns_per_request": 41.95,
+      "verified": true,
+      "variant": "after",
+      "trial": 4
+    },
+    {
+      "cpu": 16,
+      "requests": 2000,
+      "wall_ns": 3159500,
+      "ns_per_request": 1579.75,
+      "verified": true,
+      "variant": "before",
+      "trial": 4
+    }
+  ]
+}

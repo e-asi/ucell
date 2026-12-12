@@ -1,0 +1,50 @@
+import node_message;
+import term;
+
+uint_message(message: Option<term::Term>): Result<u64, String> ->
+    case message of
+        Some(term) -> case term:as_uint(term) of
+            Some(value) -> Ok(value);
+            None -> Err("expected UInt message")
+        end;
+        None -> Err("peer closed before sending")
+    end.
+
+actor Receiver {
+    Run(address: String): Result<u64, String> ->
+        listener = std::net::tcp_listen(address)?,
+        socket = std::net::tcp_accept(listener)?,
+        first = uint_message(node_message:recv_term(socket, 1024)?)?,
+        second = uint_message(node_message:recv_term(socket, 1024)?)?,
+        std::net::tcp_close(socket)?,
+        std::net::tcp_close(listener)?,
+        Ok(first + second).
+}
+
+actor Sender {
+    Run(address: String, value: u64): Result<u64, String> ->
+        socket = std::net::tcp_connect(address)?,
+        node_message:send_term(socket, term:uint(value))?,
+        node_message:send_term(socket, term:uint(value + 1))?,
+        std::net::tcp_close(socket)?,
+        Ok(2).
+}
+
+actor Echo {
+    Run(address: String, batch: u64): Result<u64, String> ->
+        listener = std::net::tcp_listen(address)?,
+        socket = std::net::tcp_accept(listener)?,
+        count:u64 = 0,
+        while true {
+            case node_message:recv_batch(socket, 524288, batch)? of
+                Some(messages) -> begin
+                    count += len(messages);
+                    node_message:send_batch(socket, messages)?;
+                end;
+                None -> begin break; end
+            end
+        },
+        std::net::tcp_close(socket)?,
+        std::net::tcp_close(listener)?,
+        Ok(count).
+}

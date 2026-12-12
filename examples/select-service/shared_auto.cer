@@ -1,33 +1,114 @@
-// Resident Shared service: implicit suspension and request/receive.
-// Cells are reclaimed automatically after their last state/frame/reply root.
+// A table can outlive its creator when a live actor is designated as its heir.
+actor Maker {
+    Create(heir: u64): Result<u64, String> ->
+        table = std::table::new(1, 128)?,
+        assert(std::table::put(table, <<"value">>, <<7>>)?),
+        assert(std::table::set_heir(table, heir)?),
+        Ok(table).
 
-actor Maker{Create()->Result<Shared<u64>,String>{return shared_new(7);}}
-finish(pending:Ref)->Result<Shared<u64>,String>{case receive(pending,Maker::Create,1000)? of Some(result) -> return result; None -> return Err("timeout"); end}
-finish_read(pending:Ref)->Result<u64,String>{case receive(pending,Holder::Read,1000)? of Some(result) -> return result; None -> return Err("timeout"); end}
-finish_clear(pending:Ref)->bool{case receive(pending,Holder::Clear,1000) of Ok(response) -> begin case response of Some(done) -> return done; None -> return false; end end; Err(error) -> return false; end}
-actor Holder{
- state{cell:Option<Shared<u64>>=None;}
- Put(cell:Shared<u64>){state.cell=Some(cell);}
- Read()->Result<u64,String>{case state.cell of Some(cell) -> return shared_get(cell); None -> return Err("empty"); end}
- Clear()->bool{state.cell=None;return true;}
-}
-actor Root{
- state{first:Option<ActorRef<Holder>>=None;second:Option<ActorRef<Holder>>=None;}
- Init()->Result<u64,String>{
-  maker:ActorRef<Maker>=spawn(Maker);pending=request(maker,Maker::Create());
-  cell:Shared<u64>=finish(pending)?;
-  first:ActorRef<Holder>=spawn(Holder);second:ActorRef<Holder>=spawn(Holder);
-  send(first,Holder::Put(cell));send(second,Holder::Put(cell));
-  state.first=Some(first);state.second=Some(second);stop(maker,Maker);return shared_get(cell);
- }
- ClearFirst()->bool{case state.first of Some(first) -> return finish_clear(request(first,Holder::Clear())); None -> return false; end}
- ReadSecond()->Result<u64,String>{case state.second of Some(second) -> return finish_read(request(second,Holder::Read())); None -> return Err("missing"); end}
- StopSecond()->bool{case state.second of Some(second) -> stop(second,Holder); None -> begin end end return true;}
- Orphan()->Result<bool,String>{unused:Shared<u64>=shared_new(1)?;return Ok(true);}
- Fail()->Result<bool,String>{unused:Shared<u64>=shared_new(2)?;assert(false);return Ok(true);}
- Expire()->Result<bool,String>{unused:Shared<u64>=shared_new(3)?;std::time::sleep_ms(1000);return Ok(true);}
- Sweep(count:u64)->Result<u64,String>{i:u64=0;while i<count{discard_shared()?;std::time::sleep_ms(2);i+=1;}return Ok(i);}
- Reject()->Result<bool,String>{unused:Shared<u64>=shared_new(4)?;return Err("rejected");}
+    Scratch(value: u64): Result<u64, String> -> std::atomic::new_u64(value).
 }
 
-discard_shared()->Result<bool,String>{cell:Shared<u64>=shared_new(1)?;return Ok(true);}
+read_value(table: u64): Result<u64, String> ->
+    case std::table::get(table, <<"value">>)? of
+        Some(bytes) -> Ok(bytes[0]);
+        None -> Err("missing value")
+    end.
+
+actor Holder {
+    state { table: Option<u64> = None }
+    Id(): Result<u64, String> -> std::table::self_id().
+    Put(table: u64) -> state.table = Some(table).
+    Read(): Result<u64, String> ->
+        case state.table of
+            Some(table) -> read_value(table);
+            None -> Err("empty")
+        end.
+    Clear(): bool -> state.table = None, true.
+}
+
+inherited_table(second: ActorRef<Holder>): Result<u64, String> ->
+    heir = call(second, Holder::Id())?,
+    maker = spawn(Maker),
+    pending = request(maker, Maker::Create(heir)),
+    result = receive(pending, Maker::Create, 1000),
+    stop(maker, Maker),
+    table: u64 = case result? of
+        Some(reply) -> reply?;
+        None -> return Err("create timeout");
+    end,
+    case std::table::owner_id(table)? == heir of
+        true -> Ok(table);
+        false -> Err("table was not inherited")
+    end.
+
+// A temporary atomic belongs to its creator. Retain the handle across the
+// creator's exit and verify that the runtime invalidates it.
+retire_scratch(value: u64): Result<bool, String> ->
+    maker = spawn(Maker),
+    result = call(maker, Maker::Scratch(value)),
+    stop(maker, Maker),
+    handle = result?,
+    case std::atomic::load_u64(handle) of
+        Err(reason) -> Ok(true);
+        Ok(unexpected) -> Err("atomic survived its owner")
+    end.
+
+actor Root {
+    state {
+        first: Option<ActorRef<Holder>> = None
+        second: Option<ActorRef<Holder>> = None
+        table: Option<u64> = None
+    }
+
+    Init(): Result<u64, String> ->
+        case state.second of Some(active) -> return Err("already initialized"); None -> begin end end,
+        second = spawn(Holder),
+        table: u64 = case inherited_table(second) of
+            Ok(handle) -> handle;
+            Err(reason) -> stop(second, Holder), return Err(reason);
+        end,
+        first = spawn(Holder),
+        call(first, Holder::Put(table)),
+        call(second, Holder::Put(table)),
+        state.first = Some(first),
+        state.second = Some(second),
+        state.table = Some(table),
+        call(first, Holder::Read()).
+
+    ClearFirst(): bool ->
+        case state.first of
+            Some(first) -> call(first, Holder::Clear());
+            None -> false
+        end.
+
+    ReadSecond(): Result<u64, String> ->
+        case state.second of
+            Some(second) -> call(second, Holder::Read());
+            None -> Err("missing")
+        end.
+
+    StopSecond(): bool ->
+        case state.second of Some(second) -> stop(second, Holder); None -> return false; end,
+        case state.first of Some(first) -> stop(first, Holder); None -> begin end end,
+        state.first = None,
+        state.second = None,
+        handle = state.table,
+        state.table = None,
+        case handle of
+            Some(table) -> case std::table::owner_id(table) of Err(reason) -> true; Ok(owner) -> false end;
+            None -> false
+        end.
+
+    Orphan(): Result<bool, String> -> retire_scratch(1).
+    Fail(): Result<bool, String> -> assert(retire_scratch(2)?), assert(false), Ok(true).
+    Expire(): Result<bool, String> -> assert(retire_scratch(3)?), std::time::sleep_ms(1000), Ok(true).
+    Reject(): Result<bool, String> -> assert(retire_scratch(4)?), Err("rejected").
+    Sweep(count: u64): Result<u64, String> ->
+        i: u64 = 0,
+        while i < count {
+            assert(retire_scratch(i)?);
+            i += 1;
+        },
+        Ok(i).
+}

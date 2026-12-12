@@ -1,30 +1,30 @@
-module shared_callbacks;
+module shared_callbacks.
 import service.shared_callbacks;
+import service.shared_counter;
 
-finish(pending:Ref)->Result<u64,String>{
+finish(pending:Ref): Result<u64,String> ->
     case receive(pending,Worker::Run,3000)? of
         Some(result) -> return result;
         None -> cancel_request(pending),return Err("worker timeout");
-    end
-}
-main()->Result<u64,String>{
-    creator:ActorRef<Creator>=spawn(Creator);
-    pending:Ref=request(creator,Creator::Create(0));
-    response:Result<Option<Result<Actions,String>>,String>=receive(pending,Creator::Create,1000);
-    stop(creator,Creator);
+    end.
+main(): Result<u64,String> ->
+    counter = new_counter(0)?,
+    creator:ActorRef<Creator>=spawn(Creator),
+    pending:Ref=request(creator,Creator::Create(counter)),
+    response=receive(pending,Creator::Create,1000),
+    stop(creator,Creator),
     case response? of
-        Some(result) -> begin
-            actions:Actions=result?;
+        Some(actions) -> begin
             first:ActorRef<Worker>=spawn(Worker);second:ActorRef<Worker>=spawn(Worker);
             a:Ref=request(first,Worker::Run(actions.add,3));
             b:Ref=request(second,Worker::Run(actions.add,4));
             count_a:u64=finish(a)?;count_b:u64=finish(b)?;
-            total:u64=actions.read()?;
+            read:Fn<Result<u64,String>>=actions.read;
+            total:u64=read()?;
             stop(first,Worker);stop(second,Worker);
             assert(count_a+count_b==7);assert(total==7);
-            shared_close(actions.cell);
-            case actions.read() of Ok(value) -> return Err("closed cell unexpectedly readable"); Err(error) -> print("shared callbacks complete"),return Ok(total); end
+            assert(close_counter(counter)?);
+            case read() of Ok(value) -> return Err("closed counter unexpectedly readable"); Err(error) -> print("shared callbacks complete"),return Ok(total); end
         end;
         None -> cancel_request(pending),return Err("creator timeout");
-    end
-}
+    end.

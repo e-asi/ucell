@@ -1,0 +1,112 @@
+{
+  "http:parse_head/1": {
+    "description": {
+      "zh": "解析请求行与请求头。",
+      "en": "Parse an HTTP request line and its headers."
+    },
+    "example": {
+      "source": "main(): Result<Json, String> ->\n    http:parse_head(binary:from_utf8(\"GET /guide HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n\")).\n",
+      "previousDefault": "4abmrp",
+      "execution": "online"
+    }
+  },
+  "http:parse_request/1": {
+    "description": {
+      "zh": "解析完整 HTTP 请求。",
+      "en": "Parse the complete HTTP request bytes, including its body."
+    },
+    "example": {
+      "source": "main(): Result<Json, String> ->\n    http:parse_request(binary:from_utf8(\"GET /guide HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n\")).\n",
+      "previousDefault": "e6vkig",
+      "execution": "online"
+    }
+  },
+  "http:parse_response_head/1": {
+    "description": {
+      "zh": "解析响应状态行与响应头。",
+      "en": "Parse an HTTP response status line and its headers."
+    },
+    "example": {
+      "source": "main(): Result<Json, String> ->\n    http:parse_response_head(binary:from_utf8(\"HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\n\\r\\n\")).\n",
+      "previousDefault": "daa8el",
+      "execution": "online"
+    }
+  },
+  "http:parse_response/1": {
+    "description": {
+      "zh": "解析完整 HTTP 响应。",
+      "en": "Parse the complete HTTP response bytes."
+    },
+    "example": {
+      "source": "main(): Result<Json, String> ->\n    http:parse_response(binary:from_utf8(\"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nOK\")).\n",
+      "previousDefault": "25hkz6",
+      "execution": "online"
+    }
+  },
+  "http:build_response/3": {
+    "description": {
+      "zh": "根据状态码、响应头和正文构造 HTTP 响应字节串。",
+      "en": "Build HTTP response bytes from a status code, headers and body."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    http:build_response(200, json:object(#{}), <<\"hello\">>).\n",
+      "previousDefault": "1rk8gps",
+      "execution": "online"
+    }
+  },
+  "http:build_request/5": {
+    "description": {
+      "zh": "构造 HTTP/1.1 请求。host 为域名或 IP，可带端口；target 通常为路径及查询字符串。\nheaders 是字符串值的 Json 对象，Host 与 Content-Length 由本函数写入。",
+      "en": "Build an HTTP/1.1 request. The host may include a port and the target normally contains the path and query."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    http:build_request(\"GET\", \"/guide\", \"localhost\", json:object(#{}), <<\"hello\">>).\n",
+      "previousDefault": "1eedmne",
+      "execution": "online"
+    }
+  },
+  "http:header/2": {
+    "description": {
+      "zh": "从已解析的报文按名称读取头字段。",
+      "en": "Look up a header by name in a parsed HTTP message."
+    },
+    "example": {
+      "source": "main(): Result<Option<String>,String> ->\n    head = http:parse_head(binary:from_utf8(\"GET /guide HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n\"))?,\n    Ok(http:header(head, \"Host\")).\n",
+      "previousDefault": "mjiwkl",
+      "execution": "online"
+    }
+  },
+  "http:chunk_size/1": {
+    "description": {
+      "zh": "从分块长度行读取字节数。",
+      "en": "Parse the hexadecimal byte count from a chunk-size line."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    http:chunk_size(<<\"A\",13,10>>).\n",
+      "previousDefault": "gn66f6",
+      "execution": "online"
+    }
+  },
+  "http:decode_chunked/2": {
+    "description": {
+      "zh": "解码分块正文，max_bytes 指定解码后的字节上限。",
+      "en": "Decode a chunked body, enforcing max_bytes on the decoded bytes."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    http:decode_chunked(http:encode_chunked(<<\"hello\">>)?, 64).\n",
+      "previousDefault": "1xt2v81",
+      "execution": "online"
+    }
+  },
+  "http:encode_chunked/1": {
+    "description": {
+      "zh": "把最多 64 KiB 的正文编码为完整分块正文，包含终止块。",
+      "en": "Encode up to 64 KiB of body bytes as a complete chunked body, including the terminating chunk."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    http:encode_chunked(<<\"hello\">>).\n",
+      "previousDefault": "167mxnq",
+      "execution": "online"
+    }
+  }
+}

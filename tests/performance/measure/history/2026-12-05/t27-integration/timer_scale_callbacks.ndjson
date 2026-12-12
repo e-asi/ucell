@@ -1,0 +1,5 @@
+﻿{"mode":"callbacks","count":100000,"producers":1}
+{"stage":"base","ms":0.001,"process_cpu_s":null,"rss_bytes":4493312,"cpu_cycles":101970}
+{"stage":"register","ms":5.116,"process_cpu_s":null,"rss_bytes":11112448,"cpu_cycles":23125545}
+{"stage":"idle","ms":2000.487,"process_cpu_s":null,"rss_bytes":11112448,"cpu_cycles":210870}
+{"stage":"cancel_verify","ms":1.462,"process_cpu_s":null,"rss_bytes":10584064,"cpu_cycles":6587370}

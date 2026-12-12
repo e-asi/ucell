@@ -5,14 +5,14 @@
 使用 `import app.api` 调用它们。
 
 ```sh
-ucellc check-project examples/tagged-project app.main
-ucellc emit-project-llvm examples/tagged-project app.main linked.ll
-ucellc build-project examples/tagged-project app.main tagged-app
+celc check-project examples/tagged-project app.main
+celc emit-project-llvm examples/tagged-project app.main linked.ll
+celc build-project examples/tagged-project app.main tagged-app
 ```
 
-`ucellc-project` 静态解析并重命名函数；
-`ucellc-mir::tagged` 产生显式标签控制流；
-`ucellc-llvm::tagged_llvm` 传递 LLVM
+`celc-project` 静态解析并重命名函数；
+`celc-mir::tagged` 产生显式标签控制流；
+`celc-llvm::tagged_llvm` 传递 LLVM
 `{ i8, i64 }` 聚合参数和返回值。成功的原生进程退出码
 是 0，而不是把 `Ok(42)` 当作进程退出码 42。
 

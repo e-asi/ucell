@@ -1,0 +1,9 @@
+//! Unicode 文本规范化。输入为 UTF-8 String，输出为 UTF-8 Binary。
+module unicode.
+export [characters_to_nfc_binary/1, characters_to_nfd_binary/1].
+
+/// 将规范等价序列尽可能组合为预组字符。
+characters_to_nfc_binary(text: String): Binary -> std::unicode::nfc(text).
+
+/// 规范分解并重新排列组合标记。
+characters_to_nfd_binary(text: String): Binary -> std::unicode::nfd(text).

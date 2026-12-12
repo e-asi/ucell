@@ -2,18 +2,15 @@ module examples.tagged_native;
 
 // Early native tagged Result<T,E> profile: exactly one
 // independently tagged result, NOT an integer sentinel.
-read() -> Result<i64,bool> {
-    return Ok(7);
-}
+read(): Result<i64,bool> ->
+    Ok(7).
 
-process() -> Result<i64,bool> {
-    value:i64 = read()?;
-    return Ok(value + 5);
-}
+process(): Result<i64,bool> ->
+    value:i64 = read()?,
+    Ok(value + 5).
 
 // Native executable result policy: Ok(value) -> truncated i32 exit
 // status; Err(_) -> status 1. This is NOT the cross-image ABI.
-main() -> Result<i64,bool> {
-    next:i64 = process()?;
-    return Ok(next);
-}
+main(): Result<i64,bool> ->
+    next:i64 = process()?,
+    Ok(next).

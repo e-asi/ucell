@@ -1,5 +1,5 @@
 //! 仿 Erlang `ordsets` 的有序无重复集合模块（升序 `Vec<T>` + 二分查找 + 线性归并）。
-module std_ordsets.
+module ordsets.
 export_all.
 
 /// 创建空有序集合，对应 Erlang `ordsets:new/0`。
@@ -26,46 +26,112 @@ is_element<T>(elem: T, s: Vec<T>): bool ->
 
 /// 有序插入元素（已存在则不重复），对应 Erlang `ordsets:add_element/2`。
 add_element<T>(elem: T, s: Vec<T>): Vec<T> ->
-    out: Vec<T> = vec:new(),
     n = len(s),
-    inserted = false,
-    i: u64 = 0,
-    while i < n {
-        cur = clone(s[i]);
-        if (not inserted) andalso cur == elem ->
-            vec:push(out, cur),
-            inserted = true
-        ; (not inserted) andalso elem < cur ->
-            vec:push(out, clone(elem)),
-            vec:push(out, cur),
-            inserted = true
-        ; _ ->
-            vec:push(out, cur)
-         end
-        i += 1;
+    if n > 0 andalso s[n - 1] < elem ->
+        vec:push(s, elem),
+        return s;
+    end,
+    lo: u64 = 0,
+    hi: u64 = n,
+    while lo < hi {
+        mid = lo + (hi - lo) / 2;
+        if s[mid] == elem -> return s;
+           s[mid] < elem -> lo = mid + 1;
+           _ -> hi = mid
+        end
     },
-    if not inserted -> vec:push(out, elem) end,
-    out.
+    if lo == n -> vec:push(s, elem);
+       _ -> vec_insert(s, lo, elem)
+    end,
+    s.
 
 /// 删除指定元素，对应 Erlang `ordsets:del_element/2`。
 del_element<T>(elem: T, s: Vec<T>): Vec<T> ->
-    out: Vec<T> = vec:new(),
     n = len(s),
-    i: u64 = 0,
-    while i < n {
-        if s[i] != elem -> vec:push(out, clone(s[i])) end
-        i += 1;
+    if n > 0 andalso s[0] == elem ->
+        _ = vec_remove(s, 0),
+        return s;
+    end,
+    lo: u64 = 0,
+    hi: u64 = n,
+    while lo < hi {
+        mid = lo + (hi - lo) / 2;
+        if s[mid] == elem ->
+            _ = vec_remove(s, mid),
+            return s;
+           s[mid] < elem -> lo = mid + 1;
+           _ -> hi = mid
+        end
     },
-    out.
+    s.
 
 /// 从无序列表构造有序集合，对应 Erlang `ordsets:from_list/1`。
+/// 已升序输入走 O(N) 线性去重；乱序/降序输入走 O(N log N) 自底向上归并排序后一次去重。
 from_list<T>(xs: Vec<T>): Vec<T> ->
-    out: Vec<T> = vec:new(),
     n = len(xs),
-    i: u64 = 0,
+    if n == 0 -> return vec:new(); end,
+    sorted_already = true,
+    i: u64 = 1,
     while i < n {
-        out = add_element(clone(xs[i]), out);
+        if xs[i] < xs[i - 1] ->
+            sorted_already = false,
+            break;
+        end
         i += 1;
+    },
+    if sorted_already ->
+        out: Vec<T> = vec:new(),
+        j: u64 = 0,
+        while j < n {
+            if j == 0 orelse xs[j] != xs[j - 1] ->
+                vec:push(out, clone(xs[j]))
+            end
+            j += 1;
+        },
+        return out;
+    end,
+    work = clone(xs),
+    if n > 16 ->
+        width: u64 = 1,
+        while width < n {
+            merged: Vec<T> = vec:new();
+            lo: u64 = 0;
+            while lo < n {
+                mid = if width < n - lo -> lo + width; _ -> n end;
+                hi = if width < n - mid -> mid + width; _ -> n end;
+                left = lo;
+                right = mid;
+                while left < mid orelse right < hi {
+                    if right < hi andalso (left == mid orelse work[left] > work[right]) ->
+                        vec:push(merged, clone(work[right])), right += 1;
+                        _ -> vec:push(merged, clone(work[left])), left += 1
+                    end
+                }
+                lo = hi;
+            }
+            work = merged;
+            width = if width < n - width -> width + width; _ -> n end;
+        };
+       _ ->
+        k: u64 = 1,
+        while k < n {
+            key = clone(work[k]);
+            pos: u64 = k;
+            while pos > 0 andalso work[pos - 1] > key {
+                work[pos] = clone(work[pos - 1]);
+                pos -= 1;
+            }
+            work[pos] = key;
+            k += 1;
+        }
+    end,
+    out: Vec<T> = vec:new(),
+    m: u64 = 0,
+    while m < n {
+        if m == 0 orelse work[m] != work[m - 1] ->
+            vec:push(out, clone(work[m]))
+        end
+        m += 1;
     },
     out.
 
@@ -163,3 +229,9 @@ is_disjoint<T>(a: Vec<T>, b: Vec<T>): bool ->
         end
     },
     true.
+
+/// 按升序逐项调用回调。
+fold<T, A>(f: Fn<T, A, A>, initial: A, xs: Vec<T>): A -> lists:foldl(f, initial, xs).
+
+/// 筛选元素，保留升序与唯一性。
+filter<T>(pred: Fn<T, bool>, xs: Vec<T>): Vec<T> -> lists:filter(pred, xs).

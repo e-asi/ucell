@@ -6,26 +6,28 @@ use std::time::{Duration,Instant};
 
 use ed25519_dalek::SigningKey;
 use sha2::{Digest,Sha256};
-use ucell_app::{CallError,GuestBatchError,GuestError,VersionedActorRef};
-use ucell_release::{CommitProgress,Error,ReleaseManager,RoutedActorMessage};
-use ucell_runtime::{ActorDecision,Runtime};
-use ucell_schema::{Field,Kind,Schema,Value,decode,encode};
-use ucell_wire::WireEnvelope;
+use cel_app::{CallError,GuestBatchError,GuestError,VersionedActorRef};
+use cel_release::{CommitProgress,Error,ReleaseManager,RoutedActorMessage};
+use cel_runtime::{ActorDecision,Runtime};
+use cel_schema::{Field,Kind,Schema,Value,decode,encode};
+use cel_wire::WireEnvelope;
 
 const TIMEOUT:Duration=Duration::from_secs(10);
 
 fn schema(version:u32)->Schema{
-    let digest=Sha256::digest(b"ucell.Actor.type_id.v1\0\0Checkpoint");
+    let digest=Sha256::digest(b"cel.Actor.type_id.v1\0\0Checkpoint");
     let type_id=u128::from_le_bytes(digest[..16].try_into().unwrap());
     let (name,kind,default)=if version==1{
         ("count",Kind::U64,Value::U64(0))
     }else{
         ("enabled",Kind::Bool,Value::Bool(false))
     };
-    Schema{type_id,version,fields:vec![
-        Field{id:1,name:name.into(),kind,default:Some(default)},
+    let mut fields = vec![
+        Field{id:if version==1{1}else{3},name:name.into(),kind,default:Some(default)},
         Field{id:2,name:"touched".into(),kind:Kind::Bool,default:Some(Value::Bool(false))},
-    ]}
+    ];
+    fields.sort_by_key(|field|field.id);
+    Schema{type_id,version,fields}
 }
 
 fn record(fields:impl IntoIterator<Item=(u32,Value)>)->Value{
@@ -83,23 +85,25 @@ fn main(){
     let directory=args.next().unwrap();
     let directory=Path::new(&directory);
     let key=SigningKey::from_bytes(&[73;32]);
+    let target=if cfg!(windows){"x86_64-pc-windows-msvc"}else{"x86_64-unknown-linux-gnu"};
+    let module=if cfg!(windows){"native/actor.dll"}else{"native/actor.so"};
     let releases=ReleaseManager::open(&directory.join("cache"),
         HashMap::from([("LOCAL-GUEST-TEST".into(),key.verifying_key())]),
-        "x86_64-pc-windows-msvc".into(),1,4).unwrap();
+        target.into(),1,4).unwrap();
     let prepare=|version|{
         let bundle=std::fs::read(directory.join(format!("v{version}.arb"))).unwrap();
         if version==2{
             let mut damaged=bundle.clone();
             *damaged.last_mut().unwrap()^=1;
-            assert!(matches!(releases.prepare(&damaged,"native/actor.dll",2,schema(2)),Err(Error::Package(_))));
+            assert!(matches!(releases.prepare(&damaged,module,2,schema(2)),Err(Error::Package(_))));
         }
-        releases.prepare(&bundle,"native/actor.dll",u64::from(version),schema(version)).unwrap()
+        releases.prepare(&bundle,module,u64::from(version),schema(version)).unwrap()
     };
     let old=prepare(1);
     let next=prepare(2);
     let program=releases.activate(old).unwrap();
     let mut runtime=Runtime::new(1,1).unwrap();
-    let spawn=|count|ucell_app::spawn(&runtime,8,program.clone(),
+    let spawn=|count|cel_app::spawn(&runtime,8,program.clone(),
         record([(1,Value::U64(count))])).unwrap();
     let first=spawn(17);
     let second=spawn(99);
@@ -194,9 +198,9 @@ fn main(){
     }
     let first_flag=profile.starts_with("async:");
     assert_eq!(decode(&first.snapshot().unwrap()).unwrap(),
-        record([(1,Value::Bool(first_flag)),(2,Value::Bool(false))]));
+        record([(3,Value::Bool(first_flag)),(2,Value::Bool(false))]));
     assert_eq!(decode(&second.snapshot().unwrap()).unwrap(),
-        record([(1,Value::Bool(false)),(2,Value::Bool(profile=="hybrid"))]));
+        record([(3,Value::Bool(false)),(2,Value::Bool(profile=="hybrid"))]));
     if let Some(mut pending)=admitted_commit{
         let mut session=until(||pending.try_start_for_commit_allocated(&releases,&runtime,8,128,|request,reply|{
             reply.reply(request.request_id,encode(&Value::Bool(true)).unwrap()).unwrap();
@@ -207,7 +211,7 @@ fn main(){
             _=>None,
         });
         assert_eq!(decode(&first.snapshot().unwrap()).unwrap(),
-            record([(1,Value::Bool(false)),(2,Value::Bool(true))]));
+            record([(3,Value::Bool(false)),(2,Value::Bool(true))]));
     }
     runtime.shutdown();
     println!("signed {profile}: code_change rename and type conversion, group rollback/retry, FIFO and replies preserved");

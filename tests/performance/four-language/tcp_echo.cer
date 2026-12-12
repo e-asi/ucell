@@ -1,7 +1,7 @@
 actor Client {
     state {}
     on Run(address: String) -> Result<u64,String> {
-        payload: String = "ucell-bench:loopback\n";
+        payload: String = "cel-bench:loopback\n";
         reply = std::net::tcp_exchange(address, std::text::encode_utf8(clone(payload)), 1024)?;
         text = std::text::decode_utf8(reply)?;
         if str_eq(text, payload) -> begin return Ok(len(text)); end end

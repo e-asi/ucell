@@ -1,42 +1,38 @@
-module list_literals;
-import std.list;
+module list_literals.
+import list;
 
-first_or<T>(items: List<T>, fallback: T) -> T {
-    case items of [] -> fallback; [head | _] -> head end
-}
+first_or<T>(items: List<T>, fallback: T): T ->
+    case items of [] -> fallback; [head | _] -> head end.
 
-length<T>(items: List<T>) -> u64 {
-    case items of [] -> 0; [_ | tail] -> 1 + length(tail) end
-}
+length<T>(items: List<T>): u64 ->
+    case items of [] -> 0; [_ | tail] -> 1 + length(tail) end.
 
-typed_tail() -> List<u8> { [2, 3] }
+typed_tail(): List<u8> -> [2, 3].
 
-mark(value: i64) -> i64 {
-    print_i64(value);
-    value
-}
+mark(value: i64): i64 ->
+    print_i64(value),
+    value.
 
-main() -> i64 {
-    array: [i64; 3] = [1, 2, 3];
-    assert(array[2] == 3);
-    empty: List<u8> = [];
-    assert(length(empty) == 0);
+main(): i64 ->
+    array: [i64; 3] = [1, 2, 3],
+    assert(array[2] == 3),
+    empty: List<u8> = [],
+    assert(length(empty) == 0),
 
-    values = [1 | typed_tail()];
-    assert(first_or(clone(values), 0) == 1);
-    assert(length(values) == 3);
-    assert(first_or([20, 21], 0) == 20);
-    assert(first_or([], 42) == 42);
+    values = [1 | typed_tail()],
+    assert(first_or(clone(values), 0) == 1),
+    assert(length(values) == 3),
+    assert(first_or([20, 21], 0) == 20),
+    assert(first_or([], 42) == 42),
 
-    nested: List<List<bool>> = [[], [true]];
-    first_list: List<bool> = first_or(nested, []);
-    assert(length(first_list) == 0);
+    nested: List<List<bool>> = [[], [true]],
+    first_list: List<bool> = first_or(nested, []),
+    assert(length(first_list) == 0),
 
-    selected = if true -> [5]; _ -> typed_tail() end;
-    assert(first_or(selected, 0) == 5);
+    selected = if true -> [5]; _ -> typed_tail() end,
+    assert(first_or(selected, 0) == 5),
 
     case [mark(1), mark(2) | [mark(3) | []]] of
         [] -> 0;
         [head | tail] -> if head == 1 andalso length(tail) == 2 -> 42; _ -> 0 end
-    end
-}
+    end.

@@ -1,56 +1,49 @@
 actor Worker {
-    Crash(divisor:u64)->u64 { return 1/divisor; }
-    Connect(peer:ActorRef<Worker>) { link(peer,Worker); }
-    Disconnect(peer:ActorRef<Worker>)->bool {
-        removed:bool=unlink(peer,Worker);
-        return removed;
-    }
+    Crash(divisor:u64): u64 -> 1/divisor.
+    Connect(peer:ActorRef<Worker>) -> link(peer,Worker).
+    Disconnect(peer:ActorRef<Worker>): bool ->
+        removed:bool=unlink(peer,Worker),
+        removed.
 }
 actor Observer {
-    Normal()->ActorExit {
-        worker:ActorRef<Worker>=spawn(Worker);
-        watch:MonitorRef<Worker>=monitor(worker,Worker);
-        stop(worker,Worker);
-        reason:ActorExit=down(watch,Worker);
-        return reason;
-    }
-    Fault()->ActorExit {
-        worker:ActorRef<Worker>=spawn(Worker);
-        watch:MonitorRef<Worker>=monitor(worker,Worker);
-        send(worker,Worker::Crash(0));
-        reason:ActorExit=down(watch,Worker);
-        return reason;
-    }
-    CancelWatch()->bool {
-        worker:ActorRef<Worker>=spawn(Worker);
-        watch:MonitorRef<Worker>=monitor(worker,Worker);
-        removed:bool=demonitor(watch,Worker);
-        stop(worker,Worker);
-        return removed;
-    }
-    Linked()->ActorExit {
-        left:ActorRef<Worker>=spawn(Worker);
-        right:ActorRef<Worker>=spawn(Worker);
-        watch:MonitorRef<Worker>=monitor(right,Worker);
-        call(left,Worker::Connect(right));
-        exit(left,Worker,"linked example failure");
-        reason:ActorExit=down(watch,Worker);
-        return reason;
-    }
-    Unlinked()->bool {
-        left:ActorRef<Worker>=spawn(Worker);
-        right:ActorRef<Worker>=spawn(Worker);
-        call(left,Worker::Connect(right));
-        removed:bool=call(left,Worker::Disconnect(right));
-        stop(left,Worker);
-        stop(right,Worker);
-        return removed;
-    }
-    Missing()->ActorExit {
-        worker:ActorRef<Worker>=spawn(Worker);
-        stop(worker,Worker);
-        watch:MonitorRef<Worker>=monitor(worker,Worker);
-        reason:ActorExit=down(watch,Worker);
-        return reason;
-    }
+    Normal(): ActorExit ->
+        worker:ActorRef<Worker>=spawn(Worker),
+        watch:MonitorRef<Worker>=monitor(worker,Worker),
+        stop(worker,Worker),
+        reason:ActorExit=down(watch,Worker),
+        reason.
+    Fault(): ActorExit ->
+        worker:ActorRef<Worker>=spawn(Worker),
+        watch:MonitorRef<Worker>=monitor(worker,Worker),
+        send(worker,Worker::Crash(0)),
+        reason:ActorExit=down(watch,Worker),
+        reason.
+    CancelWatch(): bool ->
+        worker:ActorRef<Worker>=spawn(Worker),
+        watch:MonitorRef<Worker>=monitor(worker,Worker),
+        removed:bool=demonitor(watch,Worker),
+        stop(worker,Worker),
+        removed.
+    Linked(): ActorExit ->
+        left:ActorRef<Worker>=spawn(Worker),
+        right:ActorRef<Worker>=spawn(Worker),
+        watch:MonitorRef<Worker>=monitor(right,Worker),
+        call(left,Worker::Connect(right)),
+        exit(left,Worker,"linked example failure"),
+        reason:ActorExit=down(watch,Worker),
+        reason.
+    Unlinked(): bool ->
+        left:ActorRef<Worker>=spawn(Worker),
+        right:ActorRef<Worker>=spawn(Worker),
+        call(left,Worker::Connect(right)),
+        removed:bool=call(left,Worker::Disconnect(right)),
+        stop(left,Worker),
+        stop(right,Worker),
+        removed.
+    Missing(): ActorExit ->
+        worker:ActorRef<Worker>=spawn(Worker),
+        stop(worker,Worker),
+        watch:MonitorRef<Worker>=monitor(worker,Worker),
+        reason:ActorExit=down(watch,Worker),
+        reason.
 }

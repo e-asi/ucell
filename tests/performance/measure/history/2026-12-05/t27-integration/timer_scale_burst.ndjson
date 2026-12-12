@@ -1,0 +1,6 @@
+﻿{"mode":"burst","count":100000,"producers":4}
+{"stage":"base","ms":0.001,"process_cpu_s":null,"rss_bytes":4669440,"cpu_cycles":257850}
+{"stage":"register","ms":33.401,"process_cpu_s":null,"rss_bytes":41390080,"cpu_cycles":301910670}
+{"stage":"expire_and_dispatch","ms":4975.458,"process_cpu_s":0.015625,"rss_bytes":41639936,"cpu_cycles":231743487}
+{"stage":"burst_late","first_ms":0.658,"p99_ms":8.672,"last_ms":8.732}
+{"stage":"consume_verify","ms":18.341,"process_cpu_s":0.015625,"rss_bytes":25448448,"cpu_cycles":82375740}

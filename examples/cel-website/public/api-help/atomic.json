@@ -1,0 +1,222 @@
+{
+  "atomic:new_bool/1": {
+    "description": {
+      "zh": "创建初值为 initial 的 bool 原子量，返回本运行域的句柄。",
+      "en": "Create a sequentially consistent bool atomic with the supplied initial value and return its domain-local handle."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_bool(false)?,\n    defer { _ = atomic:close(cell); },\n    atomic:load_bool(cell).\n",
+      "previousDefault": "11e09lw",
+      "execution": "online"
+    }
+  },
+  "atomic:load_bool/1": {
+    "description": {
+      "zh": "返回当前 bool 值。",
+      "en": "Read the current bool value atomically."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_bool(false)?,\n    defer { _ = atomic:close(cell); },\n    atomic:load_bool(cell).\n",
+      "previousDefault": "11e09lw",
+      "execution": "online"
+    }
+  },
+  "atomic:store_bool/2": {
+    "description": {
+      "zh": "写入 bool 值，成功返回 true。",
+      "en": "Store the new bool value atomically and return true on success."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_bool(false)?,\n    defer { _ = atomic:close(cell); },\n    atomic:store_bool(cell, true).\n",
+      "previousDefault": "10894rz",
+      "execution": "online"
+    }
+  },
+  "atomic:exchange_bool/2": {
+    "description": {
+      "zh": "写入 bool 值并返回写入前的值。",
+      "en": "Store the new bool value atomically and return the previous value."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_bool(false)?,\n    defer { _ = atomic:close(cell); },\n    atomic:exchange_bool(cell, true).\n",
+      "previousDefault": "1qz90qr",
+      "execution": "online"
+    }
+  },
+  "atomic:compare_exchange_bool/3": {
+    "description": {
+      "zh": "当前值等于 expected 时写入 value 并返回 true。条件不成立时返回 false。",
+      "en": "Store the new bool value only if the current value equals expected. Return whether the exchange succeeded."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_bool(false)?,\n    defer { _ = atomic:close(cell); },\n    atomic:compare_exchange_bool(cell, false, true).\n",
+      "previousDefault": "6ued5e",
+      "execution": "online"
+    }
+  },
+  "atomic:new_i64/1": {
+    "description": {
+      "zh": "创建初值为 initial 的 i64 原子量，返回本运行域的句柄。",
+      "en": "Create a sequentially consistent i64 atomic with the supplied initial value and return its domain-local handle."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:load_i64(cell).\n",
+      "previousDefault": "10u9s79",
+      "execution": "online"
+    }
+  },
+  "atomic:load_i64/1": {
+    "description": {
+      "zh": "返回当前 i64 值。",
+      "en": "Read the current i64 value atomically."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:load_i64(cell).\n",
+      "previousDefault": "10u9s79",
+      "execution": "online"
+    }
+  },
+  "atomic:store_i64/2": {
+    "description": {
+      "zh": "写入 i64 值，成功返回 true。",
+      "en": "Store the new i64 value atomically and return true on success."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:store_i64(cell, 12).\n",
+      "previousDefault": "avvs0k",
+      "execution": "online"
+    }
+  },
+  "atomic:exchange_i64/2": {
+    "description": {
+      "zh": "写入 i64 值并返回写入前的值。",
+      "en": "Store the new i64 value atomically and return the previous value."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:exchange_i64(cell, 12).\n",
+      "previousDefault": "msf3c1",
+      "execution": "online"
+    }
+  },
+  "atomic:compare_exchange_i64/3": {
+    "description": {
+      "zh": "当前值等于 expected 时写入 value 并返回 true。条件不成立时返回 false。",
+      "en": "Store the new i64 value only if the current value equals expected. Return whether the exchange succeeded."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:compare_exchange_i64(cell, 10, 12).\n",
+      "previousDefault": "poh34t",
+      "execution": "online"
+    }
+  },
+  "atomic:fetch_add_i64/2": {
+    "description": {
+      "zh": "加上 delta 并返回旧值。超出 i64 范围返回 Err，此次调用不写入。",
+      "en": "Atomically add delta and return the previous i64 value. Overflow returns Err and preserves the value."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:fetch_add_i64(cell, 2).\n",
+      "previousDefault": "19njuq3",
+      "execution": "online"
+    }
+  },
+  "atomic:fetch_sub_i64/2": {
+    "description": {
+      "zh": "减去 delta 并返回旧值。超出 i64 范围返回 Err，此次调用不写入。",
+      "en": "Atomically subtract delta and return the previous i64 value. Overflow returns Err and preserves the value."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:fetch_sub_i64(cell, 2).\n",
+      "previousDefault": "7n2eng",
+      "execution": "online"
+    }
+  },
+  "atomic:new_u64/1": {
+    "description": {
+      "zh": "创建初值为 initial 的 u64 原子量，返回本运行域的句柄。",
+      "en": "Create a sequentially consistent u64 atomic with the supplied initial value and return its domain-local handle."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:load_u64(cell).\n",
+      "previousDefault": "16asv9d",
+      "execution": "online"
+    }
+  },
+  "atomic:load_u64/1": {
+    "description": {
+      "zh": "返回当前 u64 值。",
+      "en": "Read the current u64 value atomically."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:load_u64(cell).\n",
+      "previousDefault": "16asv9d",
+      "execution": "online"
+    }
+  },
+  "atomic:store_u64/2": {
+    "description": {
+      "zh": "写入 u64 值，成功返回 true。",
+      "en": "Store the new u64 value atomically and return true on success."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:store_u64(cell, 12).\n",
+      "previousDefault": "154r4to",
+      "execution": "online"
+    }
+  },
+  "atomic:exchange_u64/2": {
+    "description": {
+      "zh": "写入 u64 值并返回写入前的值。",
+      "en": "Store the new u64 value atomically and return the previous value."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:exchange_u64(cell, 12).\n",
+      "previousDefault": "2k1rlh",
+      "execution": "online"
+    }
+  },
+  "atomic:compare_exchange_u64/3": {
+    "description": {
+      "zh": "当前值等于 expected 时写入 value 并返回 true。条件不成立时返回 false。",
+      "en": "Store the new u64 value only if the current value equals expected. Return whether the exchange succeeded."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:compare_exchange_u64(cell, 10, 12).\n",
+      "previousDefault": "1w1n4fp",
+      "execution": "online"
+    }
+  },
+  "atomic:fetch_add_u64/2": {
+    "description": {
+      "zh": "加上 delta 并返回旧值。超出 u64 范围返回 Err，此次调用不写入。",
+      "en": "Atomically add delta and return the previous u64 value. Overflow returns Err and preserves the value."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:fetch_add_u64(cell, 2).\n",
+      "previousDefault": "1cjn49b",
+      "execution": "online"
+    }
+  },
+  "atomic:fetch_sub_u64/2": {
+    "description": {
+      "zh": "减去 delta 并返回旧值。超出 u64 范围返回 Err，此次调用不写入。",
+      "en": "Atomically subtract delta and return the previous u64 value. Overflow returns Err and preserves the value."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:fetch_sub_u64(cell, 2).\n",
+      "previousDefault": "b2gekw",
+      "execution": "online"
+    }
+  },
+  "atomic:close/1": {
+    "description": {
+      "zh": "创建者关闭原子量，所有别名同时失效。",
+      "en": "Close the atomic value as its creator, invalidating every handle to it."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_u64(10)?,\n    atomic:close(cell).\n",
+      "previousDefault": "1b63w75",
+      "execution": "online"
+    }
+  }
+}

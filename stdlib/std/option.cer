@@ -1,5 +1,5 @@
 //! `Option<T>` 可选值辅助模块。
-module std_option.
+module option.
 export_all.
 
 /// 当值为 `Some(_)` 时返回 `true`。
@@ -29,3 +29,11 @@ or_else<T>(primary: Option<T>, fallback: Option<T>): Option<T> ->
         Some(v) -> Some(v);
         None -> fallback
     end.
+
+/// 对 Some 中的值应用 f，None 原样传播。
+map<T, U>(f: Fn<T, U>, value: Option<T>): Option<U> ->
+    case value of Some(x) -> Some(f(x)); None -> None end.
+
+/// 串联可能返回 None 的操作，仅在值存在时调用 f。
+and_then<T, U>(f: Fn<T, Option<U>>, value: Option<T>): Option<U> ->
+    case value of Some(x) -> f(x); None -> None end.

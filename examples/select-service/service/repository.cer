@@ -1,31 +1,26 @@
 module service.repository;
-export([Repository, open_repository/2, lookup/0, close_repository/0]).
+export [Repository, open_repository/2, lookup/2, close_repository/1].
 import protocol.versioned;
 
 actor Repository<T>{
     state{values:Map<String,Versioned<T>>=map_new();revision:u64=0;}
-    Put(key:String,value:T)->u64{
-        state.revision+=1;
-        map_put(state.values,key,versioned(value,state.revision));
-        return state.revision;
-    }
-    Get(key:String)->Lookup<T>{
-        case map_get(state.values,key) of Some(item) -> return Lookup::Found(item); None -> return Lookup::Missing; end
-    }
-    Remove(key:String)->bool{
-        case map_remove(state.values,key) of Some(item) -> return true; None -> return false; end
-    }
+    Put(key:String,value:T): u64 ->
+        state.revision+=1,
+        map_put(state.values,key,versioned(value,state.revision)),
+        state.revision.
+    Get(key:String): Lookup<T> ->
+        case map_get(state.values,key) of Some(item) -> return Lookup::Found(item); None -> return Lookup::Missing; end.
+    Remove(key:String): bool ->
+        case map_remove(state.values,key) of Some(item) -> return true; None -> return false; end.
 }
-open_repository<T>(key:String,value:T)->Result<ActorRef<Repository<T>>,String>{
-    repository=spawn(Repository::<T>);
-    pending=request(repository,Repository::<T>::Put(key,value));
+open_repository<T>(key:String,value:T): Result<ActorRef<Repository<T>>,String> ->
+    repository=spawn(Repository::<T>),
+    pending=request(repository,Repository::<T>::Put(key,value)),
     case receive(pending,Repository::<T>::Put,1000)? of
         Some(revision) -> assert(revision==1),return Ok(repository);
         None -> stop(repository,Repository::<T>),return Err("initialize timeout");
-    end
-}
-lookup<T>(repository:ActorRef<Repository<T>>,key:String)->Result<Lookup<T>,String>{
-    pending=request(repository,Repository::<T>::Get(key));
-    case receive(pending,Repository::<T>::Get,1000)? of Some(value) -> return Ok(value); None -> return Err("lookup timeout"); end
-}
-close_repository<T>(repository:ActorRef<Repository<T>>){stop(repository,Repository::<T>);}
+    end.
+lookup<T>(repository:ActorRef<Repository<T>>,key:String): Result<Lookup<T>,String> ->
+    pending=request(repository,Repository::<T>::Get(key)),
+    case receive(pending,Repository::<T>::Get,1000)? of Some(value) -> return Ok(value); None -> return Err("lookup timeout"); end.
+close_repository<T>(repository:ActorRef<Repository<T>>) -> stop(repository,Repository::<T>).

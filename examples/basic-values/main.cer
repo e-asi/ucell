@@ -1,7 +1,6 @@
-module main;
+module main.
 import limits;
 
-main() -> u16 {
-    {number, enabled} = limits.keep({limits.ANSWER, true});
-    if enabled -> number; _ -> 0 end
-}
+main(): u16 ->
+    {number, enabled} = limits.keep({limits.ANSWER, true}),
+    if enabled -> number; _ -> 0 end.

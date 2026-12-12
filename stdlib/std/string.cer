@@ -1,5 +1,5 @@
 //! UTF-8 字符串常用工具模块。
-module std_string.
+module string.
 export_all.
 
 /// 返回字符串的 UTF-8 字节长度。
@@ -31,25 +31,43 @@ slice(s: String, start: u64, stop: u64): String -> str:slice(s, start, stop).
 
 /// 将字符串重复拼接 `count` 次。
 repeat(s: String, count: u64): String ->
+    if count == 0 orelse str:is_empty(clone(s)) -> return ""; end,
     out = "",
-    i: u64 = 0,
-    while i < count {
-        out = str:concat(out, clone(s));
-        i += 1;
+    base = s,
+    rem = count,
+    while rem > 0 {
+        if rem % 2 == 1 ->
+            out = str:concat(out, clone(base))
+        end
+        rem = rem / 2;
+        if rem > 0 ->
+            base = str:concat(clone(base), base)
+        end
     },
     out.
 
 /// 使用分隔符 `sep` 连接字符串向量中的所有元素。
 join(parts: Vec<String>, sep: String): String ->
     n = len(parts),
-    out = "",
+    if n == 0 -> return ""; end,
+    if n == 1 -> return clone(parts[0]); end,
+    chunks: Vec<Binary> = vec:new(),
+    sep_bin = std::text::encode_utf8(sep),
+    has_sep = len(sep_bin) > 0,
     i: u64 = 0,
     while i < n {
-        out = if i > 0 -> str:concat(out, clone(sep)); _ -> out end;
-        out = str:concat(out, clone(parts[i]));
+        if i > 0 andalso has_sep -> vec:push(chunks, clone(sep_bin)) end
+        vec:push(chunks, std::text::encode_utf8(clone(parts[i])));
         i += 1;
     },
-    out.
+    case std::binary::concat_parts(chunks) of
+        Ok(joined) ->
+            case std::text::decode_utf8(joined) of
+                Ok(s) -> s;
+                Err(_) -> ""
+            end;
+        Err(_) -> ""
+    end.
 
 /// 将字符串编码为 UTF-8 `Binary` 字节串。
 to_bytes(s: String): Binary -> std::text::encode_utf8(s).
@@ -71,3 +89,45 @@ lower_ascii(text: String): String -> std::text::lower_ascii(text).
 
 /// 将 ASCII 小写字母转为大写，保留其他字符。
 upper_ascii(text: String): String -> std::text::upper_ascii(text).
+
+/// 按字面分隔符在首处切分。空分隔符保留原字符串。
+split(s: String, separator: String): Vec<String> -> split(s, separator, 'leading').
+
+/// direction 可取 'leading'、'trailing' 或 'all'，保留边界处的空片段。
+split(s: String, separator: String, direction: atom): Vec<String> ->
+    std::text::split(s, separator, direction).
+
+/// 替换首次出现的字面文本。
+replace(s: String, pattern: String, replacement: String): String ->
+    replace(s, pattern, replacement, 'leading').
+
+/// 替换首处、末处或全部匹配。空模式保留输入。
+replace(s: String, pattern: String, replacement: String, direction: atom): String ->
+    std::text::replace(s, pattern, replacement, direction).
+
+/// 按给定字素簇集合切分，忽略连续分隔符产生的空词。
+lexemes(s: String, separators: Vec<String>): Vec<String> -> std::text::lexemes(s, separators).
+
+/// 解析带可选正负号的十进制 i64 前缀，并返回剩余文本。
+to_integer(s: String): Result<{i64, String}, String> -> std::text::to_integer(s).
+
+/// 解析含小数点的浮点数前缀。失败或溢出时返回 Err。
+to_float(s: String): Result<{f64, String}, String> -> std::text::to_float(s).
+
+/// 以扩展字素簇为单位计数。
+grapheme_length(s: String): u64 -> std::unicode::grapheme_length(s).
+
+/// 返回全部扩展字素簇，每项均为有效 UTF-8。
+to_graphemes(s: String): Vec<String> -> std::unicode::graphemes(s).
+
+/// 返回首个字素簇和剩余文本，空串返回 None。
+next_grapheme(s: String): Option<{String, String}> -> std::unicode::next_grapheme(s).
+
+/// 使用 Unicode 完整大小写折叠进行无大小写比较。
+casefold(s: String): String -> std::unicode::casefold(s).
+
+/// 执行 Unicode 小写转换。
+lowercase(s: String): String -> std::unicode::lowercase(s).
+
+/// 执行 Unicode 大写转换，一个字符可能扩展为多个字符。
+uppercase(s: String): String -> std::unicode::uppercase(s).

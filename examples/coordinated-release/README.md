@@ -3,10 +3,10 @@
 在仓库根目录执行：
 
 ```powershell
-cargo run -p ucell-eval --example coordinated_release --locked --offline
+cargo run -p cel-eval --example coordinated_release --locked --offline
 ```
 
-源码：[coordinated_release.rs](../../src/ucell-eval/examples/coordinated_release.rs)。这是有限的功能执行，不是性能基准。
+源码：[coordinated_release.rs](../../src/cel-eval/examples/coordinated_release.rs)。这是有限的功能执行，不是性能基准。
 
 示例在当前进程内创建三个真实 TCP 回环端点：alpha 协调者，beta 的两台 VM，gamma 的一台 VM。Cookie 与签名密钥仅为示例内存中的固定测试数据。所有候选先通过同一 Ed25519 签名包验证，未授予管理权限的发布请求先被拒绝。
 
@@ -20,4 +20,4 @@ cargo run -p ucell-eval --example coordinated_release --locked --offline
 
 `PublicationCohort`、`ReleaseAgent` 和 `Coordinator` 是宿主 API；本示例没有增加 CLI 批次发布命令，也不等同于多进程、跨机器或 Linux 验收。宿主须保持轮询、分派后续工作并保留 Prepared/InDoubt Agent；发布权限独立于 Cookie 节点连通权限。
 
-[阶段、失败语义与接入边界](../../docs/architecture/release/跨VM与节点协调热更新.md)、[本批开发记录](../../docs/工程记录/跨VM与节点协调热更新-2026-11-15.md)。
+[阶段、失败语义与接入边界](../../docs/deployment/hot-update.md)、[本批开发记录](../../docs/deployment/hot-update.md)。

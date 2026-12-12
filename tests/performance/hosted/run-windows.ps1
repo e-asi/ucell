@@ -4,7 +4,8 @@ param(
     [ValidateRange(1, 16384)][int[]]$SchedulerBudgets = @(16),
     [string]$BeforeStackless = '',
     [string]$OutputDirectory = '',
-    [ValidateRange(0, 16384)][int[]]$NativeSliceBudgets = @()
+    [ValidateRange(0, 16384)][int[]]$NativeSliceBudgets = @(),
+    [switch]$SkipSync
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
@@ -13,31 +14,42 @@ try {
     if (!$OutputDirectory) { $OutputDirectory = "target/hosted-bench-$([guid]::NewGuid().ToString('N'))" }
     if (Test-Path -LiteralPath $OutputDirectory) { throw "Output directory already exists: $OutputDirectory" }
     $out = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
-    cargo build --release --locked -p ucellc --bin ucellc
-    if ($LASTEXITCODE) { throw 'Build ucellc failed' }
-    cargo build --release --locked -p ucell-vm-actor-bridge-demo --example actor-host-bench
+    cargo build --release --locked -p celc --bin celc
+    if ($LASTEXITCODE) { throw 'Build celc failed' }
+    cargo build --release --locked -p cel-vm-actor-bridge-demo --example actor-host-bench
     if ($LASTEXITCODE) { throw 'Build hosted benchmark failed' }
-    cargo build --release --locked -p cer-native-upgrade --example actor-sync-host-bench
-    if ($LASTEXITCODE) { throw 'Build synchronous hosted benchmark failed' }
+    if (!$SkipSync) {
+        cargo build --release --locked -p cer-native-upgrade --example actor-sync-host-bench
+        if ($LASTEXITCODE) { throw 'Build synchronous hosted benchmark failed' }
+    }
     $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
     if ($LASTEXITCODE) { throw 'Cargo metadata failed' }
-    $compiler = Join-Path $metadata.target_directory 'release/ucellc.exe'
-    $worker = Join-Path $metadata.target_directory 'release/examples/actor-host-bench.exe'
-    $syncWorker = Join-Path $metadata.target_directory 'release/examples/actor-sync-host-bench.exe'
+    $exe = if ($IsWindows) { '.exe' } else { '' }
+    $extension = if ($IsWindows) { 'dll' } else { 'so' }
+    $prefix = if ($IsWindows) { '' } else { 'lib' }
+    $target = if ($IsWindows) { 'x86_64-pc-windows-msvc' } else { 'x86_64-unknown-linux-gnu' }
+    $compiler = Join-Path $metadata.target_directory "release/celc$exe"
+    $worker = Join-Path $metadata.target_directory "release/examples/actor-host-bench$exe"
+    $syncWorker = Join-Path $metadata.target_directory "release/examples/actor-sync-host-bench$exe"
     # Fixed signing seed used only for these local benchmark packages.
     $key = Join-Path $out 'benchmark.key'
     [IO.File]::WriteAllBytes($key, [byte[]](@(83) * 32))
+    if (!$IsWindows) {
+        & chmod 600 $key
+        if ($LASTEXITCODE) { throw 'Set benchmark key permissions failed' }
+    }
     $source = Join-Path $PSScriptRoot 'worker.cer'
     foreach ($version in 1,2) {
         $build = Join-Path $out "v$version"
         & $compiler actor-stackless-llvm-build $source Worker $version $build
         if ($LASTEXITCODE) { throw "Build Actor v$version failed" }
         $sign = @('actor-arb-sign', $source, 'Worker', $version, 'stackless', $build,
-            (Join-Path $build 'actor-stackless.dll'), 'x86_64-pc-windows-msvc', 'LOCAL-HOSTED-BENCHMARK',
+            (Join-Path $build "actor-stackless.$extension"), $target, 'LOCAL-HOSTED-BENCHMARK',
             $key, $version, (Join-Path $out "worker-v$version.arb"))
         & $compiler @sign
         if ($LASTEXITCODE) { throw "Sign Actor v$version failed" }
 
+        if ($SkipSync) { continue }
         $sync = Join-Path $out "sync-v$version"
         & $compiler actor-llvm-generate $source Worker $version $sync
         if ($LASTEXITCODE) { throw "Generate synchronous Actor v$version failed" }
@@ -46,10 +58,10 @@ try {
         if ($LASTEXITCODE) { throw "Build synchronous Actor v$version failed" }
         $manifest = Get-Content (Join-Path $sync 'Cargo.toml') -Raw
         $library = [regex]::Match($manifest, '(?m)^name\s*=\s*"([^"]+)"').Groups[1].Value
-        $dll = Join-Path $sync 'actor.dll'
-        Copy-Item -LiteralPath (Join-Path $syncTarget "release/$library.dll") -Destination $dll
+        $binary = Join-Path $sync "actor.$extension"
+        Copy-Item -LiteralPath (Join-Path $syncTarget "release/$prefix$library.$extension") -Destination $binary
         $signSync = @('actor-arb-sign', $source, 'Worker', $version, 'sync', $sync,
-            $dll, 'x86_64-pc-windows-msvc', 'LOCAL-HOSTED-BENCHMARK',
+            $binary, $target, 'LOCAL-HOSTED-BENCHMARK',
             $key, $version, (Join-Path $out "sync-v$version.arb"))
         & $compiler @signSync
         if ($LASTEXITCODE) { throw "Sign synchronous Actor v$version failed" }
@@ -63,14 +75,14 @@ try {
                 (Join-Path $out "cache-before-$budget"), $Items, $Calls, $budget)
             $oldRows = & $worker @beforeArgs
             if ($LASTEXITCODE) { throw "Baseline stackless benchmark failed at budget $budget" }
-            $oldRows | Where-Object { $_ -like 'ucell_actor_stackless_*' } | ForEach-Object {
-                "$budget," + ($_ -replace '^ucell_actor_stackless_', 'ucell_actor_stackless_before_')
+            $oldRows | Where-Object { $_ -like 'cel_actor_stackless_*' } | ForEach-Object {
+                "$budget," + ($_ -replace '^cel_actor_stackless_', 'cel_actor_stackless_before_')
             }
         }
         $arguments = @((Join-Path $out 'worker-v1.arb'), (Join-Path $out 'worker-v2.arb'),
             (Join-Path $out "cache-$budget"), $Items, $Calls, $budget)
         $newRows = & $worker @arguments
-        if ($LASTEXITCODE) { throw "Hosted ucell benchmark failed at budget $budget" }
+        if ($LASTEXITCODE) { throw "Hosted cel benchmark failed at budget $budget" }
         $newRows | Select-Object -Skip 1 | ForEach-Object { "$budget,$_" }
     }
     if ($NativeSliceBudgets.Count) {
@@ -88,10 +100,13 @@ try {
                 Set-Content -LiteralPath (Join-Path $out "$mode-slices.csv")
         }
     }
-    $syncArgs = @((Join-Path $out 'sync-v1.arb'), (Join-Path $out 'sync-v2.arb'),
-        (Join-Path $out 'sync-cache'), $Items, $Calls)
-    $syncRows = & $syncWorker @syncArgs
-    if ($LASTEXITCODE) { throw 'Hosted synchronous ucell benchmark failed' }
+    $syncRows = @()
+    if (!$SkipSync) {
+        $syncArgs = @((Join-Path $out 'sync-v1.arb'), (Join-Path $out 'sync-v2.arb'),
+            (Join-Path $out 'sync-cache'), $Items, $Calls)
+        $syncRows = & $syncWorker @syncArgs
+        if ($LASTEXITCODE) { throw 'Hosted synchronous cel benchmark failed' }
+    }
     $erlang = & erl -noshell +S 2:2 -pa $out -s hosted_bench main -extra $Items $Calls
     if ($LASTEXITCODE) { throw 'Hosted Erlang benchmark failed' }
     & erl -noshell +S 2:2 -eval 'io:format("~s~p~n",[erlang:system_info(system_version),erlang:system_info(os_monotonic_time_source)]), halt().' |

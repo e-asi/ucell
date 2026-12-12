@@ -2,12 +2,11 @@ module app.main;
 import app.model;
 import app.helpers;
 
-main()->u64 {
+main(): u64 ->
  document:app::model::Document=app.helpers.relay(app::model::Document{
   title:"module-owned generics",bytes:<<1,2,3>>
- });
- event:app::model::Event=identity(app::model::Event::Loaded(document));
- values:Vec<app::model::Event>=empty();
- vec_push(values,event);
- len(values)
-}
+ }),
+ event:app::model::Event=identity(app::model::Event::Loaded(document)),
+ values:Vec<app::model::Event>=empty(),
+ vec_push(values,event),
+ len(values).

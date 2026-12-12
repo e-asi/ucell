@@ -1,8 +1,7 @@
-actor Item { Ping()->bool { return true; } }
+actor Item { Ping(): bool -> true. }
 actor Worker {
-    Init(item:ActorRef<Item>)->Result<bool,String> { return Ok(true); }
+    Init(item:ActorRef<Item>): Result<bool,String> -> Ok(true).
 }
-main()->Result<RemoteRef<Worker>,String> {
-    item=spawn(Item);
-    return remote_spawn_start(Worker::Init(item),"beta@host-b","worker","1111111111111111111111111111111111111111111111111111111111111111");
-}
+main(): Result<RemoteRef<Worker>,String> ->
+    item=spawn(Item),
+    remote_spawn_start(Worker::Init(item),"beta@host-b","worker","1111111111111111111111111111111111111111111111111111111111111111").

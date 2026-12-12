@@ -1,0 +1,111 @@
+diff --git a/src/cel-timer/src/wheel.rs b/src/cel-timer/src/wheel.rs
+index a136e811..90d5de2c 100644
+--- a/src/cel-timer/src/wheel.rs
++++ b/src/cel-timer/src/wheel.rs
+@@ -2,6 +2,7 @@
+ //! buckets, compact generational slab slots, and exact sub-millisecond `Instant` ordering.
+ 
+ use std::num::NonZeroU64;
++use std::sync::atomic::{AtomicU32, Ordering};
+ use std::time::Instant;
+ 
+ const LEVELS: usize = 4;
+@@ -45,6 +46,9 @@ pub struct HierarchicalWheel<T> {
+     first_generation: u32,
+     highest_generation: u32,
+     len: usize,
++    // Index of a live node with the earliest deadline, or NONE if unknown.
++    // Concurrent shared readers may recompute the same index.
++    earliest: AtomicU32,
+     bitmaps: [u64; LEVELS],
+     heads: [[u32; SLOTS]; LEVELS],
+     tails: [[u32; SLOTS]; LEVELS],
+@@ -71,6 +75,7 @@ impl<T> HierarchicalWheel<T> {
+             first_generation: 1,
+             highest_generation: 1,
+             len: 0,
++            earliest: AtomicU32::new(NONE),
+             bitmaps: [0; LEVELS],
+             heads: [[NONE; SLOTS]; LEVELS],
+             tails: [[NONE; SLOTS]; LEVELS],
+@@ -235,6 +240,10 @@ impl<T> HierarchicalWheel<T> {
+     }
+ 
+     fn release_slot(&mut self, id: u32) -> T {
++        let earliest = self.earliest.get_mut();
++        if *earliest == id {
++            *earliest = NONE;
++        }
+         let node = &mut self.nodes[id as usize];
+         if let Some(generation) = node.generation.checked_add(1) {
+             node.generation = generation;
+@@ -297,6 +306,10 @@ impl<T> HierarchicalWheel<T> {
+         }
+         let bucket = Self::bucket_for(self.current_tick, tick);
+         self.link_node(id, bucket);
++        let earliest = self.earliest.get_mut();
++        if self.len == 0 || (*earliest != NONE && at < self.nodes[*earliest as usize].at) {
++            *earliest = id;
++        }
+         self.len += 1;
+         TimerHandle(NonZeroU64::new(u64::from(generation) << 32 | u64::from(id)).unwrap())
+     }
+@@ -317,37 +330,39 @@ impl<T> HierarchicalWheel<T> {
+         if self.len == 0 {
+             return None;
+         }
++        let mut earliest = self.earliest.load(Ordering::Relaxed);
++        if earliest == NONE {
++            earliest = self.find_earliest();
++            self.earliest.store(earliest, Ordering::Relaxed);
++        }
++        Some(self.nodes[earliest as usize].at)
++    }
++
++    fn find_earliest(&self) -> u32 {
+         for level in 0..LEVELS {
+             let bm = self.bitmaps[level];
+             if bm != 0 {
+                 let slot = bm.trailing_zeros() as usize;
+-                let mut cur = self.heads[level][slot];
++                let head = self.heads[level][slot];
+                 if level == 0 && (self.l0_ordered & (1u64 << slot)) != 0 {
+-                    return Some(self.nodes[cur as usize].at);
++                    return head;
+                 }
+-                let mut best = self.nodes[cur as usize].at;
+-                cur = self.nodes[cur as usize].next;
+-                while cur != NONE {
+-                    let at = self.nodes[cur as usize].at;
+-                    if at < best {
+-                        best = at;
+-                    }
+-                    cur = self.nodes[cur as usize].next;
+-                }
+-                return Some(best);
++                return self.earliest_in_chain(head);
+             }
+         }
+-        let mut cur = self.overflow_head;
+-        let mut best = self.nodes[cur as usize].at;
+-        cur = self.nodes[cur as usize].next;
++        self.earliest_in_chain(self.overflow_head)
++    }
++
++    fn earliest_in_chain(&self, head: u32) -> u32 {
++        let mut best = head;
++        let mut cur = self.nodes[head as usize].next;
+         while cur != NONE {
+-            let at = self.nodes[cur as usize].at;
+-            if at < best {
+-                best = at;
++            if self.nodes[cur as usize].at < self.nodes[best as usize].at {
++                best = cur;
+             }
+             cur = self.nodes[cur as usize].next;
+         }
+-        Some(best)
++        best
+     }
+ 
+     fn cascade_level(&mut self, level: usize, slot: usize) {

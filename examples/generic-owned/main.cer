@@ -1,46 +1,43 @@
 struct Document { title:String, words:Vec<String> }
 enum Envelope { Missing, Loaded(Document) }
 
-identity<T>(value:T)->T { value }
-relay<T>(value:T)->T { identity(value) }
-optional<T>(value:T)->Option<T> { Some(relay(value)) }
+identity<T>(value:T): T -> value.
+relay<T>(value:T): T -> identity(value).
+optional<T>(value:T): Option<T> -> Some(relay(value)).
 
-singleton<T>(value:T)->Vec<T> {
- values:Vec<T>=vec_new();
- vec_push(values,value);
- values
-}
+singleton<T>(value:T): Vec<T> ->
+ values:Vec<T>=vec_new(),
+ vec_push(values,value),
+ values.
 
 // This helper gets T from its caller's expected return type.
-empty<T>()->Vec<T> { vec_new() }
+empty<T>(): Vec<T> -> vec_new().
 
-copy_items<T>(values:Vec<T>)->Vec<T> {
- [clone(item) || item <- values]
-}
+copy_items<T>(values:Vec<T>): Vec<T> ->
+ [clone(item) || item <- values].
 
-increment<T:Integer>(value:T)->T { value+1 }
-scalar_identity<T:Scalar>(value:T)->T { value }
-invert<T:Bool>(value:T)->T { not value }
+increment<T:Integer>(value:T): T -> value+1.
+scalar_identity<T:Scalar>(value:T): T -> value.
+invert<T:Bool>(value:T): T -> not value.
 
-main()->u64 {
- title:String=relay("owned generics\n");
- print(title);
- words:Vec<String>=singleton(clone(title));
- copied:Vec<String>=copy_items(clone(words));
- blank:Vec<String>=empty();
+main(): u64 ->
+ title:String=relay("owned generics\n"),
+ print(title),
+ words:Vec<String>=singleton(clone(title)),
+ copied:Vec<String>=copy_items(clone(words)),
+ blank:Vec<String>=empty(),
 
- dictionary:Map<String,Vec<String>>=identity(#{clone(title)=>clone(copied)});
- owned_map=relay(clone(dictionary));
- bytes:Binary=relay(<<0,127,255>>);
- prefix:Binary=binary_slice(bytes,0,2);
+ dictionary:Map<String,Vec<String>>=identity(#{clone(title)=>clone(copied)}),
+ owned_map=relay(clone(dictionary)),
+ bytes:Binary=relay(<<0,127,255>>),
+ prefix:Binary=binary_slice(bytes,0,2),
 
- document:Document=relay(Document{title:clone(title),words:clone(copied)});
- envelope:Envelope=relay(Envelope::Loaded(document));
- maybe:Option<Envelope>=optional(envelope);
- nested:Option<Result<Map<String,Vec<String>>,String>>=identity(Some(Ok(owned_map)));
+ document:Document=relay(Document{title:clone(title),words:clone(copied)}),
+ envelope:Envelope=relay(Envelope::Loaded(document)),
+ maybe:Option<Envelope>=optional(envelope),
+ nested:Option<Result<Map<String,Vec<String>>,String>>=identity(Some(Ok(owned_map))),
 
- selected:Vec<u64>=identity([identity(7) || _ <- [0,1]]);
- flags:bool=scalar_identity(invert(false));
- if flags  ->  print_bool(flags)  end
- increment(len(copied)+len(dictionary)+len(bytes)+len(prefix)+len(blank)+len(selected))
-}
+ selected:Vec<u64>=identity([identity(7) || _ <- [0,1]]),
+ flags:bool=scalar_identity(invert(false)),
+ if flags  ->  print_bool(flags)  end,
+ increment(len(copied)+len(dictionary)+len(bytes)+len(prefix)+len(blank)+len(selected)).

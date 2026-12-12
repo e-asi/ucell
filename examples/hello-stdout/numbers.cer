@@ -1,24 +1,22 @@
-module numbers;
+module numbers.
 
-sum(n: i64) -> i64 {
-    total: i64 = 0;
-    i: i64 = 0;
+sum(n: i64): i64 ->
+    total: i64 = 0,
+    i: i64 = 0,
     while i < n {
         total += i;
         i += 1;
-    }
-    return total;
-}
+    },
+    total.
 
-main() -> i64 {
-    print("sum(10) = ");
-    print_i64(sum(10));
-    print("\n");
-    print("u64 max  = ");
-    print_u64(18446744073709551615);
-    print("\n");
-    print("bool     = ");
-    print_bool(true);
-    print("\n");
-    return 0;
-}
+main(): i64 ->
+    print("sum(10) = "),
+    print_i64(sum(10)),
+    print("\n"),
+    print("u64 max  = "),
+    print_u64(18446744073709551615),
+    print("\n"),
+    print("bool     = "),
+    print_bool(true),
+    print("\n"),
+    0.

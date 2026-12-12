@@ -25,13 +25,15 @@ if(fs.readdirSync(out).length)throw Error('Choose an empty results directory');
 const source = path.join(bin,'source-current');
 const workload=crypto.createHash('sha256')
   .update(fs.readFileSync(path.join(source,'tests/performance/hosted/worker.cer'),'utf8').replaceAll('\r\n','\n')).digest('hex');
-const metadata={suite,workload,quick:!!o.quick,started:new Date(),build};
+// The benchmark asserts that the resumable frame is actually used.
+const guestEnv={...process.env,CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT:'0'};
+const metadata={suite,workload,quick:!!o.quick,started:new Date(),build,actorNativeJit:false};
 function recordStatus(status){
   fs.writeFileSync(path.join(out,'run.json'),JSON.stringify({...metadata,status},null,2)+'\n');
 }
 recordStatus('running');
 const exe=n=>path.join(bin,n+ext);
-const invoke=(name,args,cwd=root)=>execFileSync(exe(name),args,{cwd,encoding:'utf8',timeout:60000,maxBuffer:8*1024*1024});
+const invoke=(name,args,cwd=root)=>execFileSync(exe(name),args,{cwd,env:guestEnv,encoding:'utf8',timeout:60000,maxBuffer:8*1024*1024});
 const counters=new Map();
 function layers(){
   const modes=['ordinary','one','cap','frame','actor','rust'];
@@ -74,11 +76,11 @@ function prepare(){
 async function mixedRound(repeat,w,engine,single){
   const guest=engine==='current',beam=engine.startsWith('erlang'),bg=4*w;
   const prog=beam?'erl':exe(guest?engine:'tokio');
-  // Slice budget handed to the runtime: VM steps for ucell, business iterations for Tokio.
+  // Slice budget handed to the runtime: VM steps for cel, business iterations for Tokio.
   const quantum=guest?4096:engine==='tokio8'?8:256;
   const args=beam?['-noshell','+S',w+':'+w,'-pa',path.join(bin,engine),'-s','handler_bench','main','-extra',bg]:
     [w,quantum,bg,engine];
-  const child=spawn(prog,args.map(String),{cwd:guest?source:root,windowsHide:true,stdio:['ignore','pipe','pipe']});
+  const child=spawn(prog,args.map(String),{cwd:guest?source:root,env:guest?guestEnv:process.env,windowsHide:true,stdio:['ignore','pipe','pipe']});
   let stderr='';child.stderr.on('data',chunk=>stderr+=chunk);
   const closed=new Promise(resolve=>{child.once('error',e=>{stderr+=e.message;resolve(-1)});child.once('close',resolve)});
   const timeout=setTimeout(()=>child.kill(),35000);
@@ -110,7 +112,7 @@ async function mixedRound(repeat,w,engine,single){
       if(kind==='C'&&a.length===2){
         counts.push({...id,actor:a[0],completed:a[1]});
       }else if(kind==='S'&&a.length===7&&a[0]===samples.length&&a[1]<=a[6]&&a[6]<=a[2]&&a[3]+a[5]===a[4]){
-        samples.push({...id,i:a[0],ucell_mailbox_or_reference_dispatch_ns:a[1],reply_ns:a[2],rtt_ns:a[3],
+        samples.push({...id,i:a[0],cel_mailbox_or_reference_dispatch_ns:a[1],reply_ns:a[2],rtt_ns:a[3],
           due_to_response_ns:a[4],producer_late_ns:a[5],submit_to_start_ns:a[6]});
       }else throw Error(line);
     }
@@ -122,7 +124,7 @@ async function mixedRound(repeat,w,engine,single){
     const timed=samples.slice(150);
     const tail=key=>p99(timed.map(r=>r[key]))/1000;
     const rps=counts.reduce((n,c)=>n+c.completed,0)/1.4;
-    const row={repeat,w,load:'busy',engine,rps,q99:tail('ucell_mailbox_or_reference_dispatch_ns'),
+    const row={repeat,w,load:'busy',engine,rps,q99:tail('cel_mailbox_or_reference_dispatch_ns'),
       dispatch99:tail('submit_to_start_ns'),due99:tail('due_to_response_ns')};
     appendCSV(out,single?'single-check-runs':'mixed-runs',[row]);
     console.log(repeat,w,engine,Math.round(rps)+' req/s',row.dispatch99+' us dispatch P99');
@@ -130,7 +132,7 @@ async function mixedRound(repeat,w,engine,single){
 }
 async function mixed(single){
   // Keep the historical thread order and the frequency of each reference run.
-  // In full mode each reference appears 6 times per worker count and ucell 12.
+  // In full mode each reference appears 6 times per worker count and cel 12.
   const refs=['erlang','tokio256','tokio8','erlang8'];
   for(let r=0;r<(o.quick?1:single?16:12);r++)for(const w of single?[1]:r%2?[4,1]:[1,4]){
     const group=single?['current']:o.quick?['current',...refs]:

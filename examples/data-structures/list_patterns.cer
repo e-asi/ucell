@@ -1,35 +1,32 @@
-module list_patterns;
-import std.list;
+module list_patterns.
+import list;
 
-length<T>(items: List<T>) -> u64 {
+length<T>(items: List<T>): u64 ->
     case items of
         [] -> 0;
         [_ | tail] -> 1 + length(tail)
-    end
-}
+    end.
 
-take_head(items: List<String>) -> String {
-    return case items of
+take_head(items: List<String>): String ->
+    case items of
         [head | _] -> head;
         [] -> ""
-    end;
-}
+    end.
 
-is_empty(items: List<String>) -> bool {
+is_empty(items: List<String>): bool ->
     case items of
         [] -> true;
         [_ | _] -> false
-    end
-}
+    end.
 
-main() -> Result<String, String> {
-    empty: List<String> = std.list.new();
-    assert(is_empty(clone(empty)));
-    one = std.list.cons("tail", empty)?;
-    two = std.list.cons("head", one)?;
-    assert(not is_empty(clone(two)));
-    assert(length(clone(two)) == 2);
-    assert(str_eq(take_head(clone(two)), "head"));
+main(): Result<String, String> ->
+    empty: List<String> = list:new(),
+    assert(is_empty(clone(empty))),
+    one = list:cons("tail", empty)?,
+    two = list:cons("head", one)?,
+    assert(not is_empty(clone(two))),
+    assert(length(clone(two)) == 2),
+    assert(str_eq(take_head(clone(two)), "head")),
     result = case two of
         [head | tail] -> begin
             rest = case tail of
@@ -39,6 +36,5 @@ main() -> Result<String, String> {
             str_concat(head, rest)
         end;
         [] -> ""
-    end;
-    Ok(result)
-}
+    end,
+    Ok(result).

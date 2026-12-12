@@ -1,46 +1,41 @@
-suffix()->String {
-    local:String="你好ucell";
-    local[6..]
-}
-returned_literal()->String {
-    "owned"
-}
-found_at(text:String,needle:String,offset:u64)->bool {
-    case str_find(text,needle) of Some(index) -> index==offset; None -> false end
-}
-repeat(text:String,count:i64)->String {
-    result:String="";
-    i:i64=0;
+suffix(): String ->
+    local:String="你好cel",
+    local[6..].
+returned_literal(): String ->
+    "owned".
+found_at(text:String,needle:String,offset:u64): bool ->
+    case str_find(text,needle) of Some(index) -> index==offset; None -> false end.
+repeat(text:String,count:i64): String ->
+    result:String="",
+    i:i64=0,
     while i<count {
         result=str_concat(result,text);
         i+=1;
-    }
-    result
-}
-main()->i64 {
-    greeting:String="你好";
-    if len(greeting)!=6 orelse str_len(greeting)!=6  -> return 71; end
-    joined=str_concat(greeting," ucell");
-    if not str_eq(joined,"你好 ucell") orelse joined!="你好 ucell"  -> return 72; end
-    if joined=="你好"  -> return 73; end
-    if joined[0..6]!=greeting orelse str_slice(joined,0,3)!="你"  -> return 74; end
-    if suffix()!="ucell" orelse joined[..]!="你好 ucell"  -> return 75; end
-    if joined[6..6]!="" orelse ""[..]!=""  -> return 76; end
-    embedded="a\0b";
-    if len(embedded)!=3 orelse embedded=="a"  -> return 77; end
-    maximum=repeat("x",240);
-    if len(maximum)!=240 orelse maximum[239..]!="x"  -> return 78; end
-    assert(found_at("", "", 0));
-    assert(found_at("aaab", "aab", 1));
-    assert(found_at("你好\0u", "好\0", 3));
-    assert(found_at("ab\0", "\0", 2));
-    assert(found_at("abc", "abc", 0));
-    assert(not str_contains("abc", "abcd"));
-    assert(not str_contains("aaa", "ab"));
-    assert(str_starts_with("你好\0u", "你") andalso str_ends_with("你好\0u", "\0u"));
-    returned=returned_literal();
-    snapshot=clone(returned);
-    returned=str_concat(returned, "!");
-    assert(returned=="owned!" andalso snapshot=="owned");
-    return 0;
-}
+    },
+    result.
+main(): i64 ->
+    greeting:String="你好",
+    if len(greeting)!=6 orelse str_len(greeting)!=6  -> return 71; end,
+    joined=str_concat(greeting," cel"),
+    if not str_eq(joined,"你好 cel") orelse joined!="你好 cel"  -> return 72; end,
+    if joined=="你好"  -> return 73; end,
+    if joined[0..6]!=greeting orelse str_slice(joined,0,3)!="你"  -> return 74; end,
+    if suffix()!="cel" orelse joined[..]!="你好 cel"  -> return 75; end,
+    if joined[6..6]!="" orelse ""[..]!=""  -> return 76; end,
+    embedded="a\0b",
+    if len(embedded)!=3 orelse embedded=="a"  -> return 77; end,
+    maximum=repeat("x",240),
+    if len(maximum)!=240 orelse maximum[239..]!="x"  -> return 78; end,
+    assert(found_at("", "", 0)),
+    assert(found_at("aaab", "aab", 1)),
+    assert(found_at("你好\0u", "好\0", 3)),
+    assert(found_at("ab\0", "\0", 2)),
+    assert(found_at("abc", "abc", 0)),
+    assert(not str_contains("abc", "abcd")),
+    assert(not str_contains("aaa", "ab")),
+    assert(str_starts_with("你好\0u", "你") andalso str_ends_with("你好\0u", "\0u")),
+    returned=returned_literal(),
+    snapshot=clone(returned),
+    returned=str_concat(returned, "!"),
+    assert(returned=="owned!" andalso snapshot=="owned"),
+    0.

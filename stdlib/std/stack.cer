@@ -1,5 +1,5 @@
 //! 后进先出（LIFO）栈模块。
-module std_stack.
+module stack.
 export [Stack, new/0, size/1, push/2, pop/1].
 
 /// 基于动态向量实现的后进先出栈。

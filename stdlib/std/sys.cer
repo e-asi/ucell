@@ -1,0 +1,10 @@
+//! 查询当前运行域中的 Actor 状态。
+module sys.
+export [self_id/0, get_status/1].
+
+/// 获取当前 Actor 的数字标识。
+self_id(): Result<u64,String> -> std::table::self_id().
+
+/// 返回 busy、starting、waiting、runnable、idle、stopping 或 closed。
+/// Actor 已退出或运行域目录暂时繁忙时返回 Err。
+get_status(id: u64): Result<String,String> -> std::sys::get_status(id).

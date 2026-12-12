@@ -1,0 +1,126 @@
+{
+  "filename:is_sep/1": {
+    "description": {
+      "zh": "检查字节是否是正斜杠或反斜杠路径分隔符。",
+      "en": "Test whether the byte is a forward slash or backslash path separator."
+    },
+    "example": {
+      "source": "main(): bool ->\n    filename:is_sep(47).\n",
+      "execution": "online"
+    }
+  },
+  "filename:is_drive_root_prefix/2": {
+    "description": {
+      "zh": "按传入的长度 n 检查路径字节，判断开头是否为字符、冒号与路径分隔符组成的盘符根前缀。",
+      "en": "Test a byte prefix of length n for a drive colon followed by a slash or backslash."
+    },
+    "example": {
+      "source": "main(): bool ->\n    filename:is_drive_root_prefix(binary:from_utf8(\"C:/\"), 3).\n",
+      "execution": "online"
+    }
+  },
+  "filename:trim_trailing_seps/1": {
+    "description": {
+      "zh": "去除路径末尾多余的分隔符，保留根路径和盘符根目录的分隔符。",
+      "en": "Remove trailing separators while preserving the separator of a root path."
+    },
+    "example": {
+      "source": "main(): String ->\n    filename:trim_trailing_seps(\"docs/guide/\").\n",
+      "execution": "online"
+    }
+  },
+  "filename:join/2": {
+    "description": {
+      "zh": "拼接两段路径（若 `b` 为绝对路径则返回 `b`），对应 Erlang `filename:join/2`。",
+      "en": "Join two path segments. If the second is absolute, return that path."
+    },
+    "example": {
+      "source": "main(): String ->\n    filename:join(\"docs\", \"guide/intro.cer\").\n",
+      "execution": "online"
+    }
+  },
+  "filename:join_list/1": {
+    "description": {
+      "zh": "依次拼接路径片段列表，对应 Erlang `filename:join/1`。",
+      "en": "Join path segments from left to right. Empty input produces an empty path."
+    },
+    "example": {
+      "source": "main() -> String {\n    parts: Vec<String> = vec:new();\n    vec:push(parts, \"docs\");\n    vec:push(parts, \"guide\");\n    vec:push(parts, \"intro.cer\");\n    return filename:join_list(parts);\n}\n",
+      "execution": "online"
+    }
+  },
+  "filename:basename/1": {
+    "description": {
+      "zh": "返回路径最后一段文件名，对应 Erlang `filename:basename/1`。",
+      "en": "Return the final filename component of the path."
+    },
+    "example": {
+      "source": "main(): String ->\n    filename:basename(\"docs/guide/intro.cer\").\n",
+      "execution": "online"
+    }
+  },
+  "filename:dirname/1": {
+    "description": {
+      "zh": "返回父目录路径，对应 Erlang `filename:dirname/1`。",
+      "en": "Return the parent directory of the path."
+    },
+    "example": {
+      "source": "main(): String ->\n    filename:dirname(\"docs/guide/intro.cer\").\n",
+      "execution": "online"
+    }
+  },
+  "filename:extension/1": {
+    "description": {
+      "zh": "返回扩展名（含前导 `.`），无扩展名返回 `\"\"`，对应 Erlang `filename:extension/1`。",
+      "en": "Return the extension with its leading dot. A path without an extension yields an empty string."
+    },
+    "example": {
+      "source": "main(): String ->\n    filename:extension(\"docs/guide/intro.cer\").\n",
+      "execution": "online"
+    }
+  },
+  "filename:rootname/1": {
+    "description": {
+      "zh": "去掉扩展名后的路径，对应 Erlang `filename:rootname/1`。",
+      "en": "Return the path with its filename extension removed."
+    },
+    "example": {
+      "source": "main(): String ->\n    filename:rootname(\"docs/guide/intro.cer\").\n",
+      "execution": "online"
+    }
+  },
+  "filename:split/1": {
+    "description": {
+      "zh": "将路径按分隔符拆分为片段列表，对应 Erlang `filename:split/1`。",
+      "en": "Split the path into components at directory separators."
+    },
+    "example": {
+      "source": "main(): Vec<String> ->\n    filename:split(\"docs/guide/intro.cer\").\n",
+      "execution": "online"
+    }
+  },
+  "filename:pathtype/1": {
+    "description": {
+      "zh": "判断路径类型：`\"absolute\"` 或 `\"relative\"`，对应 Erlang `filename:pathtype/1`。",
+      "en": "Classify the path as absolute or relative."
+    },
+    "example": {
+      "source": "main(): String ->\n    filename:pathtype(\"docs/guide/intro.cer\").\n",
+      "execution": "online"
+    }
+  },
+  "filename:absname/1": {
+    "description": {
+      "zh": "将相对路径转换为配置 I/O 根目录下的宿主绝对路径，可用于显示。越出根目录返回 Err。",
+      "en": "Resolve a path against the configured I/O root for display. A path outside the root returns Err."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    filename:absname(\"intro.cer\").\n",
+      "execution": "local",
+      "note": {
+        "zh": "运行 cel run main.cer，查看本机解析出的绝对路径。",
+        "en": "Run cel run main.cer locally to see the resolved absolute path."
+      }
+    }
+  }
+}

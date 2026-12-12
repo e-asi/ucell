@@ -4,28 +4,24 @@ module examples.tagged_unit_mixed;
 // A single LLVM image may contain void, scalar and shallow tagged functions.
 // A void call has no SSA result register.
 
-inspect(value:Result<i64,bool>) -> void {
+inspect(value:Result<i64,bool>): void ->
     case value of
         Ok(n) -> return;
         Err(reason) -> return;
-    end
-}
+    end.
 
-arithmetic(base:i64) -> i64 {
-    return base + 5;
-}
+arithmetic(base:i64): i64 ->
+    base + 5.
 
-no_result() {
-    count:i64 = 1;
+no_result() ->
+    count:i64 = 1,
     if count > 0  -> 
         return;
-     end
-}
+     end.
 
-main() -> Result<i64,bool> {
-    current:Result<i64,bool> = Ok(arithmetic(7));
-    inspect(current);
-    no_result();
-    number:i64 = current?;
-    return Ok(number);
-}
+main(): Result<i64,bool> ->
+    current:Result<i64,bool> = Ok(arithmetic(7)),
+    inspect(current),
+    no_result(),
+    number:i64 = current?,
+    Ok(number).

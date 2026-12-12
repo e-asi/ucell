@@ -1,26 +1,24 @@
 # .cer 系统原语 API
 
-`std::net::tcp_listen` 这类名字由编译器注册，普通 `.cer` 源码可以直接调用。表达式中的 `::` 组成限定路径。比如 `std::binary::concat(a, b)` 按完整名字调用内建原语，`std_binary:concat(a, b)` 通过单冒号调用标准库封装。[语言参考](../language/语言参考.md#挂起与系统-io) · [`std_tcp` 封装](../../stdlib/std/tcp.cer) · [Rust 与 C ABI 参考](README.md)
+`std::net::tcp_listen` 这类名字由编译器注册，普通 `.cer` 源码可以直接调用。表达式中的 `::` 组成限定路径。比如 `std::binary::concat(a, b)` 按完整名字调用内建原语，`binary:concat(a, b)` 通过单冒号调用标准库封装。[语言参考](../language/语言参考.md#挂起与系统-io) · [`std_tcp` 封装](../../stdlib/std/tcp.cer) · [Rust 与 C ABI 参考](README.md)
 
 ## 权限、挂起与错误
 
 - 文件和网络操作需要 `--allow-io`。文件路径受 `--io-root DIR` 限制，网络调用还受宿主配置的字节、套接字与在途操作限额约束。
-- 编译器会为下表所有 `std::fs`、`std::net`、`std::http2`、`std::http3` 和 `std::ws` 原语生成同签名加 `_timeout` 的版本，唯一新增的入参是末尾的 `timeout_ms: u64`，单位为毫秒。执行仍受调用者的总期限约束。定时器、进程和纯值操作使用各自的表中签名。
-- 文件与网络 I/O 会挂起。编译器会沿函数调用链推导可挂起性，也可以显式写 `await`。用 `ucell run FILE.cer --check --allow-io` 检查只涉及 I/O 的签名，不执行程序。
+- 支持操作超时的 I/O 原语另有 `_timeout` 版本，签名末尾增加 `timeout_ms: u64`，单位为毫秒。执行仍受调用者的总期限约束。具体签名见下表。
+- 文件与网络 I/O 会挂起。编译器会沿函数调用链推导可挂起性，也可以显式写 `await`。用 `cel run FILE.cer --check --allow-io` 检查只涉及 I/O 的签名，不执行程序。
 - TCP/TLS 句柄属于创建它们的 VM。监听器和已连接套接字承担不同操作。被取消的读取或写入可能已经消耗部分字节，运行时会关闭该连接。帧和分隔符读取在正常 EOF 返回 `Ok(None)`，空长度帧则返回 `Ok(Some(<<>>))`。帧中途 EOF 或超限返回错误。
-- 纯值操作不需要 I/O 授权。类型、燃料和内存限制按执行配置生效。
+- 纯值操作不需要 I/O 授权。类型、布局和逻辑内存限制按执行配置生效。
 
 ## Cranelift JIT 支持范围
 
-手册中的 238 个 `std::...` 签名分属以下三类。超时变体单独计入。
+| 类别 | 执行方式 |
+| --- | --- |
+| 纯值原语 | 例如文本分割、二进制编码和增量摘要。Cranelift 编译调用代码，经桥接执行与 MIR 共用的 Rust 实现。 |
+| 宿主 I/O | 例如文件读写、UDP 收发和 `std::crypto::strong_rand_bytes`。需要等待时，任务将执行权交还调度器，完成后恢复执行。 |
+| 共享资源与 Actor 服务 | 例如共享表、原子量、互斥锁及进程组。由运行时管理状态，需要等待的加锁操作可以挂起调用者。 |
 
-| 类别 | 数量 | 执行方式 |
-| --- | ---: | --- |
-| 纯值原语 | 57 | **全部可从 Cranelift JIT 调用。** 包括 `std::text`、`std::binary`、`std::json`、`std::config`、`std::http` 和 `std::term`。Cranelift 编译调用代码，通过桥接执行与 MIR 共用的 Rust codec。 |
-| 异步宿主原语 | 142 | `std::fs`、`std::net`、`std::http2`、`std::http3`、`std::ws`、`std::time`、`std::env`、`std::process` 由异步宿主处理。需要等待时任务交还调度器，等待前后的用户计算段由 Cranelift 编译。 |
-| 本域共享资源原语 | 39 | `std::table`、`std::atomic`、`std::mutex` 由 Actor 宿主执行。无竞争的操作在当前执行片内完成，需要等待的锁将任务挂起，恢复后继续运行编译好的代码。 |
-
-普通 `.cer` 函数及标准库封装从首次执行起走 JIT。调用方、分支和返回均编译为机器码，操作系统 I/O 及运行时原语由宿主完成。可用 `outcome.stats.backend == "cranelift-jit"` 检查实际执行的后端。回归测试逐项对照 57 个纯值原语和 MIR 参考结果，也覆盖了 TCP 挂起后恢复执行。[JIT 原语与 TCP 恢复测试](../../src/ucell-nested-vm/src/cranelift_jit/tests.rs)
+可用 `outcome.stats.backend == "cranelift-jit"` 检查实际执行的后端。回归测试遍历编译器注册的纯值原语，对照 JIT 和 MIR 的结果，并覆盖 TCP 挂起后的恢复执行。[JIT 原语与 TCP 恢复测试](../../src/cel-nested-vm/src/cranelift_jit/tests.rs)
 
 ## 封装示例
 
@@ -44,6 +42,28 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 | `std::time::monotonic_us() -> u64` | 返回当前进程上下文的单调微秒计数，用于计算间隔。 |
 | `std::time::unix_ms() -> i64` | 返回自 Unix 纪元起的有符号毫秒数，系统校时可使时间倒退。 |
 
+### 日期、时间单位与数学函数
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::math::sin(x: f64) -> f64` | 计算以弧度表示的角的正弦。 |
+| `std::math::sqrt(x: f64) -> f64` | 计算平方根，负数会触发执行错误。 |
+| `std::math::log(x: f64) -> f64` | 计算自然对数，参数必须大于零且结果有限。 |
+| `std::calendar::parse_rfc3339(text: String, unit: atom) -> Result<i64, String>` | 按 RFC 3339 解析含时区的时间戳，返回指定单位的 Unix 时间。 |
+| `std::calendar::format_rfc3339(ticks: i64, unit: atom) -> Result<String, String>` | 将指定单位的 Unix 时间格式化为 UTC 的 RFC 3339 时间戳，保留该单位的精度。 |
+| `std::time::convert(ticks: i64, from: atom, to: atom) -> Result<i64, String>` | 在 `'second'`、`'millisecond'`、`'microsecond'`、`'nanosecond'` 间换算。降低精度时向下取整。 |
+
+### 标准输入、标准错误和环境变量
+
+先由宿主启用标准输入，`get_line` 和 `get_chars` 才能读取数据。
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::io::get_line() -> Result<Option<String>, String>` | 从标准输入读取一行 UTF-8 文本，保留换行符。EOF 返回 `None`。 |
+| `std::io::get_chars(count: u64) -> Result<Option<String>, String>` | 读取至多 `count` 个 Unicode 标量，返回实际读到的文本。 |
+| `std::io::write_stderr(text: String) -> Result<bool, String>` | 将文本写入标准错误输出，成功返回 `true`。 |
+| `std::os::getenv(key: String) -> Result<Option<String>, String>` | 从宿主提供给程序的环境变量中取值，缺少该键时返回 `None`。 |
+
 ## 文件 I/O
 
 | 签名 | 行为 |
@@ -57,9 +77,60 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 | `std::fs::size(path: String) -> Result<u64, String>` | 返回普通文件当前的字节数。 |
 | `std::fs::read_range(path: String, offset: u64, max_bytes: u64) -> Result<Binary, String>` | 从字节偏移开始读至多 max_bytes 个字节，EOF 返回空 Binary。 |
 
+### 路径与目录
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::fs::absname(path: String) -> Result<String, String>` | 将相对路径转换为 I/O 根目录下的绝对路径。 |
+| `std::fs::list_dir(path: String) -> Result<Vec<String>, String>` | 返回目录下的直接子项名称，按名称排序。 |
+| `std::fs::read_file_info(path: String) -> Result<{String, u64}, String>` | 返回 `{类型, 字节数}`。类型为 `file`、`directory` 或 `other`。 |
+| `std::fs::is_regular(path: String) -> Result<bool, String>` | 检查路径是否为普通文件，路径不存在时返回 `false`。 |
+| `std::fs::is_dir(path: String) -> Result<bool, String>` | 检查路径是否为目录，路径不存在时返回 `false`。 |
+| `std::fs::make_dir(path: String) -> Result<bool, String>` | 创建一级目录，父目录必须存在。 |
+| `std::fs::ensure_dir(path: String) -> Result<bool, String>` | 递归创建给定路径所需的父目录。 |
+| `std::fs::del_dir(path: String) -> Result<bool, String>` | 删除一个空目录。 |
+| `std::fs::delete(path: String) -> Result<bool, String>` | 删除文件。 |
+| `std::fs::rename(path: String, destination: String) -> Result<bool, String>` | 在同一 I/O 根目录内移动文件或目录。 |
+| `std::fs::wildcard(pattern: String) -> Result<Vec<String>, String>` | 按通配模式在 I/O 根目录内查找，返回匹配的相对路径。 |
+
+### 文件句柄
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::file::open(path: String, mode: atom) -> Result<u64, String>` | 打开普通文件，返回句柄。模式为 `'read'`、`'write'`、`'append'` 或 `'read_write'`。`'write'` 会截断文件。 |
+| `std::file::read(handle: u64, bytes: u64) -> Result<Option<Binary>, String>` | 从当前位置读取至多 `bytes` 个字节。非零长度读取遇到 EOF 时返回 `None`。 |
+| `std::file::read_line(handle: u64) -> Result<Option<Binary>, String>` | 读取一行的原始字节，保留读到的换行符。EOF 返回 `None`。 |
+| `std::file::write(handle: u64, bytes: Binary) -> Result<u64, String>` | 写入全部字节并返回写入长度。 |
+| `std::file::position(handle: u64, offset: u64) -> Result<u64, String>` | 从文件开头定位到给定字节偏移，返回新的位置。 |
+| `std::file::sync(handle: u64) -> Result<bool, String>` | 将文件数据和元数据同步到存储设备。 |
+| `std::file::close(handle: u64) -> Result<bool, String>` | 关闭文件，返回是否移除了该句柄。 |
+
+### 磁盘键值表与顺序日志
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::store::open(path: String, mode: atom, keypos: u64) -> Result<u64, String>` | 打开或新建磁盘存储。`'set'` 为键值表，`'log'` 为顺序日志。重新打开时会校验模式及键位置。 |
+| `std::store::get(id: u64, key: Binary) -> Result<Option<Binary>, String>` | 按键读取键值表的记录，键不存在时返回 `None`。 |
+| `std::store::put(id: u64, key: Binary, value: Binary) -> Result<bool, String>` | 插入或替换该键对应的二进制记录。 |
+| `std::store::remove(id: u64, key: Binary) -> Result<bool, String>` | 按键删除记录，返回是否删除了已有记录。 |
+| `std::store::append(id: u64, data: Binary) -> Result<u64, String>` | 向顺序日志追加记录并返回其索引，首条记录索引为 0。 |
+| `std::store::read(id: u64, index: u64) -> Result<Option<Binary>, String>` | 按索引读取日志记录，记录不存在时返回 `None`。 |
+| `std::store::sync(id: u64) -> Result<bool, String>` | 提交同步事务，成功返回 `true`。 |
+| `std::store::close(id: u64) -> Result<bool, String>` | 关闭存储句柄，返回是否移除了句柄。 |
+
+## UDP 数据报
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::udp::open(port: u64, ip: String) -> Result<u64, String>` | 绑定本地 IP 和端口，返回 UDP 套接字句柄。端口 0 由系统分配。 |
+| `std::udp::local_addr(socket: u64) -> Result<{String, u64}, String>` | 返回套接字绑定的本地 IP 与端口。 |
+| `std::udp::send(socket: u64, ip: String, port: u64, data: Binary) -> Result<u64, String>` | 向指定 IP 和端口发送一个数据报，返回发送的字节数。 |
+| `std::udp::recv(socket: u64, limit: u64) -> Result<{String, u64, Binary}, String>` | 接收一个数据报，返回 `{来源 IP, 来源端口, 内容}`。`limit` 为 0 时使用宿主上限，超限的数据报被丢弃并返回 `Err`。 |
+| `std::udp::close(socket: u64) -> Result<bool, String>` | 关闭 UDP 套接字，重复关闭返回 `false`。 |
+
 ## TCP、TLS 和 DNS
 
-监听与直连地址使用 `IP:port`，IPv6 地址用方括号。文件和网络传输的实现上限为 512 KiB，宿主可以设置更低的上限。分隔符、长度前缀与已读的后续字节由同一 socket 驱动维护。
+监听与直连地址使用 `IP:port`，IPv6 地址用方括号。操作最大长度由调用预算、宿主 `max_bytes` 和帧或平台表示共同决定。分隔符、长度前缀与已读的后续字节由 socket 驱动维护。[驱动配置](../../src/cel-nested-vm/src/std_io.rs)
 
 | 签名 | 行为 |
 | --- | --- |
@@ -95,11 +166,11 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 | `std::net::tcp_read_or_shutdown(socket: u64, max_bytes: u64) -> Result<Binary, String>` | 读取一段原始字节，正常 EOF 返回空 Binary，服务关闭返回 Err。 |
 | `std::net::tcp_set_active(socket: u64, mode: u64, count: u64, packet: u64, max_bytes: u64) -> Result<bool, String>` | 控制 Actor 设置 0 被动、1 单次、2 持续或 3 计数模式。计数模式传 1–32767，其他模式传 0。packet 为 0 原始、1 行、2 或 4 字节长度头。 |
 
-主动读取使用控制 Actor 的无返回值处理器 `TcpEvent(socket: u64, kind: u64, data: Binary)`。kind 是数据 0、额度耗尽 1、EOF 2 或错误 3。仅计数模式发送额度耗尽消息，已完成的数据按收取顺序进入邮箱。切回被动读取时，运行时保留正在组装的帧。用 `std_tcp:active`、`active_once`、`active_n`、`passive` 可以省去底层的模式编号。
+主动读取使用控制 Actor 的无返回值处理器 `TcpEvent(socket: u64, kind: u64, data: Binary)`。kind 是数据 0、额度耗尽 1、EOF 2 或错误 3。仅计数模式发送额度耗尽消息，已完成的数据按收取顺序进入邮箱。切回被动读取时，运行时保留正在组装的帧。用 `tcp:active`、`active_once`、`active_n`、`passive` 可以省去底层的模式编号。
 
 ## UTF-8 和二进制
 
-编解码和字节拼接受 512 KiB 的值限额约束。Hex 编码每个输入字节产生两个字符，因此单次可编码的输入最多 256 KiB。具体 VM 配置可施加更低的内存和输出限额。
+编解码和拼接遵循对应的长度、表示和资源约束。Hex 编码每个输入字节产生两个字符。大值操作使用[值与 codec 配置](../language/语义契约.md#值布局与资源预算)及执行内存预算。
 
 | 签名 | 行为 |
 | --- | --- |
@@ -120,9 +191,34 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 | `std::text::lower_ascii(text: String) -> String` | 将 ASCII 大写字母转为小写，保留其他字符。 |
 | `std::text::upper_ascii(text: String) -> String` | 将 ASCII 小写字母转为大写，保留其他字符。 |
 
+### 字素、大小写与文本转换
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::text::split(text: String, separator: String, direction: atom) -> Vec<String>` | 按分隔串切分。`'leading'`、`'trailing'`、`'all'` 分别取首次、末次或全部匹配。 |
+| `std::text::replace(text: String, pattern: String, replacement: String, direction: atom) -> String` | 按 `'leading'`、`'trailing'` 或 `'all'` 替换首次、末次或全部匹配。空模式保留原文。 |
+| `std::text::lexemes(text: String, separators: Vec<String>) -> Vec<String>` | 按给定字素分词并丢弃空片段。每个分隔符必须恰好包含一个字素簇。 |
+| `std::text::to_integer(text: String) -> Result<{i64, String}, String>` | 解析有符号十进制整数前缀，返回数值和剩余文本。缺少数字或溢出时返回 `Err`。 |
+| `std::text::to_float(text: String) -> Result<{f64, String}, String>` | 解析带小数点的十进制浮点前缀，可带指数。返回数值和剩余文本。 |
+| `std::unicode::grapheme_length(text: String) -> u64` | 按 Unicode 扩展字素簇统计长度。 |
+| `std::unicode::graphemes(text: String) -> Vec<String>` | 将文本拆为 Unicode 扩展字素簇。 |
+| `std::unicode::next_grapheme(text: String) -> Option<{String, String}>` | 返回首个字素簇与剩余文本。空串返回 `None`。 |
+| `std::unicode::casefold(text: String) -> String` | 执行 Unicode 大小写折叠，适用于忽略大小写的比较。 |
+| `std::unicode::lowercase(text: String) -> String` | 返回 Unicode 小写文本。 |
+| `std::unicode::uppercase(text: String) -> String` | 返回 Unicode 大写文本。 |
+| `std::unicode::nfc(text: String) -> Binary` | 将文本规范化为 NFC，返回 UTF-8 字节。 |
+| `std::unicode::nfd(text: String) -> Binary` | 将文本规范化为 NFD，返回 UTF-8 字节。 |
+
+### URI 引用
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::uri::normalize(uri: String) -> Result<String, String>` | 按 RFC 3986 规范化绝对 URI，处理大小写、转义和点路径段。 |
+| `std::uri::resolve(reference: String, base: String) -> Result<String, String>` | 按 RFC 3986 将 URI 引用解析到不带片段的绝对基址上。 |
+
 ## JSON
 
-解析限制为 512 KiB 文本、32 层和 65,536 个值节点。`Json` 内部布局由运行时管理。
+JSON 文本、嵌套深度与节点规模使用编解码、类型深度和 wire 节点预算。`Json` 的内部布局由运行时管理。[JSON 编解码](../../src/celc-mir/src/codecs.rs)
 
 | 签名 | 行为 |
 | --- | --- |
@@ -149,7 +245,7 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 
 ## 配置
 
-解析输入最多 512 KiB，配置键最多 4,096 个，单个键最长 192 字节。节名和键均受 ASCII 字符规则约束。
+解析输入受 codec 字节预算限制。源节名与键最长 192 字节，使用相应的 ASCII 名称规则。重复的完整键报错。[解析实现](../../src/celc-mir/src/codecs.rs)
 
 | 签名 | 行为 |
 | --- | --- |
@@ -165,22 +261,25 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 
 ## HTTP/1.x 报文
 
-头部解析上限为 16 KiB 和 100 个头字段。完整报文解析上限为 64 KiB。解析头部可报告 `chunked`，调用者从连接读完分块后可单独解码。完整请求和响应解析使用已知长度，头部解析会拒绝同时出现的 Transfer-Encoding 和 Content-Length。
+HTTP/1 头部默认预算为 256 KiB 和 1024 个头字段，分别由 `UCELL_HTTP_MAX_HEADER_BYTES` 和 `UCELL_HTTP_MAX_HEADERS` 在首次使用时配置。完整报文解析的实现上限为 64 MiB。限量头部函数接收本次字节预算。头部解析可报告 `chunked`，调用者收齐分块后可单独解码。完整请求和响应解析使用已知长度，头部解析拒绝同时出现的 Transfer-Encoding 和 Content-Length。[实现](../../src/celc-mir/src/http.rs)
 
 | 签名 | 行为 |
 | --- | --- |
 | `std::http::parse_head(data: Binary) -> Result<Json, String>` | 解析 HTTP/1.x 请求起始行和头部，可在正文到达前调用。 |
+| `std::http::max_header_bytes() -> u64` | 读取当前进程的 HTTP/1 默认头部字节预算。 |
+| `std::http::parse_head_limited(data: Binary, max_bytes: u64) -> Result<Json, String>` | 按调用者给出的字节预算解析请求头。 |
 | `std::http::parse_request(data: Binary) -> Result<Json, String>` | 解析带已知长度正文的完整 HTTP/1.x 请求，返回消费字节数，正文表示为 Hex。 |
 | `std::http::parse_response_head(data: Binary) -> Result<Json, String>` | 解析 HTTP/1.x 响应状态行和头部，报告长度和传输编码。 |
+| `std::http::parse_response_head_limited(data: Binary, max_bytes: u64) -> Result<Json, String>` | 按调用者给出的字节预算解析响应头。 |
 | `std::http::parse_response(data: Binary) -> Result<Json, String>` | 解析带已知长度正文的完整 HTTP/1.x 响应，返回消费字节数，正文表示为 Hex。 |
 | `std::http::build_response(status: u64, headers: Json, body: Binary) -> Result<Binary, String>` | 按状态码、头字段和正文构造 HTTP/1.1 响应，并生成长度与连接头。 |
 | `std::http::build_request(method: String, target: String, host: String, headers: Json, body: Binary) -> Result<Binary, String>` | 按方法、目标路径、Host、头字段和正文构造 HTTP/1.1 请求。自动生成 Host 和 Content-Length。 |
 | `std::http::chunk_size(line: Binary) -> Result<u64, String>` | 按十六进制解释 HTTP 分块长度行，忽略分块扩展。 |
 | `std::http::decode_chunked(data: Binary, max_bytes: u64) -> Result<Binary, String>` | 解码完整 chunked 正文，校验终止块、尾字段与解码字节上限。 |
 | `std::http::header(message: Json, name: String) -> Option<String>` | 按不区分 ASCII 大小写的名字读取已解析报文的头字段。 |
-| `std::http::encode_chunked(body: Binary) -> Result<Binary, String>` | 把最多 64 KiB 的正文编码为完整分块正文，包含终止块。 |
+| `std::http::encode_chunked(body: Binary) -> Result<Binary, String>` | 把最多 64 MiB 的正文编码为分块正文，包含终止块。 |
 
-## 文件与网络超时变体
+## I/O 超时变体
 
 | 签名 | 行为 |
 | --- | --- |
@@ -225,6 +324,47 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 | `std::net::tcp_set_nodelay_timeout(socket: u64, enabled: bool, timeout_ms: u64) -> Result<bool, String>` | 设置已连接 TCP 或 TLS 套接字的 TCP_NODELAY，成功返回 Ok(true)。使用毫秒超时。 |
 | `std::net::tcp_read_or_shutdown_timeout(socket: u64, max_bytes: u64, timeout_ms: u64) -> Result<Binary, String>` | 读取一段原始字节，正常 EOF 返回空 Binary，服务关闭返回 Err。使用毫秒超时。 |
 | `std::net::tcp_set_active_timeout(socket: u64, mode: u64, count: u64, packet: u64, max_bytes: u64, timeout_ms: u64) -> Result<bool, String>` | 以毫秒超时设置主动模式。 |
+
+### 标准流、文件、存储、UDP 与随机字节
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::io::get_line_timeout(timeout_ms: u64) -> Result<Option<String>, String>` | 为 `std::io::get_line` 设置操作超时。 |
+| `std::io::get_chars_timeout(count: u64, timeout_ms: u64) -> Result<Option<String>, String>` | 为 `std::io::get_chars` 设置操作超时。 |
+| `std::io::write_stderr_timeout(text: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::io::write_stderr` 设置操作超时。 |
+| `std::os::getenv_timeout(key: String, timeout_ms: u64) -> Result<Option<String>, String>` | 为 `std::os::getenv` 设置操作超时。 |
+| `std::fs::absname_timeout(path: String, timeout_ms: u64) -> Result<String, String>` | 为 `std::fs::absname` 设置操作超时。 |
+| `std::fs::list_dir_timeout(path: String, timeout_ms: u64) -> Result<Vec<String>, String>` | 为 `std::fs::list_dir` 设置操作超时。 |
+| `std::fs::read_file_info_timeout(path: String, timeout_ms: u64) -> Result<{String, u64}, String>` | 为 `std::fs::read_file_info` 设置操作超时。 |
+| `std::fs::is_regular_timeout(path: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::fs::is_regular` 设置操作超时。 |
+| `std::fs::is_dir_timeout(path: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::fs::is_dir` 设置操作超时。 |
+| `std::fs::make_dir_timeout(path: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::fs::make_dir` 设置操作超时。 |
+| `std::fs::ensure_dir_timeout(path: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::fs::ensure_dir` 设置操作超时。 |
+| `std::fs::del_dir_timeout(path: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::fs::del_dir` 设置操作超时。 |
+| `std::fs::delete_timeout(path: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::fs::delete` 设置操作超时。 |
+| `std::fs::rename_timeout(path: String, destination: String, timeout_ms: u64) -> Result<bool, String>` | 为 `std::fs::rename` 设置操作超时。 |
+| `std::fs::wildcard_timeout(pattern: String, timeout_ms: u64) -> Result<Vec<String>, String>` | 为 `std::fs::wildcard` 设置操作超时。 |
+| `std::file::open_timeout(path: String, mode: atom, timeout_ms: u64) -> Result<u64, String>` | 为 `std::file::open` 设置操作超时。 |
+| `std::file::read_timeout(handle: u64, bytes: u64, timeout_ms: u64) -> Result<Option<Binary>, String>` | 为 `std::file::read` 设置操作超时。 |
+| `std::file::read_line_timeout(handle: u64, timeout_ms: u64) -> Result<Option<Binary>, String>` | 为 `std::file::read_line` 设置操作超时。 |
+| `std::file::write_timeout(handle: u64, bytes: Binary, timeout_ms: u64) -> Result<u64, String>` | 为 `std::file::write` 设置操作超时。 |
+| `std::file::position_timeout(handle: u64, offset: u64, timeout_ms: u64) -> Result<u64, String>` | 为 `std::file::position` 设置操作超时。 |
+| `std::file::sync_timeout(handle: u64, timeout_ms: u64) -> Result<bool, String>` | 为 `std::file::sync` 设置操作超时。 |
+| `std::file::close_timeout(handle: u64, timeout_ms: u64) -> Result<bool, String>` | 为 `std::file::close` 设置操作超时。 |
+| `std::store::open_timeout(path: String, mode: atom, keypos: u64, timeout_ms: u64) -> Result<u64, String>` | 为 `std::store::open` 设置操作超时。 |
+| `std::store::get_timeout(id: u64, key: Binary, timeout_ms: u64) -> Result<Option<Binary>, String>` | 为 `std::store::get` 设置操作超时。 |
+| `std::store::put_timeout(id: u64, key: Binary, value: Binary, timeout_ms: u64) -> Result<bool, String>` | 为 `std::store::put` 设置操作超时。 |
+| `std::store::remove_timeout(id: u64, key: Binary, timeout_ms: u64) -> Result<bool, String>` | 为 `std::store::remove` 设置操作超时。 |
+| `std::store::append_timeout(id: u64, data: Binary, timeout_ms: u64) -> Result<u64, String>` | 为 `std::store::append` 设置操作超时。 |
+| `std::store::read_timeout(id: u64, index: u64, timeout_ms: u64) -> Result<Option<Binary>, String>` | 为 `std::store::read` 设置操作超时。 |
+| `std::store::sync_timeout(id: u64, timeout_ms: u64) -> Result<bool, String>` | 为 `std::store::sync` 设置操作超时。 |
+| `std::store::close_timeout(id: u64, timeout_ms: u64) -> Result<bool, String>` | 为 `std::store::close` 设置操作超时。 |
+| `std::udp::open_timeout(port: u64, ip: String, timeout_ms: u64) -> Result<u64, String>` | 为 `std::udp::open` 设置操作超时。 |
+| `std::udp::local_addr_timeout(socket: u64, timeout_ms: u64) -> Result<{String, u64}, String>` | 为 `std::udp::local_addr` 设置操作超时。 |
+| `std::udp::send_timeout(socket: u64, ip: String, port: u64, data: Binary, timeout_ms: u64) -> Result<u64, String>` | 为 `std::udp::send` 设置操作超时。 |
+| `std::udp::recv_timeout(socket: u64, limit: u64, timeout_ms: u64) -> Result<{String, u64, Binary}, String>` | 为 `std::udp::recv` 设置操作超时。 |
+| `std::udp::close_timeout(socket: u64, timeout_ms: u64) -> Result<bool, String>` | 为 `std::udp::close` 设置操作超时。 |
+| `std::crypto::strong_rand_bytes_timeout(count: u64, timeout_ms: u64) -> Result<Binary, String>` | 为 `std::crypto::strong_rand_bytes` 设置操作超时。 |
 
 ## HTTP/2、HTTP/3 和 WebSocket 会话
 
@@ -305,7 +445,7 @@ HTTP 请求头参数是按名称、值交替排列的 Binary，可保留重复�
 
 ## 原子量
 
-原语的读写顺序、所有权及跨 Actor 用法见 [std_atomic](../api/std_atomic.md)。
+原语的读写顺序、所有权及跨 Actor 用法见 [std_atomic](../api/atomic.md)。
 
 | 签名 | 行为 |
 | --- | --- |
@@ -332,22 +472,21 @@ HTTP 请求头参数是按名称、值交替排列的 Binary，可保留重复�
 
 ## 行为细节与签名维护
 
-- [异步文件与 TCP](../architecture/services/标准库异步文件与TCP.md) · [持久 TCP](../architecture/services/持久TCP与cer服务.md) · [TLS](../architecture/services/TLS服务端.md) · [操作级超时](../architecture/services/操作级超时多路等待与监督连接池.md) · [控制权与停机](../architecture/services/启动参数连接控制权与优雅停机.md)
-- [JSON、文本和 DNS 限额](../architecture/services/文本帧JSON与DNS.md) · [HTTP/1.1 与配置](../architecture/services/服务配置与HTTP协议.md)
-- [语言参考](../language/语言参考.md) 说明集合原语、Actor 操作、`Heap<T>`、`Shared<T>` 和其他语言级接口。上表覆盖 `std::...` 两张编译器注册表。
+- [网络、TLS、HTTP 与多节点服务](../services/network.md) · [Actor 与服务生命周期](../services/actor.md) · [I/O 与节点通信设计](../architecture/io-distribution.md) · [标准库使用约定](../api/使用约定.md)
+- [语言参考](../language/语言参考.md)说明集合原语、Actor 操作、`Heap<T>` 和其他语言级接口。此页对应 `std::...` 的两张编译器注册表。
 
 ### 新增原语或封装
 
-1. **纯值 `std::...` 原语**。在 [纯值注册表](../../src/ucellc-parser/src/value_builtins.rs) 添加名字和签名，在 [共享 codec](../../src/ucellc-mir/src/codecs.rs) 实现行为。JIT 桥接按注册表分派。参数与返回值沿用已有布局时，一般无需为新原语添加独立的 Cranelift 指令生成代码。引入新布局时，需核对 [JIT 参数与返回值桥接](../../src/ucell-nested-vm/src/cranelift_jit/codecs.rs) 的转换和限额处理。
-2. **异步 `std::...` 原语**。在 [异步签名表](../../src/ucellc-async-mir/src/builtins.rs) 注册签名，并在相应宿主驱动中实现提交、完成和取消流程。文件与套接字的入口在 [标准 I/O 驱动](../../src/ucell-nested-vm/src/std_io.rs)。
-3. **已有原语的 `.cer` 封装**。在标准库模块里定义并导出函数即可。例如 `std_binary:concat` 调用已有的 `std::binary::concat`。[封装源码](../../stdlib/std/binary.cer)
+1. **纯值 `std::...` 原语**。在 [纯值注册表](../../src/celc-parser/src/value_builtins.rs) 添加名字和签名，在 [共享 codec](../../src/celc-mir/src/codecs.rs) 实现行为。JIT 桥接按注册表分派。参数与返回值沿用已有布局时，一般无需为新原语添加独立的 Cranelift 指令生成代码。引入新布局时，需核对 [JIT 参数与返回值桥接](../../src/cel-nested-vm/src/cranelift_jit/codecs.rs) 的转换和限额处理。
+2. **异步 `std::...` 原语**。在 [异步签名表](../../src/celc-async-mir/src/builtins.rs) 注册签名，并在相应宿主驱动中实现提交、完成和取消流程。文件与套接字的入口在 [标准 I/O 驱动](../../src/cel-nested-vm/src/std_io.rs)。
+3. **已有原语的 `.cer` 封装**。在标准库模块里定义并导出函数即可。例如 `binary:concat` 调用已有的 `std::binary::concat`。[封装源码](../../stdlib/std/binary.cer)
 
 新增或修改内建签名时更新对应表行。文档测试对照两张编译器注册表核验名称、参数类型、返回类型及超时变体。纯值原语另跑后端覆盖测试，需要时为新原语补充测试参数。
 
 ```sh
-cargo test --locked -p ucellc-project --test system_api_docs
-cargo test --locked -p ucell-nested-vm --lib every_standard_value_primitive_runs_on_cranelift
-cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_codec_segment
+cargo test --locked -p celc-project --test system_api_docs
+cargo test --locked -p cel-nested-vm --lib every_standard_value_primitive_runs_on_cranelift
+cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_codec_segment
 ```
 
 ## Actor 回合互斥锁
@@ -358,9 +497,10 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 | `std::mutex::try_lock(handle: u64) -> Result<bool, String>` | 当前回合尝试立即取锁，有竞争返回 Ok(false)。 |
 | `std::mutex::lock_timeout(handle: u64, timeout_ms: u64) -> Result<bool, String>` | 在指定毫秒数内按队列取得互斥锁，超时返回 Ok(false)，0 表示尝试一次。 |
 | `std::mutex::unlock(handle: u64) -> Result<bool, String>` | 持有回合释放互斥锁，唤醒队首等待者。 |
+| `std::mutex::holder(handle: u64) -> Result<Option<u64>, String>` | 查询当前持有互斥锁的域内 Actor ID，空闲时返回 None。 |
 | `std::mutex::close(handle: u64) -> Result<bool, String>` | 创建 Actor 关闭互斥锁，排队中的回合收到错误。 |
 
-锁的持有期、取消和回收规则见 [std_mutex](../api/std_mutex.md)。
+锁的持有期、取消和回收规则见 [std_mutex](../api/mutex.md)。
 
 ## Term 二进制
 
@@ -371,13 +511,21 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 | `std::term::encode_tokens(tokens: Vec<Result<{u64, u64, i64, f64, atom, String, Binary}, Result<{u64, i8, u8, i16, u16, i32, u32}, {u64, i128, u128, f32, char}>>>) -> Result<Binary, String>` | 校验前序节点的结构、大小和深度并输出 UCT v1。 |
 | `std::term::decode_tokens(bytes: Binary, allowed: Vec<atom>) -> Result<Vec<Result<{u64, u64, i64, f64, atom, String, Binary}, Result<{u64, i8, u8, i16, u16, i32, u32}, {u64, i128, u128, f32, char}>>>, String>` | 完整校验 UCT v1，按前序返回普通值节点，允许列表之外的自定义 atom 返回 Err。 |
 
+### I/O 列表
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::term::iolist_size(tokens: Vec<Result<{u64, u64, i64, f64, atom, String, Binary}, Result<{u64, i8, u8, i16, u16, i32, u32}, {u64, i128, u128, f32, char}>>>) -> Result<u64, String>` | 校验 I/O 列表的节点序列并统计展开后的字节数。 |
+| `std::term::iolist_to_binary(tokens: Vec<Result<{u64, u64, i64, f64, atom, String, Binary}, Result<{u64, i8, u8, i16, u16, i32, u32}, {u64, i128, u128, f32, char}>>>) -> Result<Binary, String>` | 按顺序将 I/O 列表的字节和二进制片段展开为一个 `Binary`。 |
+
 ## 分片共享表
 
-键和值均按 Binary 保存。高层接口支持 Term。每次写入受条数和字节限额约束，失败或删除后的版本不会复用到同一个键。[共享表 API](../api/std_table.md)
+键和值均按 Binary 保存。高层接口支持 Term。每次写入受条数和字节限额约束，失败或删除后的版本不会复用到同一个键。[共享表 API](../api/table.md)
 
 | 系统原语 | 行为 |
 | --- | --- |
-| `std::table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | 创建当前 Actor 拥有的分片表。上限分别为 1,048,576 条和 64 MiB。 |
+| `std::table::new_unbounded() -> Result<u64, String>` | 无参数 new() 的运行时入口，表按需增长。 |
+| `std::table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | 创建当前 Actor 拥有的分片表。容量按调用者显式指定的条数和键值字节数执行。 |
 | `std::table::close(table: u64) -> Result<bool, String>` | 创建者关闭表并使别名失效。重复关闭返回 false。 |
 | `std::table::get(table: u64, key: Binary) -> Result<Option<Binary>, String>` | 读取独立字节快照。缺少该键返回 None。 |
 | `std::table::get_versioned(table: u64, key: Binary) -> Result<Option<{u64, Binary}>, String>` | 一次读取同一条目的版本号和字节快照。 |
@@ -389,8 +537,8 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 | `std::table::update_counter(table: u64, key: Binary, delta: i64) -> Result<i64, String>` | 原子累加已有的 8 字节大端 i64，返回新值。缺失、长度错误和溢出返回 Err。 |
 | `std::table::init_counter(table: u64, key: Binary, initial: i64) -> Result<bool, String>` | 原子创建 i64 计数器，键已存在时返回 false。 |
 | `std::table::get_counter(table: u64, key: Binary) -> Result<Option<i64>, String>` | 读取 i64 快照，缺少键时返回 None，长度错误返回 Err。 |
-| `std::table::get_many(table: u64, keys: Vec<Binary>) -> Result<Vec<Option<Binary>>, String>` | 按输入顺序返回各键的独立快照，最多 256 个键、512 KiB 输出。 |
-| `std::table::put_many(table: u64, keys: Vec<Binary>, values: Vec<Binary>) -> Result<u64, String>` | 按顺序写入，返回已写入的前缀长度。遇到表配额停止。最多 256 对、512 KiB 输入。 |
+| `std::table::get_many(table: u64, keys: Vec<Binary>) -> Result<Vec<Option<Binary>>, String>` | 按输入顺序返回各键的独立快照，返回值受逻辑内存及集合的表示预算约束。 |
+| `std::table::put_many(table: u64, keys: Vec<Binary>, values: Vec<Binary>) -> Result<u64, String>` | 两个向量长度须相同。按顺序写入，遇到容量或字节配额时停止，返回已写入前缀长度。 |
 
 ## 压缩与归档（zlib / zip）
 
@@ -419,6 +567,15 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 | `std::crypto::aead_decrypt(alg: String, key: Binary, nonce: Binary, aad: Binary, ciphertext: Binary, tag: Binary) -> Result<Binary, String>` | AEAD 认证解密并校验标签。 |
 | `std::crypto::pbkdf2(alg: String, password: Binary, salt: Binary, iterations: u64, key_len: u64) -> Result<Binary, String>` | 使用 PBKDF2-HMAC 派生指定长度的密钥。 |
 
+### 随机字节与增量摘要
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::crypto::strong_rand_bytes(count: u64) -> Result<Binary, String>` | 从操作系统的随机数源读取 `count` 个字节，长度受 I/O 字节预算限制。 |
+| `std::crypto::hash_init(algorithm: String) -> Result<Binary, String>` | 初始化增量摘要状态，支持 `sha1`、`sha256`、`sha384`、`sha512`。 |
+| `std::crypto::hash_update(state: Binary, data: Binary) -> Result<Binary, String>` | 把新数据计入摘要并返回更新后的状态，供下一次更新或结束计算使用。 |
+| `std::crypto::hash_final(state: Binary) -> Result<Binary, String>` | 从增量状态生成最终摘要字节。 |
+
 ## 正则表达式（re）
 
 | 签名 | 行为 |
@@ -428,6 +585,13 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 | `std::re::replace(subject: String, pattern: String, replacement: String, global: bool) -> Result<String, String>` | 替换首个或全部匹配子串。 |
 | `std::re::split(subject: String, pattern: String) -> Result<Vec<String>, String>` | 按正则模式切分字符串。 |
 
+### 模式校验与捕获组
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::re::compile(pattern: String) -> Result<String, String>` | 校验并准备正则表达式，成功时返回模式文本，可交给 `captures`。 |
+| `std::re::captures(subject: String, pattern: String, offset: u64) -> Result<Option<Vec<Option<{u64, u64}>>>, String>` | 从 UTF-8 字符边界的字节偏移处搜索，返回整体及各捕获组的 `{字节起点, 字节数}`。未匹配的组及未命中的搜索各用对应层的 `None` 表示。 |
+
 ## 二进制检索与变换（binary）
 
 | 签名 | 行为 |
@@ -436,8 +600,271 @@ cargo test --locked -p ucell-nested-vm --lib tcp_wait_resumes_into_a_cranelift_c
 | `std::binary::split(subject: Binary, pattern: Binary, global: bool) -> Vec<Binary>` | 按字节模式切分一次或全部。 |
 | `std::binary::replace(subject: Binary, pattern: Binary, replacement: Binary, global: bool) -> Result<Binary, String>` | 替换首个或全部匹配的字节模式。 |
 | `std::binary::copy(subject: Binary, count: u64) -> Result<Binary, String>` | 重复拼接二进制数据指定次数。 |
+| `std::binary::pack_i64(value: i64, little: bool) -> Binary` | 将有符号 64 位整数按大端或小端编码为 8 字节 Binary。 |
+| `std::binary::pack_u64(value: u64, little: bool) -> Binary` | 将无符号 64 位整数按大端或小端编码为 8 字节 Binary。 |
+| `std::binary::unpack_u64(data: Binary, little: bool) -> u64` | 将 8 字节 Binary 按大端或小端解码为无符号 64 位整数。 |
 | `std::binary::read_i64(data: Binary, offset: u64, bits: u64, little: bool) -> i64` | 从指定偏移按 8/16/32/64 位大端或小端读取有符号整数。 |
 | `std::binary::encode_float(value: f64, bits: u64, little: bool) -> Binary` | 将浮点数按 32/64 位大端或小端 IEEE-754 编码为字节串。 |
 | `std::binary::read_f64(data: Binary, offset: u64, bits: u64, little: bool) -> f64` | 从指定偏移按 32/64 位大端或小端 IEEE-754 读取浮点数。 |
 | `std::binary::encode_utf8_char(codepoint: u64) -> Binary` | 将 Unicode 码点编码为 1–4 字节 UTF-8 字节串。 |
 | `std::binary::read_utf8_char(data: Binary, offset: u64) -> Option<{u64, u64}>` | 从指定偏移解码单个 UTF-8 码点，返回 `Some({codepoint, byte_len})`。 |
+
+### 原子与整数编码
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::binary::atom_to_binary(value: atom) -> Binary` | 将 atom 名称编码为 UTF-8 字节。 |
+| `std::binary::binary_to_existing_atom(value: Binary) -> Result<atom, String>` | 查找 UTF-8 名称对应的已有 atom。名称未知或编码无效时返回 `Err`。 |
+| `std::binary::integer_to_binary(value: i64, base: u64) -> Result<Binary, String>` | 将有符号整数编码为 2 至 36 进制的 ASCII 数字，高于 9 的数码使用大写字母。 |
+| `std::binary::binary_to_integer(value: Binary, base: u64) -> Result<i64, String>` | 按 2 至 36 进制解析整段数字文本。数字无效或超出 `i64` 范围时返回 `Err`。 |
+| `std::binary::encode_unsigned(value: u64, order: atom) -> Result<Binary, String>` | 按 `'big'` 或 `'little'` 字节序编码无符号整数，使用最少字节。零编码为一个零字节。 |
+| `std::binary::decode_unsigned(value: Binary, order: atom) -> Result<u64, String>` | 按指定的大端或小端字节序解码无符号整数，溢出返回 `Err`。 |
+
+## ETS 与 Redis 共享表扩展原语
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::table::len(table: u64) -> Result<u64, String>` | `table` 共享表原语 `len`。 |
+| `std::table::used_bytes(table: u64) -> Result<u64, String>` | `table` 共享表原语 `used_bytes`。 |
+| `std::table::clear(table: u64) -> Result<u64, String>` | `table` 共享表原语 `clear`。 |
+| `std::table::set_access(table: u64, mode: String) -> Result<bool, String>` | `table` 共享表原语 `set_access`。 |
+| `std::table::register_name(table: u64, name: String) -> Result<bool, String>` | `table` 共享表原语 `register_name`。 |
+| `std::table::whereis(name: String) -> Result<Option<u64>, String>` | `table` 共享表原语 `whereis`。 |
+| `std::table::self_id() -> Result<u64, String>` | `table` 共享表原语 `self_id`。 |
+| `std::table::memory_stats() -> Result<{u64, u64, u64, u64}, String>` | `table` 共享表原语 `memory_stats`。 |
+| `std::table::owner_id(table: u64) -> Result<u64, String>` | `table` 共享表原语 `owner_id`。 |
+| `std::table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `table` 共享表原语 `set_heir`。 |
+| `std::table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `table` 共享表原语 `give_away`。 |
+| `std::table::scan(table: u64, cursor: u64, limit: u64) -> Result<{u64, Vec<{Binary, Binary}>}, String>` | `table` 共享表原语 `scan`。 |
+| `std::ordered_set_table::new_unbounded() -> Result<u64, String>` | 无参数 new() 的运行时入口，表按需增长。 |
+| `std::ordered_set_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `new`。 |
+| `std::ordered_set_table::close(table: u64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `close`。 |
+| `std::ordered_set_table::len(table: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `len`。 |
+| `std::ordered_set_table::used_bytes(table: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `used_bytes`。 |
+| `std::ordered_set_table::clear(table: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `clear`。 |
+| `std::ordered_set_table::set_access(table: u64, mode: String) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `set_access`。 |
+| `std::ordered_set_table::register_name(table: u64, name: String) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `register_name`。 |
+| `std::ordered_set_table::whereis(name: String) -> Result<Option<u64>, String>` | `ordered_set_table` 共享表原语 `whereis`。 |
+| `std::ordered_set_table::self_id() -> Result<u64, String>` | `ordered_set_table` 共享表原语 `self_id`。 |
+| `std::ordered_set_table::owner_id(table: u64) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `owner_id`。 |
+| `std::ordered_set_table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `set_heir`。 |
+| `std::ordered_set_table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `give_away`。 |
+| `std::ordered_set_table::get(table: u64, key: Binary) -> Result<Option<Binary>, String>` | `ordered_set_table` 共享表原语 `get`。 |
+| `std::ordered_set_table::get_versioned(table: u64, key: Binary) -> Result<Option<{u64, Binary}>, String>` | `ordered_set_table` 共享表原语 `get_versioned`。 |
+| `std::ordered_set_table::put(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `put`。 |
+| `std::ordered_set_table::put_if_absent(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `put_if_absent`。 |
+| `std::ordered_set_table::compare_exchange(table: u64, key: Binary, version: u64, value: Binary) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `compare_exchange`。 |
+| `std::ordered_set_table::remove(table: u64, key: Binary) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `remove`。 |
+| `std::ordered_set_table::remove_if_version(table: u64, key: Binary, version: u64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `remove_if_version`。 |
+| `std::ordered_set_table::init_counter(table: u64, key: Binary, initial: i64) -> Result<bool, String>` | `ordered_set_table` 共享表原语 `init_counter`。 |
+| `std::ordered_set_table::get_counter(table: u64, key: Binary) -> Result<Option<i64>, String>` | `ordered_set_table` 共享表原语 `get_counter`。 |
+| `std::ordered_set_table::update_counter(table: u64, key: Binary, delta: i64) -> Result<i64, String>` | `ordered_set_table` 共享表原语 `update_counter`。 |
+| `std::ordered_set_table::first(table: u64) -> Result<Option<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `first`。 |
+| `std::ordered_set_table::last(table: u64) -> Result<Option<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `last`。 |
+| `std::ordered_set_table::next(table: u64, key: Binary) -> Result<Option<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `next`。 |
+| `std::ordered_set_table::prev(table: u64, key: Binary) -> Result<Option<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `prev`。 |
+| `std::ordered_set_table::range(table: u64, start: Binary, end: Binary, limit: u64) -> Result<Vec<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `range`。 |
+| `std::ordered_set_table::prefix(table: u64, prefix: Binary, limit: u64) -> Result<Vec<{Binary, Binary}>, String>` | `ordered_set_table` 共享表原语 `prefix`。 |
+| `std::ordered_set_table::remove_range(table: u64, start: Binary, end: Binary) -> Result<u64, String>` | `ordered_set_table` 共享表原语 `remove_range`。 |
+| `std::bag_table::new_unbounded() -> Result<u64, String>` | 无参数 new() 的运行时入口，表按需增长。 |
+| `std::bag_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `new`。 |
+| `std::bag_table::close(table: u64) -> Result<bool, String>` | `bag_table` 共享表原语 `close`。 |
+| `std::bag_table::len(table: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `len`。 |
+| `std::bag_table::used_bytes(table: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `used_bytes`。 |
+| `std::bag_table::clear(table: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `clear`。 |
+| `std::bag_table::set_access(table: u64, mode: String) -> Result<bool, String>` | `bag_table` 共享表原语 `set_access`。 |
+| `std::bag_table::register_name(table: u64, name: String) -> Result<bool, String>` | `bag_table` 共享表原语 `register_name`。 |
+| `std::bag_table::whereis(name: String) -> Result<Option<u64>, String>` | `bag_table` 共享表原语 `whereis`。 |
+| `std::bag_table::self_id() -> Result<u64, String>` | `bag_table` 共享表原语 `self_id`。 |
+| `std::bag_table::owner_id(table: u64) -> Result<u64, String>` | `bag_table` 共享表原语 `owner_id`。 |
+| `std::bag_table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `bag_table` 共享表原语 `set_heir`。 |
+| `std::bag_table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `bag_table` 共享表原语 `give_away`。 |
+| `std::bag_table::insert(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `bag_table` 共享表原语 `insert`。 |
+| `std::bag_table::lookup(table: u64, key: Binary) -> Result<Vec<Binary>, String>` | `bag_table` 共享表原语 `lookup`。 |
+| `std::bag_table::contains(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `bag_table` 共享表原语 `contains`。 |
+| `std::bag_table::count(table: u64, key: Binary) -> Result<u64, String>` | `bag_table` 共享表原语 `count`。 |
+| `std::bag_table::delete_key(table: u64, key: Binary) -> Result<u64, String>` | `bag_table` 共享表原语 `delete_key`。 |
+| `std::bag_table::delete_object(table: u64, key: Binary, value: Binary) -> Result<u64, String>` | `bag_table` 共享表原语 `delete_object`。 |
+| `std::duplicate_bag_table::new_unbounded() -> Result<u64, String>` | 无参数 new() 的运行时入口，表按需增长。 |
+| `std::duplicate_bag_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `new`。 |
+| `std::duplicate_bag_table::close(table: u64) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `close`。 |
+| `std::duplicate_bag_table::len(table: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `len`。 |
+| `std::duplicate_bag_table::used_bytes(table: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `used_bytes`。 |
+| `std::duplicate_bag_table::clear(table: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `clear`。 |
+| `std::duplicate_bag_table::set_access(table: u64, mode: String) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `set_access`。 |
+| `std::duplicate_bag_table::register_name(table: u64, name: String) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `register_name`。 |
+| `std::duplicate_bag_table::whereis(name: String) -> Result<Option<u64>, String>` | `duplicate_bag_table` 共享表原语 `whereis`。 |
+| `std::duplicate_bag_table::self_id() -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `self_id`。 |
+| `std::duplicate_bag_table::owner_id(table: u64) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `owner_id`。 |
+| `std::duplicate_bag_table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `set_heir`。 |
+| `std::duplicate_bag_table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `give_away`。 |
+| `std::duplicate_bag_table::insert(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `insert`。 |
+| `std::duplicate_bag_table::lookup(table: u64, key: Binary) -> Result<Vec<Binary>, String>` | `duplicate_bag_table` 共享表原语 `lookup`。 |
+| `std::duplicate_bag_table::contains(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `duplicate_bag_table` 共享表原语 `contains`。 |
+| `std::duplicate_bag_table::count(table: u64, key: Binary) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `count`。 |
+| `std::duplicate_bag_table::delete_key(table: u64, key: Binary) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `delete_key`。 |
+| `std::duplicate_bag_table::delete_object(table: u64, key: Binary, value: Binary) -> Result<u64, String>` | `duplicate_bag_table` 共享表原语 `delete_object`。 |
+| `std::zset_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `zset_table` 共享表原语 `new`。 |
+| `std::zset_table::close(table: u64) -> Result<bool, String>` | `zset_table` 共享表原语 `close`。 |
+| `std::zset_table::len(table: u64) -> Result<u64, String>` | `zset_table` 共享表原语 `len`。 |
+| `std::zset_table::used_bytes(table: u64) -> Result<u64, String>` | `zset_table` 共享表原语 `used_bytes`。 |
+| `std::zset_table::clear(table: u64) -> Result<u64, String>` | `zset_table` 共享表原语 `clear`。 |
+| `std::zset_table::set_access(table: u64, mode: String) -> Result<bool, String>` | `zset_table` 共享表原语 `set_access`。 |
+| `std::zset_table::register_name(table: u64, name: String) -> Result<bool, String>` | `zset_table` 共享表原语 `register_name`。 |
+| `std::zset_table::whereis(name: String) -> Result<Option<u64>, String>` | `zset_table` 共享表原语 `whereis`。 |
+| `std::zset_table::self_id() -> Result<u64, String>` | `zset_table` 共享表原语 `self_id`。 |
+| `std::zset_table::owner_id(table: u64) -> Result<u64, String>` | `zset_table` 共享表原语 `owner_id`。 |
+| `std::zset_table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `zset_table` 共享表原语 `set_heir`。 |
+| `std::zset_table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `zset_table` 共享表原语 `give_away`。 |
+| `std::zset_table::zadd(table: u64, member: Binary, score: f64) -> Result<bool, String>` | `zset_table` 共享表原语 `zadd`。 |
+| `std::zset_table::zincrby(table: u64, member: Binary, delta: f64) -> Result<f64, String>` | `zset_table` 共享表原语 `zincrby`。 |
+| `std::zset_table::zscore(table: u64, member: Binary) -> Result<Option<f64>, String>` | `zset_table` 共享表原语 `zscore`。 |
+| `std::zset_table::zrem(table: u64, member: Binary) -> Result<bool, String>` | `zset_table` 共享表原语 `zrem`。 |
+| `std::zset_table::zrank(table: u64, member: Binary) -> Result<Option<u64>, String>` | `zset_table` 共享表原语 `zrank`。 |
+| `std::zset_table::zrevrank(table: u64, member: Binary) -> Result<Option<u64>, String>` | `zset_table` 共享表原语 `zrevrank`。 |
+| `std::zset_table::zrange(table: u64, start: u64, stop: u64) -> Result<Vec<{Binary, f64}>, String>` | `zset_table` 共享表原语 `zrange`。 |
+| `std::zset_table::zrevrange(table: u64, start: u64, stop: u64) -> Result<Vec<{Binary, f64}>, String>` | `zset_table` 共享表原语 `zrevrange`。 |
+| `std::zset_table::zrange_by_score(table: u64, min_score: f64, max_score: f64, limit: u64) -> Result<Vec<{Binary, f64}>, String>` | `zset_table` 共享表原语 `zrange_by_score`。 |
+| `std::cache_table::new(max_entries: u64, max_bytes: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `new`。 |
+| `std::cache_table::close(table: u64) -> Result<bool, String>` | `cache_table` 共享表原语 `close`。 |
+| `std::cache_table::len(table: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `len`。 |
+| `std::cache_table::used_bytes(table: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `used_bytes`。 |
+| `std::cache_table::clear(table: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `clear`。 |
+| `std::cache_table::set_access(table: u64, mode: String) -> Result<bool, String>` | `cache_table` 共享表原语 `set_access`。 |
+| `std::cache_table::register_name(table: u64, name: String) -> Result<bool, String>` | `cache_table` 共享表原语 `register_name`。 |
+| `std::cache_table::whereis(name: String) -> Result<Option<u64>, String>` | `cache_table` 共享表原语 `whereis`。 |
+| `std::cache_table::self_id() -> Result<u64, String>` | `cache_table` 共享表原语 `self_id`。 |
+| `std::cache_table::owner_id(table: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `owner_id`。 |
+| `std::cache_table::set_heir(table: u64, heir: u64) -> Result<bool, String>` | `cache_table` 共享表原语 `set_heir`。 |
+| `std::cache_table::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | `cache_table` 共享表原语 `give_away`。 |
+| `std::cache_table::put(table: u64, key: Binary, value: Binary) -> Result<bool, String>` | `cache_table` 共享表原语 `put`。 |
+| `std::cache_table::put_ex(table: u64, key: Binary, value: Binary, ttl_ms: u64) -> Result<bool, String>` | `cache_table` 共享表原语 `put_ex`。 |
+| `std::cache_table::get(table: u64, key: Binary) -> Result<Option<Binary>, String>` | `cache_table` 共享表原语 `get`。 |
+| `std::cache_table::ttl(table: u64, key: Binary) -> Result<Option<u64>, String>` | `cache_table` 共享表原语 `ttl`。 |
+| `std::cache_table::persist(table: u64, key: Binary) -> Result<bool, String>` | `cache_table` 共享表原语 `persist`。 |
+| `std::cache_table::touch(table: u64, key: Binary) -> Result<bool, String>` | `cache_table` 共享表原语 `touch`。 |
+| `std::cache_table::remove(table: u64, key: Binary) -> Result<bool, String>` | `cache_table` 共享表原语 `remove`。 |
+| `std::cache_table::evict_expired(table: u64, budget: u64) -> Result<u64, String>` | `cache_table` 共享表原语 `evict_expired`。 |
+| `std::cache_table::stats(table: u64) -> Result<{u64, u64, u64, u64}, String>` | `cache_table` 共享表原语 `stats`。 |
+
+## 进程字典、时钟、批帧 TCP、观察器与代码服务扩展原语
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::process_dict::get(key: Binary) -> Result<Option<Binary>, String>` | 读取当前 Actor 进程字典中的指定键。 |
+| `std::process_dict::put(key: Binary, value: Binary) -> Result<Option<Binary>, String>` | 写入或替换进程字典键值并返回原值。 |
+| `std::process_dict::erase(key: Binary) -> Result<Option<Binary>, String>` | 删除进程字典中的指定键并返回原值。 |
+| `std::process_dict::entries() -> Result<Vec<{Binary, Binary}>, String>` | 返回当前 Actor 进程字典的键值快照列表。 |
+| `std::process_dict::erase_all() -> Result<Vec<{Binary, Binary}>, String>` | 清空当前 Actor 进程字典并返回清空前的全部条目。 |
+| `std::process_dict::size() -> Result<u64, String>` | 返回当前 Actor 进程字典的条目数。 |
+| `std::time::monotonic_ns() -> u64` | 返回当前运行域单调时钟纳秒数。 |
+| `std::net::tcp_read_frames(socket: u64, max_bytes: u64, max_messages: u64) -> Result<Option<Vec<Binary>>, String>` | 从 TCP 套接字批量读取 4 字节定长帧。 |
+| `std::net::tcp_read_frames_timeout(socket: u64, max_bytes: u64, max_messages: u64, timeout_ms: u64) -> Result<Option<Vec<Binary>>, String>` | 带超时的 TCP 批量定长帧读取。 |
+| `std::net::tcp_write_frames(socket: u64, messages: Vec<Binary>) -> Result<u64, String>` | 向 TCP 套接字批量写入 4 字节定长帧。 |
+| `std::net::tcp_write_frames_timeout(socket: u64, messages: Vec<Binary>, timeout_ms: u64) -> Result<u64, String>` | 带超时的 TCP 批量定长帧写入。 |
+| `std::observer::listen(port: u64) -> Result<String, String>` | 在本地端口启动运行域观察器监听并返回监听地址。 |
+| `std::observer::stop() -> Result<bool, String>` | 停止当前运行域的 Observer 并断开客户端。端口释放后返回 true，未监听时返回 false。 |
+| `std::code::add_patha(directory: String) -> Result<bool, String>` | 将目录添加到模块搜索路径头部。 |
+| `std::code::add_pathz(directory: String) -> Result<bool, String>` | 将目录添加到模块搜索路径尾部。 |
+| `std::code::del_path(directory: String) -> Result<bool, String>` | 从模块搜索路径中移除指定目录。 |
+| `std::code::get_path() -> Result<Vec<String>, String>` | 返回当前模块搜索路径列表。 |
+| `std::code::which(module: String) -> Result<String, String>` | 查找模块对应的源文件路径。 |
+| `std::code::is_loaded(module: String) -> Result<bool, String>` | 查询模块是否已加载到代码服务器。 |
+| `std::code::all_loaded() -> Result<Vec<String>, String>` | 返回代码服务器中全部已加载模块名。 |
+| `std::code::load_file(module: String) -> Result<String, String>` | 从路径加载或重载指定模块。 |
+| `std::code::ensure_loaded(module: String) -> Result<String, String>` | 确保指定模块已加载，未加载时自动加载。 |
+| `std::code::apply(module: atom, function: atom, arguments: Vec<Term>) -> Result<Term, String>` | 动态调用公开的同步函数。目标或其调用链需要调度器时返回 `Err`，同模块的其他同步函数仍可调用。已加载的目标可在当前 Actor 中执行，首次加载可能挂起。支持字面量列表实参 `[20, 22]`。 |
+| `std::code::function_exported(module: String, function: String, arity: u64) -> Result<bool, String>` | 查询已加载模块是否导出指定名称与参数个数的函数。 |
+| `std::code::exports(module: String) -> Result<Vec<String>, String>` | 返回已加载模块的导出函数列表（`name/arity`）。 |
+| `std::code::load_source(module: String, source: String) -> Result<String, String>` | 动态编译并热加载内存中的模块源码。 |
+| `std::code::soft_purge(module: String) -> Result<bool, String>` | 在无旧版本引用时清理模块上一代映像。 |
+| `std::code::eval(source: String) -> Result<String, String>` | 在沙箱中执行纯同步表达式并返回结果文本。 |
+
+### 进程组
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::pg::start(scope: atom) -> Result<bool, String>` | 启动命名作用域，可重复调用。 |
+| `std::pg::self_pid() -> Result<{String, u64, u64}, String>` | 返回当前 Actor 的 `{节点名, 节点实例号, Actor ID}`。 |
+| `std::pg::join(scope: atom, group: String, pid: Vec<u64>) -> Result<bool, String>` | 将给定的本地 Actor 加入组。重复加入会增加其成员记录次数。 |
+| `std::pg::leave(scope: atom, group: String, pid: Vec<u64>) -> Result<bool, String>` | 按传入的 Actor 列表撤销加入记录。最后一个成员退出后组消失。 |
+| `std::pg::members(scope: atom, group: String) -> Result<Vec<{String, u64, u64}>, String>` | 返回组中各成员的 `{节点名, 节点实例号, Actor ID}`，保留重复项。 |
+| `std::pg::local_members(scope: atom, group: String) -> Result<Vec<u64>, String>` | 列出本节点在该组中的 Actor ID。 |
+| `std::pg::local_groups(scope: atom) -> Result<Vec<String>, String>` | 列出该作用域内含本地成员的组名。 |
+| `std::pg::groups(scope: atom) -> Result<Vec<String>, String>` | 列出该作用域内所有非空组的名称。 |
+| `std::pg::monitor(scope: atom, group: String) -> Result<{u64, Vec<{String, u64, u64}>}, String>` | 订阅一个组的变更，返回 `{订阅句柄, 成员快照}`。 |
+| `std::pg::monitor_scope(scope: atom) -> Result<{u64, Vec<{String, Vec<{String, u64, u64}>}>}, String>` | 订阅整个作用域，返回订阅句柄及各组的成员快照。 |
+| `std::pg::poll(reference: u64) -> Result<Option<{String, String, {String, u64, u64}, u64}>, String>` | 读取下一条 `{变更类型, 组名, 成员身份, 次数}` 通知。没有变更时返回 `None`，订阅落后超过日志容量时返回 `Err`。 |
+| `std::pg::demonitor(reference: u64) -> Result<bool, String>` | 取消当前 Actor 持有的订阅。 |
+
+### Actor 状态、运行域共享值与日志目标
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::persistent_term::get(key: Binary) -> Result<Option<Binary>, String>` | 从运行域的共享存储读取二进制值。键不存在时返回 `None`。 |
+| `std::persistent_term::put(key: Binary, value: Binary) -> Result<bool, String>` | 插入或替换运行域内共享的键值。超过存储预算时返回 `Err`。 |
+| `std::persistent_term::erase(key: Binary) -> Result<bool, String>` | 删除共享键，返回是否删除了已有键。 |
+| `std::sys::get_status(actor: u64) -> Result<String, String>` | 读取指定 Actor 的运行状态文本。 |
+| `std::sys::count_children(parent: u64) -> Result<{u64, u64}, String>` | 返回 `{子项总数, 处于 ready 状态的子项数}`。 |
+| `std::sys::which_children(parent: u64) -> Result<Vec<{u64, u64, String}>, String>` | 列出子项的 `{规格 ID, 当前 Actor ID, 阶段}`。无当前 Actor 时其 ID 为 0。 |
+| `std::logger::add(id: String, minimum: u64, kind: u64, handle: u64) -> Result<bool, String>` | 注册日志处理器。`kind` 为 0、1、2 时依次写到标准输出、标准错误、文件，文件目标使用 `handle`。 |
+| `std::logger::remove(id: String) -> Result<bool, String>` | 按名称移除日志处理器，返回是否移除了已有处理器。 |
+| `std::logger::targets(level: u64) -> Result<Vec<{u64, u64}>, String>` | 按最低日志级别筛选目标，返回 `{设备类型, 句柄}` 列表。 |
+
+### 进程共享行表（`std::ets::*`，对齐 Erlang ETS 四表）
+
+| 签名 | 说明 |
+| --- | --- |
+| `std::ets::new(kind: String, schema: String, keypos: u64) -> Result<u64, String>` | 按类型（`set`/`ordered_set`/`bag`/`duplicate_bag`）、列模式和主键列下标创建无界 ETS 行表。 |
+| `std::ets::new_set(schema: String, keypos: u64) -> Result<u64, String>` | 创建无界 `EtsSet` 分片哈希行表。 |
+| `std::ets::new_ordered_set(schema: String, keypos: u64) -> Result<u64, String>` | 创建无界 `EtsOrderedSet` 分区有序行表。 |
+| `std::ets::new_bag(schema: String, keypos: u64) -> Result<u64, String>` | 创建无界 `EtsBag` 同键去重行表。 |
+| `std::ets::new_duplicate_bag(schema: String, keypos: u64) -> Result<u64, String>` | 创建无界 `EtsDuplicateBag` 允许重复行表。 |
+| `std::ets::new_tuple_key(kind: String, schema: String, key_cols: Vec<u64>) -> Result<u64, String>` | 创建支持复合元组主键的 ETS 行表。 |
+| `std::ets::close(table: u64) -> Result<bool, String>` | 创建者关闭表并回收资源。 |
+| `std::ets::len(table: u64) -> Result<u64, String>` | 返回表内当前记录条数。 |
+| `std::ets::used_bytes(table: u64) -> Result<u64, String>` | 返回表内估算占用字节数。 |
+| `std::ets::clear(table: u64) -> Result<u64, String>` | 清空表内所有记录并返回删除条数。 |
+| `std::ets::delete_all_objects(table: u64) -> Result<u64, String>` | 清空表内所有记录并返回删除条数（对齐 `ets:delete_all_objects/1`）。 |
+| `std::ets::set_access(table: u64, mode: String) -> Result<bool, String>` | 设置访问权限（`private`/`protected`/`public`）。 |
+| `std::ets::register_name(table: u64, name: String) -> Result<bool, String>` | 为表注册命名别名。 |
+| `std::ets::whereis(name: String) -> Result<Option<u64>, String>` | 按命名别名查找表句柄。 |
+| `std::ets::self_id() -> Result<u64, String>` | 返回当前 Actor 标识。 |
+| `std::ets::owner_id(table: u64) -> Result<u64, String>` | 返回表当前所有者 Actor 标识。 |
+| `std::ets::set_heir(table: u64, heir: u64) -> Result<bool, String>` | 设置表继承者 Actor。 |
+| `std::ets::give_away(table: u64, new_owner: u64) -> Result<bool, String>` | 转移表所有权给目标 Actor。 |
+| `std::ets::safe_fixtable(table: u64, fix: bool) -> Result<bool, String>` | 固定或解除固定表以支持安全迭代。 |
+| `std::ets::insert(table: u64, object: Term) -> Result<bool, String>` | 插入或替换完整 struct/tuple 行对象。 |
+| `std::ets::insert_new(table: u64, object: Term) -> Result<bool, String>` | 仅当主键不存在时插入完整行对象。 |
+| `std::ets::insert_many(table: u64, objects: Vec<Term>) -> Result<u64, String>` | 批量插入完整行对象并返回成功条数。 |
+| `std::ets::lookup(table: u64, key: Term) -> Result<Option<Term>, String>` | 按主键查询完整行对象（或行列表）。 |
+| `std::ets::lookup_versioned(table: u64, key: Term) -> Result<Option<Term>, String>` | 按主键查询版本号与完整行对象。 |
+| `std::ets::lookup_versioned_typed(table: u64, key: Term) -> Result<Option<{u64, Term}>, String>` | 按主键查询强类型 `{version, row}` 二元组，供 `ets::lookup_versioned_row/2` 包装为 `VersionedRow`。 |
+| `std::ets::lookup_element(table: u64, key: Term, col: u64) -> Result<Option<Term>, String>` | 按主键和 0-based 列下标单列读取（零整行拷贝）。 |
+| `std::ets::member(table: u64, key: Term) -> Result<bool, String>` | 零拷贝检查主键是否存在。 |
+| `std::ets::count(table: u64, key: Term) -> Result<u64, String>` | 返回指定主键下的记录条数。 |
+| `std::ets::update_element(table: u64, key: Term, col: u64, value: Term) -> Result<bool, String>` | 按主键和列下标原地更新非主键列（标量列走共享读锁无写锁原子更新）。 |
+| `std::ets::update_counter(table: u64, key: Term, col: u64, delta: i64) -> Result<i64, String>` | 原地原子加减整型计数列（共享读锁下无写锁 CAS）。 |
+| `std::ets::update_counter_capped(table: u64, key: Term, col: u64, delta: i64, threshold: i64, set_value: i64) -> Result<i64, String>` | 带阈值回绕/封顶的原地原子计数器更新。 |
+| `std::ets::update_counter_default(table: u64, key: Term, col: u64, delta: i64, default_row: Term) -> Result<i64, String>` | 键缺失时先插入默认行再执行原子计数更新。 |
+| `std::ets::compare_exchange(table: u64, version: u64, object: Term) -> Result<bool, String>` | 乐观版本匹配时替换完整行对象。 |
+| `std::ets::take(table: u64, key: Term) -> Result<Option<Term>, String>` | 原子读取并删除主键对应的记录。 |
+| `std::ets::delete(table: u64, key: Term) -> Result<bool, String>` | 按主键删除记录。 |
+| `std::ets::delete_object(table: u64, object: Term) -> Result<bool, String>` | 仅当整行完全匹配时删除记录。 |
+| `std::ets::first(table: u64) -> Result<Option<Term>, String>` | 返回首条记录（`ordered_set` 按键升序）。 |
+| `std::ets::last(table: u64) -> Result<Option<Term>, String>` | 返回末条记录（`ordered_set` 按键最大）。 |
+| `std::ets::next(table: u64, key: Term) -> Result<Option<Term>, String>` | 返回严格大于 `key` 的下一条记录。 |
+| `std::ets::prev(table: u64, key: Term) -> Result<Option<Term>, String>` | 返回严格小于 `key` 的上一条记录。 |
+| `std::ets::range(table: u64, from: Term, to: Term, limit: u64) -> Result<Vec<Term>, String>` | 返回 `[from, to]` 闭区间内最多 `limit` 条有序记录。 |
+| `std::ets::remove_range(table: u64, from: Term, to: Term) -> Result<u64, String>` | 删除 `[from, to]` 闭区间内所有记录并返回删除条数。 |
+| `std::ets::tab2list(table: u64) -> Result<Vec<Term>, String>` | 导出表内所有记录。 |
+| `std::ets::lookup_element_u64(table: u64, key: u64, col: u64) -> Result<Option<u64>, String>` | JIT 寄存器直通快速路径：按 `u64` 主键读取标量列，零 `Term` 装箱与堆分配。 |
+| `std::ets::update_counter_u64(table: u64, key: u64, col: u64, delta: i64) -> Result<i64, String>` | JIT 寄存器直通快速路径：按 `u64` 主键在共享读锁下无写锁原子增减计数列。 |
+| `std::ets::update_element_u64(table: u64, key: u64, col: u64, value: u64) -> Result<bool, String>` | JIT 寄存器直通快速路径：按 `u64` 主键在共享读锁下无写锁更新标量列。 |
+| `std::ets::member_u64(table: u64, key: u64) -> Result<bool, String>` | JIT 寄存器直通快速路径：零装箱检查 `u64` 主键是否存在。 |
+| `std::ets::delete_u64(table: u64, key: u64) -> Result<bool, String>` | JIT 寄存器直通快速路径：零装箱按 `u64` 主键删除记录。 |
+| `std::ets::select_filter(table: u64, filter: String, limit: u64) -> Result<Vec<Term>, String>` | 下推过滤表达式在分片读锁内就地匹配并返回最多 `limit` 条完整行。 |
+| `std::ets::select_filter_page(table: u64, filter: String, limit: u64, cursor: u64) -> Result<{Vec<Term>, Option<u64>}, String>` | 下推过滤分页扫描，返回当前页匹配行与无状态继续游标（`None` 表示扫描结束）。 |
+| `std::ets::select_count_filter(table: u64, filter: String) -> Result<u64, String>` | 下推过滤表达式在分片读锁内零拷贝计数。 |
+| `std::ets::select_delete_filter(table: u64, filter: String) -> Result<u64, String>` | 下推过滤表达式在分片内就地批量删除并返回删除条数。 |
+| `std::ets::insert_u64_4(table: u64, c0: u64, c1: u64, c2: u64, c3: u64) -> Result<bool, String>` | JIT 寄存器直通快速路径：零装箱插入 4 列标量行（内联零堆分配）。 |
