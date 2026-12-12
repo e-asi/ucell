@@ -251,12 +251,18 @@ impl ShardedTimerService {
         deadline: Instant,
         ticket: u64,
     ) -> Result<ShardedTimerId, TimerError> {
-        let shard_idx = worker_idx % self.shared.shards.len();
+        let count = self.shared.shards.len();
+        let shard_idx = if worker_idx < count {
+            worker_idx
+        } else {
+            worker_idx % count
+        };
         let shard = &self.shared.shards[shard_idx];
         let (result, wake) = match self.shared.acquire_slot(shard_idx) {
             Ok(mut state) => {
                 let handle = state.wheel.insert(deadline, TimerEntry::Ticket(ticket));
-                shard.insert_seq.fetch_add(1, Ordering::Release);
+                let seq = shard.insert_seq.load(Ordering::Relaxed);
+                shard.insert_seq.store(seq.wrapping_add(1), Ordering::Release);
                 let wake = match state.sleep {
                     WorkerSleep::Awake => false,
                     WorkerSleep::ParkedInfinite => {
@@ -292,19 +298,27 @@ impl ShardedTimerService {
         delay: Duration,
         task: impl FnOnce() + Send + 'static,
     ) -> Result<ShardedTimerId, TimerError> {
-        let deadline = Instant::now()
+        let now = Instant::now();
+        let deadline = now
             .checked_add(delay)
             .ok_or(TimerError::DeadlineOverflow)?;
-        let shard_idx = worker_idx % self.shared.shards.len();
+        let count = self.shared.shards.len();
+        let shard_idx = if worker_idx < count {
+            worker_idx
+        } else {
+            worker_idx % count
+        };
         let shard = &self.shared.shards[shard_idx];
         let mut task: Option<Action> = Some(Box::new(task));
         let (result, wake) = match self.shared.acquire_slot(shard_idx) {
             Ok(mut state) => {
-                let handle = state.wheel.insert(
+                let handle = state.wheel.insert_with_now(
+                    now,
                     deadline,
                     TimerEntry::Action(task.take().expect("task owned by admission")),
                 );
-                shard.insert_seq.fetch_add(1, Ordering::Release);
+                let seq = shard.insert_seq.load(Ordering::Relaxed);
+                shard.insert_seq.store(seq.wrapping_add(1), Ordering::Release);
                 let wake = match state.sleep {
                     WorkerSleep::Awake => false,
                     WorkerSleep::ParkedInfinite => {
@@ -330,7 +344,9 @@ impl ShardedTimerService {
         if wake {
             shard.wake.notify();
         }
-        discard_untrusted(task);
+        if let Some(rejected) = task {
+            discard_untrusted(rejected);
+        }
         result
     }
 

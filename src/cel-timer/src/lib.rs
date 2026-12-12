@@ -22,8 +22,15 @@ fn discard_untrusted<T>(value:T){
  }
 }
 
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum WorkerSleep{
+ Awake,
+ ParkedInfinite,
+ ParkedUntil(Instant),
+}
 struct State{
  wheel:HierarchicalWheel<Action>,
+ sleep:WorkerSleep,
  stopping:bool,
 }
 struct Shared{
@@ -37,7 +44,7 @@ pub enum TimerError{Full,Shutdown,DeadlineOverflow,IdExhausted,InvalidPinReason}
 impl TimerService{
  pub fn start(capacity:usize)->Self{
   let shared=Arc::new(Shared{
-   state:Mutex::new(State{wheel:HierarchicalWheel::new(),stopping:false}),
+   state:Mutex::new(State{wheel:HierarchicalWheel::new(),sleep:WorkerSleep::Awake,stopping:false}),
    wake:DeadlineParker::default(),capacity,stopping:AtomicBool::new(false),
   });
   let context=Arc::clone(&shared);
@@ -45,23 +52,29 @@ impl TimerService{
   Self{shared,worker:Some(worker)}
  }
  pub fn schedule(&self,delay:Duration,task:impl FnOnce()+Send+'static)->Result<TimerId,TimerError>{
-  let deadline=Instant::now().checked_add(delay).ok_or(TimerError::DeadlineOverflow)?;
+  let now=Instant::now();
+  let deadline=now.checked_add(delay).ok_or(TimerError::DeadlineOverflow)?;
   // Rejected native callback captures can reenter TimerService on Drop.
   // Keep ownership outside the mutex until admission succeeds and
   // destroy rejected tasks only AFTER the state lock is released.
   let mut task:Option<Action>=Some(Box::new(task));
-  let result={
+  let (result,wake)={
    let mut state=lock(&self.shared.state);
-   if state.stopping{Err(TimerError::Shutdown)}
-   else if state.wheel.len()>=self.shared.capacity{Err(TimerError::Full)}
+   if state.stopping{(Err(TimerError::Shutdown),false)}
+   else if state.wheel.len()>=self.shared.capacity{(Err(TimerError::Full),false)}
    else{
-    let earlier=state.wheel.next_due().is_none_or(|first|deadline<first);
-    let handle=state.wheel.insert(deadline,task.take().expect("task owned by admission"));
-    if earlier { self.shared.wake.notify(); }
-    Ok(TimerId(handle.raw()))
+    let handle=state.wheel.insert_with_now(now,deadline,task.take().expect("task owned by admission"));
+    let wake=match state.sleep{
+     WorkerSleep::Awake=>false,
+     WorkerSleep::ParkedInfinite=>{state.sleep=WorkerSleep::Awake;true}
+     WorkerSleep::ParkedUntil(armed) if deadline<armed=>{state.sleep=WorkerSleep::Awake;true}
+     WorkerSleep::ParkedUntil(_)=>false,
+    };
+    (Ok(TimerId(handle.raw())),wake)
    }
   };
-  discard_untrusted(task);
+  if wake { self.shared.wake.notify(); }
+  if let Some(rejected)=task{discard_untrusted(rejected);}
   result
  }
  /// Returns false if already fired or cancelled. The single Timer worker
@@ -118,6 +131,7 @@ impl TimerService{
   let pending={
    let mut state=lock(&self.shared.state);
    state.stopping=true;
+   state.sleep=WorkerSleep::Awake;
    self.shared.stopping.store(true,Ordering::Release);
    self.shared.wake.notify();
    // Take all callback captures out of the lock. They may own native
@@ -148,12 +162,17 @@ fn worker_loop(shared:Arc<Shared>){
   fired.clear();
   {
    let mut state=lock(&shared.state);
+   state.sleep=WorkerSleep::Awake;
    if state.stopping { return; }
    let next=state.wheel.next_due();
    let now=Instant::now();
    if next.is_some_and(|at|at<=now) {
     state.wheel.expire_due(now,BATCH_LIMIT,&mut fired);
    } else {
+    state.sleep=match next{
+     Some(at)=>WorkerSleep::ParkedUntil(at),
+     None=>WorkerSleep::ParkedInfinite,
+    };
     drop(state);
     shared.wake.wait_until(next);
     continue;

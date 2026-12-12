@@ -60,10 +60,12 @@ impl<T> NodeSlab<T> {
         self.chunks.len() * NODES_PER_CHUNK
     }
 
+    #[inline(always)]
     fn get(&self, index: usize) -> Option<&Node<T>> {
         self.chunks.get(index / NODES_PER_CHUNK)?.get(index % NODES_PER_CHUNK)
     }
 
+    #[inline(always)]
     fn push(&mut self, node: Node<T>) {
         if self.len.is_multiple_of(NODES_PER_CHUNK) {
             self.chunks.push(Vec::with_capacity(NODES_PER_CHUNK));
@@ -76,12 +78,14 @@ impl<T> NodeSlab<T> {
 impl<T> Index<usize> for NodeSlab<T> {
     type Output = Node<T>;
 
+    #[inline(always)]
     fn index(&self, index: usize) -> &Self::Output {
         &self.chunks[index / NODES_PER_CHUNK][index % NODES_PER_CHUNK]
     }
 }
 
 impl<T> IndexMut<usize> for NodeSlab<T> {
+    #[inline(always)]
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         &mut self.chunks[index / NODES_PER_CHUNK][index % NODES_PER_CHUNK]
     }
@@ -157,10 +161,12 @@ impl<T> HierarchicalWheel<T> {
         self.nodes.capacity()
     }
 
-    #[inline]
+    #[inline(always)]
     fn tick_of(origin: Instant, at: Instant) -> u64 {
-        let ms = at.saturating_duration_since(origin).as_millis();
-        u64::try_from(ms).unwrap_or(u64::MAX)
+        let d = at.saturating_duration_since(origin);
+        d.as_secs()
+            .saturating_mul(1000)
+            .saturating_add(u64::from(d.subsec_millis()))
     }
 
     #[inline]
@@ -410,37 +416,52 @@ impl<T> HierarchicalWheel<T> {
         }
     }
 
+    #[inline]
     pub fn insert(&mut self, at: Instant, payload: T) -> TimerHandle {
         let origin = *self.origin.get_or_insert_with(|| Instant::now().min(at));
+        self.insert_with_origin(origin, at, payload)
+    }
+
+    #[inline]
+    pub fn insert_with_now(&mut self, now: Instant, at: Instant, payload: T) -> TimerHandle {
+        let origin = *self.origin.get_or_insert_with(|| now.min(at));
+        self.insert_with_origin(origin, at, payload)
+    }
+
+    #[inline]
+    fn insert_with_origin(&mut self, origin: Instant, at: Instant, payload: T) -> TimerHandle {
         let tick = Self::tick_of(origin, at);
         self.order = self.order.checked_add(1).expect("timer order exhausted");
         let order = self.order;
+        let bucket = Self::bucket_for(self.current_tick, tick);
+        let tail = self.bucket_tail(bucket);
         let (id, generation) = if self.free == NONE {
             let id = u32::try_from(self.nodes.len()).expect("timer slab index overflow");
             assert_ne!(id, NONE, "timer slab exhausted");
-            (id, self.first_generation)
+            let generation = self.first_generation;
+            self.nodes.push(Node {
+                at,
+                order,
+                generation,
+                prev: tail,
+                next: NONE,
+                bucket,
+                payload: Some(payload),
+            });
+            (id, generation)
         } else {
             let id = self.free;
-            let node = &self.nodes[id as usize];
+            let node = &mut self.nodes[id as usize];
             self.free = node.next;
-            (id, node.generation)
+            let generation = node.generation;
+            node.at = at;
+            node.order = order;
+            node.prev = tail;
+            node.next = NONE;
+            node.bucket = bucket;
+            node.payload = Some(payload);
+            (id, generation)
         };
-        let bucket = Self::bucket_for(self.current_tick, tick);
-        let tail = self.bucket_tail(bucket);
-        let node = Node {
-            at,
-            order,
-            generation,
-            prev: tail,
-            next: NONE,
-            bucket,
-            payload: Some(payload),
-        };
-        if id as usize == self.nodes.len() {
-            self.nodes.push(node);
-        } else {
-            self.nodes[id as usize] = node;
-        }
         self.append_to_bucket(id, bucket, tail, (at, order));
         let earliest = self.earliest.get_mut();
         if self.len == 0 || (*earliest != NONE && at < self.nodes[*earliest as usize].at) {
