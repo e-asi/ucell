@@ -5,9 +5,10 @@
 //! remain unaffected.
 //!
 //! Concurrency & safety invariants (P0-03 / P0-04 / P0-05 / P1-14 / P1-15 / P2-05 / P2-06):
-//! - Strict atomic CAS capacity reservation (`try_reserve_entry` / `try_reserve_bytes`)
+//! - Strict chunked atomic quota reservation (`ChunkedQuota` + per-shard `ShardLease`)
 //!   guarantees concurrent writers across shards never exceed `max_entries` or `max_bytes`.
-//! - A dense indexed map provides constant-time sampling and swap removal with a single owned key.
+//! - A dense indexed map provides constant-time sampling and swap removal with a single owned key
+//!   and single-hash `RawEntryApiV1` lookup/mutation.
 //! - `clear()` drains each shard independently, subtracts only that shard's removed entries/bytes,
 //!   and drops drained entries outside the shard lock (no global `store(0)` race or underflow).
 //! - Cross-shard eviction re-checks the target key after re-acquiring the shard lock.
@@ -17,13 +18,20 @@
 use crate::fast_hash::FastBuildHasher;
 use crate::small_bytes::SmallBytes;
 use crate::snapshots::Error;
+use crate::{
+    ChunkedQuota, ShardLease, ShardLive, BYTE_LEASE_CHUNK, ROW_LEASE_CHUNK,
+};
+use indexmap::map::raw_entry_v1::RawEntryMut;
+use indexmap::map::RawEntryApiV1;
 use indexmap::IndexMap;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 const SAMPLE_K: usize = 5;
+const MAX_POOLED_SHARDS: usize = 32;
+const MAX_POOL_ENTRIES: usize = 4;
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
@@ -48,15 +56,19 @@ struct CacheShard {
     payload_bytes: usize,
     expire_cursor: usize,
     rng_state: u64,
+    row_lease: ShardLease,
+    byte_lease: ShardLease,
 }
 
 impl CacheShard {
-    fn new(seed: u64) -> Self {
+    fn new(hasher: FastBuildHasher, seed: u64) -> Self {
         Self {
-            entries: IndexMap::with_hasher(FastBuildHasher::new()),
+            entries: IndexMap::with_hasher(hasher),
             payload_bytes: 0,
             expire_cursor: 0,
             rng_state: seed | 1,
+            row_lease: ShardLease::default(),
+            byte_lease: ShardLease::default(),
         }
     }
 
@@ -68,18 +80,6 @@ impl CacheShard {
         x ^= x << 17;
         self.rng_state = x;
         x as usize
-    }
-
-    fn insert_fresh(&mut self, key: &[u8], value: SmallBytes, expires_at_ms: u64, now: u64) {
-        self.payload_bytes += key.len() + value.len();
-        self.entries.insert(
-            SmallBytes::from_slice(key),
-            CacheEntry {
-                value,
-                expires_at_ms,
-                last_access_ms: AtomicU64::new(now),
-            },
-        );
     }
 
     fn remove_index(&mut self, index: usize) -> (usize, CacheEntry) {
@@ -95,9 +95,20 @@ impl CacheShard {
         (bytes, entry)
     }
 
-    fn remove_key_entry(&mut self, key: &[u8]) -> Option<(usize, SmallBytes)> {
-        let index = self.entries.get_index_of(key)?;
-        let (bytes, entry) = self.remove_index(index);
+    fn remove_key_hashed(&mut self, hash: u64, key: &[u8]) -> Option<(usize, SmallBytes)> {
+        let RawEntryMut::Occupied(occ) = self
+            .entries
+            .raw_entry_mut_v1()
+            .from_key_hashed_nocheck(hash, key)
+        else {
+            return None;
+        };
+        let (k, entry) = occ.swap_remove_entry();
+        let bytes = k.len() + entry.value.len();
+        self.payload_bytes -= bytes;
+        if self.entries.capacity() >= 8192 && self.entries.len() <= 256 {
+            self.entries.shrink_to_fit();
+        }
         Some((bytes, entry.value))
     }
 
@@ -144,8 +155,19 @@ pub struct CacheStats {
 
 struct ShardSlot {
     lock: RwLock<CacheShard>,
+    live: ShardLive,
     hits: AtomicU64,
     misses: AtomicU64,
+}
+
+struct PooledCacheShards {
+    shards: Box<[CachePadded<ShardSlot>]>,
+    hasher: FastBuildHasher,
+}
+
+fn cache_shard_pool() -> &'static Mutex<Vec<PooledCacheShards>> {
+    static POOL: OnceLock<Mutex<Vec<PooledCacheShards>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 pub struct CacheTable {
@@ -155,22 +177,84 @@ pub struct CacheTable {
     epoch: Instant,
     max_entries: usize,
     max_bytes: usize,
-    used_bytes: CachePadded<AtomicUsize>,
-    entry_count: CachePadded<AtomicUsize>,
+    row_quota: ChunkedQuota,
+    byte_quota: ChunkedQuota,
     evictions: CachePadded<AtomicU64>,
     expirations: CachePadded<AtomicU64>,
-    sweep_cursor: CachePadded<AtomicUsize>,
+    sweep_cursor: CachePadded<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for CacheTable {
+    fn drop(&mut self) {
+        let count = self.shards.len();
+        if count == 0 || count > MAX_POOLED_SHARDS {
+            return;
+        }
+        let Ok(mut pool) = cache_shard_pool().try_lock() else {
+            return;
+        };
+        if pool.len() >= MAX_POOL_ENTRIES {
+            return;
+        }
+        for (i, slot) in self.shards.iter_mut().enumerate() {
+            let shard = slot.0.lock.get_mut().unwrap_or_else(|e| e.into_inner());
+            if shard.entries.capacity() >= 8192 {
+                let h = *shard.entries.hasher();
+                shard.entries = IndexMap::with_hasher(h);
+            } else {
+                shard.entries.clear();
+            }
+            shard.payload_bytes = 0;
+            shard.expire_cursor = 0;
+            shard.rng_state = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul((i as u64) + 1) | 1;
+            shard.row_lease = ShardLease::default();
+            shard.byte_lease = ShardLease::default();
+            *slot.0.live.rows.get_mut() = 0;
+            *slot.0.live.bytes.get_mut() = 0;
+            *slot.0.hits.get_mut() = 0;
+            *slot.0.misses.get_mut() = 0;
+        }
+        let empty: Box<[CachePadded<ShardSlot>]> = Box::new([]);
+        let shards = std::mem::replace(&mut self.shards, empty);
+        pool.push(PooledCacheShards {
+            shards,
+            hasher: self.hasher,
+        });
+    }
 }
 
 impl CacheTable {
     pub fn new(shards: usize, max_entries: usize, max_bytes: usize) -> Self {
         let shard_count = shards.max(1).next_power_of_two();
+        let max_entries = max_entries.max(1);
+        let max_bytes = max_bytes.max(1);
+        if shard_count <= MAX_POOLED_SHARDS {
+            if let Ok(mut pool) = cache_shard_pool().try_lock() {
+                if let Some(pos) = pool.iter().position(|p| p.shards.len() == shard_count) {
+                    let pooled = pool.swap_remove(pos);
+                    return Self {
+                        shards: pooled.shards,
+                        shard_mask: shard_count - 1,
+                        hasher: pooled.hasher,
+                        epoch: Instant::now(),
+                        max_entries,
+                        max_bytes,
+                        row_quota: ChunkedQuota::new(max_entries, shard_count, ROW_LEASE_CHUNK),
+                        byte_quota: ChunkedQuota::new(max_bytes, shard_count, BYTE_LEASE_CHUNK),
+                        evictions: CachePadded(AtomicU64::new(0)),
+                        expirations: CachePadded(AtomicU64::new(0)),
+                        sweep_cursor: CachePadded(std::sync::atomic::AtomicUsize::new(0)),
+                    };
+                }
+            }
+        }
         let hasher = FastBuildHasher::new();
         let shard_vec: Vec<_> = (0..shard_count)
             .map(|i| {
                 let seed = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul((i as u64) + 1);
                 CachePadded(ShardSlot {
-                    lock: RwLock::new(CacheShard::new(seed)),
+                    lock: RwLock::new(CacheShard::new(hasher, seed)),
+                    live: ShardLive::new(),
                     hits: AtomicU64::new(0),
                     misses: AtomicU64::new(0),
                 })
@@ -181,13 +265,13 @@ impl CacheTable {
             shard_mask: shard_count - 1,
             hasher,
             epoch: Instant::now(),
-            max_entries: max_entries.max(1),
-            max_bytes: max_bytes.max(1),
-            used_bytes: CachePadded(AtomicUsize::new(0)),
-            entry_count: CachePadded(AtomicUsize::new(0)),
+            max_entries,
+            max_bytes,
+            row_quota: ChunkedQuota::new(max_entries, shard_count, ROW_LEASE_CHUNK),
+            byte_quota: ChunkedQuota::new(max_bytes, shard_count, BYTE_LEASE_CHUNK),
             evictions: CachePadded(AtomicU64::new(0)),
             expirations: CachePadded(AtomicU64::new(0)),
-            sweep_cursor: CachePadded(AtomicUsize::new(0)),
+            sweep_cursor: CachePadded(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -196,67 +280,32 @@ impl CacheTable {
         (self.epoch.elapsed().as_millis() as u64).saturating_add(1)
     }
 
+    #[inline(always)]
+    fn hash_and_shard(&self, key: &[u8]) -> (u64, usize) {
+        let hash = self.hasher.hash_one(key);
+        let idx = self.hasher.shard_from_hash(hash, self.shards.len());
+        (hash, idx)
+    }
+
+    #[cfg(test)]
     #[inline]
     fn shard_index(&self, key: &[u8]) -> usize {
-        let mut h = self.hasher.build_hasher();
-        h.write(key);
-        (h.finish() as usize) & self.shard_mask
+        self.hash_and_shard(key).1
     }
 
-    /// Atomic CAS reservation for `extra_bytes` without exceeding `max_bytes`.
-    #[inline]
-    fn try_reserve_bytes(&self, extra_bytes: usize) -> bool {
-        if extra_bytes == 0 {
-            return true;
-        }
-        let mut cur = self.used_bytes.0.load(Ordering::Acquire);
-        loop {
-            let Some(next) = cur.checked_add(extra_bytes) else {
-                return false;
-            };
-            if next > self.max_bytes {
-                return false;
-            }
-            match self.used_bytes.0.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    /// Atomic CAS reservation for 1 entry + `entry_bytes` without exceeding limits.
-    #[inline]
-    fn try_reserve_entry(&self, entry_bytes: usize) -> bool {
-        let mut cur_cnt = self.entry_count.0.load(Ordering::Acquire);
-        loop {
-            if cur_cnt >= self.max_entries {
-                return false;
-            }
-            match self.entry_count.0.compare_exchange_weak(
-                cur_cnt,
-                cur_cnt + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur_cnt = actual,
-            }
-        }
-        if self.try_reserve_bytes(entry_bytes) {
-            true
-        } else {
-            self.entry_count.0.fetch_sub(1, Ordering::Release);
-            false
+    fn reclaim_leases(&self) {
+        for slot in self.shards.iter() {
+            let mut guard = slot.0.lock.write().unwrap_or_else(|e| e.into_inner());
+            self.row_quota.flush(&mut guard.row_lease);
+            self.byte_quota.flush(&mut guard.byte_lease);
         }
     }
 
     pub fn len(&self) -> usize {
-        self.entry_count.0.load(Ordering::Acquire)
+        self.shards
+            .iter()
+            .map(|s| s.0.live.rows.load(Ordering::Acquire))
+            .sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -271,20 +320,17 @@ impl CacheTable {
         (
             self.shards
                 .iter_mut()
-                .map(|s| {
-                    s.0.lock
-                        .get_mut()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .entries
-                        .capacity()
-                })
+                .map(|s| s.0.lock.get_mut().unwrap_or_else(|e| e.into_inner()).entries.capacity())
                 .sum(),
             self.used_bytes(),
         )
     }
 
     pub fn used_bytes(&self) -> usize {
-        self.used_bytes.0.load(Ordering::Acquire)
+        self.shards
+            .iter()
+            .map(|s| s.0.live.bytes.load(Ordering::Acquire))
+            .sum()
     }
 
     /// A page examines a bounded number of slots even when every item has expired.
@@ -308,6 +354,7 @@ impl CacheTable {
         }
         Some((None,rows))
     }
+
     pub fn stats(&self) -> CacheStats {
         let mut hits = 0u64;
         let mut misses = 0u64;
@@ -330,25 +377,22 @@ impl CacheTable {
     }
 
     pub fn get_small(&self, key: &[u8]) -> Option<SmallBytes> {
-        let idx = self.shard_index(key);
+        let (hash, idx) = self.hash_and_shard(key);
+        let slot = &self.shards[idx].0;
         let expired = {
-            let guard = self.shards[idx]
-                .0
-                .lock
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let guard = slot.lock.read().unwrap_or_else(|e| e.into_inner());
             let now = self.now_ms();
-            match guard.entries.get(key) {
+            match guard.entries.raw_entry_v1().from_key_hashed_nocheck(hash, key) {
                 None => {
-                    self.shards[idx].0.misses.fetch_add(1, Ordering::Relaxed);
+                    slot.misses.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
-                Some(entry) => {
+                Some((_, entry)) => {
                     if !entry.is_expired(now) {
                         if entry.last_access_ms.load(Ordering::Relaxed) < now {
                             entry.last_access_ms.fetch_max(now, Ordering::Relaxed);
                         }
-                        self.shards[idx].0.hits.fetch_add(1, Ordering::Relaxed);
+                        slot.hits.fetch_add(1, Ordering::Relaxed);
                         return Some(entry.value.clone());
                     }
                     true
@@ -356,59 +400,37 @@ impl CacheTable {
             }
         };
         if expired {
-            let dropped = {
-                let mut guard = self.shards[idx]
-                    .0
-                    .lock
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                if guard
-                    .entries
-                    .get(key)
-                    .is_some_and(|e| e.is_expired(self.now_ms()))
-                {
-                    if let Some((freed, val)) = guard.remove_key_entry(key) {
-                        self.used_bytes.0.fetch_sub(freed, Ordering::Release);
-                        self.entry_count.0.fetch_sub(1, Ordering::Release);
-                        self.expirations.0.fetch_add(1, Ordering::Relaxed);
-                        Some(val)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            drop(dropped);
+            self.expire_key_if_still_expired(idx, hash, key);
         }
-        self.shards[idx].0.misses.fetch_add(1, Ordering::Relaxed);
+        slot.misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
     /// Zero-clone 8-byte u64 fast path for JIT fused `cache_table:get` + `unpack_u64`.
     pub fn get_u64(&self, key: &[u8], little: bool) -> Option<(usize, u64)> {
-        let idx = self.shard_index(key);
+        let (hash, idx) = self.hash_and_shard(key);
+        let slot = &self.shards[idx].0;
         let expired = {
-            let guard = self.shards[idx]
-                .0
-                .lock
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let guard = slot.lock.read().unwrap_or_else(|e| e.into_inner());
             let now = self.now_ms();
-            match guard.entries.get(key) {
+            match guard.entries.raw_entry_v1().from_key_hashed_nocheck(hash, key) {
                 None => {
-                    self.shards[idx].0.misses.fetch_add(1, Ordering::Relaxed);
+                    slot.misses.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
-                Some(entry) => {
+                Some((_, entry)) => {
                     if !entry.is_expired(now) {
                         if entry.last_access_ms.load(Ordering::Relaxed) < now {
                             entry.last_access_ms.fetch_max(now, Ordering::Relaxed);
                         }
-                        self.shards[idx].0.hits.fetch_add(1, Ordering::Relaxed);
+                        slot.hits.fetch_add(1, Ordering::Relaxed);
                         let bytes = entry.value.as_slice();
                         let val = if let Ok(arr) = <[u8; 8]>::try_from(bytes) {
-                            if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
+                            if little {
+                                u64::from_le_bytes(arr)
+                            } else {
+                                u64::from_be_bytes(arr)
+                            }
                         } else {
                             0
                         };
@@ -419,95 +441,150 @@ impl CacheTable {
             }
         };
         if expired {
-            let dropped = {
-                let mut guard = self.shards[idx]
-                    .0
-                    .lock
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                if guard
-                    .entries
-                    .get(key)
-                    .is_some_and(|e| e.is_expired(self.now_ms()))
-                {
-                    if let Some((freed, val)) = guard.remove_key_entry(key) {
-                        self.used_bytes.0.fetch_sub(freed, Ordering::Release);
-                        self.entry_count.0.fetch_sub(1, Ordering::Release);
-                        self.expirations.0.fetch_add(1, Ordering::Relaxed);
-                        Some(val)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            drop(dropped);
+            self.expire_key_if_still_expired(idx, hash, key);
         }
-        self.shards[idx].0.misses.fetch_add(1, Ordering::Relaxed);
+        slot.misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
+    #[cold]
+    fn expire_key_if_still_expired(&self, idx: usize, hash: u64, key: &[u8]) {
+        let slot = &self.shards[idx].0;
+        let dropped = {
+            let mut guard = slot.lock.write().unwrap_or_else(|e| e.into_inner());
+            let now = self.now_ms();
+            let still_expired = guard
+                .entries
+                .raw_entry_v1()
+                .from_key_hashed_nocheck(hash, key)
+                .is_some_and(|(_, e)| e.is_expired(now));
+            if still_expired {
+                if let Some((freed, val)) = guard.remove_key_hashed(hash, key) {
+                    self.byte_quota.release(&mut guard.byte_lease, freed);
+                    self.row_quota.release(&mut guard.row_lease, 1);
+                    slot.live.rows.store(guard.entries.len(), Ordering::Release);
+                    slot.live.bytes.store(guard.payload_bytes, Ordering::Release);
+                    self.expirations.0.fetch_add(1, Ordering::Relaxed);
+                    Some(val)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        drop(dropped);
+    }
+
     /// Insert or update an entry with optional millisecond TTL (`0` = no expiration).
-    /// Strictly enforces `max_entries` and `max_bytes` via atomic CAS reservation
+    /// Strictly enforces `max_entries` and `max_bytes` via chunked atomic quota reservation
     /// and O(1) sampled LRU eviction across shards, dropping evicted values off-lock.
     pub fn put_ex(&self, key: &[u8], value: &[u8], ttl_ms: u64) -> Result<bool, Error> {
         let entry_bytes = key.len().saturating_add(value.len());
         if entry_bytes > self.max_bytes {
             return Err(Error::ByteLimit);
         }
-        let idx = self.shard_index(key);
-        let value = SmallBytes::from_slice(value);
+        let (hash, idx) = self.hash_and_shard(key);
+        let slot = &self.shards[idx].0;
         let mut remaining = 256usize;
         let mut dropped = Vec::new();
-        for _ in 0..4 {
-            let mut guard = self.shards[idx]
-                .0
-                .lock
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+        let mut reclaimed = false;
+        for attempt in 0..5 {
+            let greedy = attempt == 0 && !reclaimed;
+            let mut guard = slot.lock.write().unwrap_or_else(|e| e.into_inner());
             let now = self.now_ms();
             let expires = if ttl_ms == 0 {
                 0
             } else {
                 now.saturating_add(ttl_ms)
             };
+            let mut need_reclaim = false;
             let (fresh, needed) = loop {
-                let position = guard.entries.get_index_of(key);
-                let (fresh, needed) = match position {
-                    Some(index) => {
-                        let entry = guard.entries.get_index_mut(index).unwrap().1;
+                let CacheShard {
+                    entries,
+                    payload_bytes,
+                    row_lease,
+                    byte_lease,
+                    ..
+                } = &mut *guard;
+                let (position, fresh, needed) = match entries
+                    .raw_entry_mut_v1()
+                    .from_key_hashed_nocheck(hash, key)
+                {
+                    RawEntryMut::Occupied(mut occ) => {
+                        let pos = occ.index();
+                        let entry = occ.get_mut();
                         let old_len = entry.value.len();
-                        let extra = value.len().saturating_sub(old_len);
-                        if self.try_reserve_bytes(extra) {
-                            let old = std::mem::replace(&mut entry.value, value);
+                        let new_len = value.len();
+                        let extra = new_len.saturating_sub(old_len);
+                        if self.byte_quota.try_take(byte_lease, extra, greedy).is_ok() {
+                            let old = if old_len == new_len
+                                && entry.value.try_overwrite_in_place(value)
+                            {
+                                None
+                            } else {
+                                Some(std::mem::replace(
+                                    &mut entry.value,
+                                    SmallBytes::from_slice(value),
+                                ))
+                            };
                             entry.expires_at_ms = expires;
                             entry.last_access_ms.store(now, Ordering::Relaxed);
-                            let freed = old_len.saturating_sub(entry_bytes - key.len());
-                            guard.payload_bytes =
-                                guard.payload_bytes - old_len + (entry_bytes - key.len());
+                            let freed = old_len.saturating_sub(new_len);
+                            *payload_bytes = *payload_bytes - old_len + new_len;
                             if freed > 0 {
-                                self.used_bytes.0.fetch_sub(freed, Ordering::Release);
+                                self.byte_quota.release(byte_lease, freed);
                             }
+                            slot.live.bytes.store(*payload_bytes, Ordering::Release);
                             drop(guard);
                             drop(old);
                             return Ok(true);
                         }
-                        (false, extra)
+                        (Some(pos), false, extra)
                     }
-                    None => {
-                        if self.try_reserve_entry(entry_bytes) {
-                            guard.insert_fresh(key, value, expires, now);
+                    RawEntryMut::Vacant(vac) => {
+                        let admitted = if self.row_quota.try_take(row_lease, 1, greedy).is_ok() {
+                            if self.byte_quota.try_take(byte_lease, entry_bytes, greedy).is_ok() {
+                                true
+                            } else {
+                                self.row_quota.release(row_lease, 1);
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if admitted {
+                            vac.insert_hashed_nocheck(
+                                hash,
+                                SmallBytes::from_slice(key),
+                                CacheEntry {
+                                    value: SmallBytes::from_slice(value),
+                                    expires_at_ms: expires,
+                                    last_access_ms: AtomicU64::new(now),
+                                },
+                            );
+                            *payload_bytes += entry_bytes;
+                            slot.live.rows.store(entries.len(), Ordering::Release);
+                            slot.live.bytes.store(*payload_bytes, Ordering::Release);
                             return Ok(true);
                         }
-                        (true, entry_bytes)
+                        (None, true, entry_bytes)
                     }
                 };
+                if !reclaimed {
+                    need_reclaim = true;
+                    break (fresh, needed);
+                }
                 if remaining == 0 {
                     return Err(Error::ByteLimit);
                 }
-                if let Some(victim) = guard.evict_one_sampled(now, position) {
-                    dropped.push(self.release_victim(victim));
+                if let Some((freed, expired, val)) = guard.evict_one_sampled(now, position) {
+                    self.byte_quota.release(&mut guard.byte_lease, freed);
+                    self.row_quota.release(&mut guard.row_lease, 1);
+                    slot.live.rows.store(guard.entries.len(), Ordering::Release);
+                    slot.live.bytes.store(guard.payload_bytes, Ordering::Release);
+                    self.record_victim(expired);
+                    dropped.push(val);
                     remaining -= 1;
                 } else {
                     break (fresh, needed);
@@ -515,6 +592,11 @@ impl CacheTable {
             };
             drop(guard);
             dropped.clear();
+            if need_reclaim {
+                self.reclaim_leases();
+                reclaimed = true;
+                continue;
+            }
             // Release the target lock before taking another shard. The target
             // key and both quotas are checked again on the next attempt.
             for offset in 1..self.shards.len() {
@@ -525,18 +607,22 @@ impl CacheTable {
                 if !full() || remaining == 0 {
                     break;
                 }
-                let mut other = self.shards[(idx + offset) & self.shard_mask]
-                    .0
-                    .lock
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
+                let other_slot = &self.shards[(idx + offset) & self.shard_mask].0;
+                let mut other = other_slot.lock.write().unwrap_or_else(|e| e.into_inner());
                 while remaining > 0 && full() {
-                    let Some(victim) = other.evict_one_sampled(now, None) else {
+                    let Some((freed, expired, val)) = other.evict_one_sampled(now, None) else {
                         break;
                     };
-                    dropped.push(self.release_victim(victim));
+                    self.byte_quota.release(&mut other.byte_lease, freed);
+                    self.row_quota.release(&mut other.row_lease, 1);
+                    other_slot.live.rows.store(other.entries.len(), Ordering::Release);
+                    other_slot.live.bytes.store(other.payload_bytes, Ordering::Release);
+                    self.record_victim(expired);
+                    dropped.push(val);
                     remaining -= 1;
                 }
+                self.row_quota.flush(&mut other.row_lease);
+                self.byte_quota.flush(&mut other.byte_lease);
                 drop(other);
                 dropped.clear();
             }
@@ -548,16 +634,14 @@ impl CacheTable {
         }
     }
 
-    fn release_victim(&self, (bytes, expired, value): (usize, bool, SmallBytes)) -> SmallBytes {
-        self.used_bytes.0.fetch_sub(bytes, Ordering::Release);
-        self.entry_count.0.fetch_sub(1, Ordering::Release);
+    #[inline]
+    fn record_victim(&self, expired: bool) {
         let counter = if expired {
             &self.expirations
         } else {
             &self.evictions
         };
         counter.0.fetch_add(1, Ordering::Relaxed);
-        value
     }
 
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<bool, Error> {
@@ -566,14 +650,13 @@ impl CacheTable {
 
     /// Remaining TTL in milliseconds (`Some(0)` if persistent, `None` if missing or expired).
     pub fn ttl(&self, key: &[u8]) -> Option<u64> {
-        let idx = self.shard_index(key);
-        let guard = self.shards[idx]
-            .0
-            .lock
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let (hash, idx) = self.hash_and_shard(key);
+        let guard = self.shards[idx].0.lock.read().unwrap_or_else(|e| e.into_inner());
         let now = self.now_ms();
-        let entry = guard.entries.get(key)?;
+        let (_, entry) = guard
+            .entries
+            .raw_entry_v1()
+            .from_key_hashed_nocheck(hash, key)?;
         if entry.is_expired(now) {
             return None;
         }
@@ -586,28 +669,30 @@ impl CacheTable {
 
     /// Remove expiration from a live key. Returns `true` if the key existed and was live.
     pub fn persist(&self, key: &[u8]) -> bool {
-        let idx = self.shard_index(key);
+        let (hash, idx) = self.hash_and_shard(key);
+        let slot = &self.shards[idx].0;
         let dropped = {
-            let mut guard = self.shards[idx]
-                .0
-                .lock
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = slot.lock.write().unwrap_or_else(|e| e.into_inner());
             let now = self.now_ms();
-            let Some(entry) = guard.entries.get_mut(key) else {
+            let RawEntryMut::Occupied(mut occ) = guard
+                .entries
+                .raw_entry_mut_v1()
+                .from_key_hashed_nocheck(hash, key)
+            else {
                 return false;
             };
-            if entry.is_expired(now) {
-                if let Some((freed, val)) = guard.remove_key_entry(key) {
-                    self.used_bytes.0.fetch_sub(freed, Ordering::Release);
-                    self.entry_count.0.fetch_sub(1, Ordering::Release);
-                    self.expirations.0.fetch_add(1, Ordering::Relaxed);
-                    Some(val)
-                } else {
-                    None
-                }
+            if occ.get().is_expired(now) {
+                let (k, entry) = occ.swap_remove_entry();
+                let freed = k.len() + entry.value.len();
+                guard.payload_bytes -= freed;
+                self.byte_quota.release(&mut guard.byte_lease, freed);
+                self.row_quota.release(&mut guard.row_lease, 1);
+                slot.live.rows.store(guard.entries.len(), Ordering::Release);
+                slot.live.bytes.store(guard.payload_bytes, Ordering::Release);
+                self.expirations.0.fetch_add(1, Ordering::Relaxed);
+                Some((k, entry.value))
             } else {
-                entry.expires_at_ms = 0;
+                occ.get_mut().expires_at_ms = 0;
                 return true;
             }
         };
@@ -617,14 +702,14 @@ impl CacheTable {
 
     /// Refresh LRU timestamp for a live key without reading its payload.
     pub fn touch(&self, key: &[u8]) -> bool {
-        let idx = self.shard_index(key);
-        let guard = self.shards[idx]
-            .0
-            .lock
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let (hash, idx) = self.hash_and_shard(key);
+        let guard = self.shards[idx].0.lock.read().unwrap_or_else(|e| e.into_inner());
         let now = self.now_ms();
-        let Some(entry) = guard.entries.get(key) else {
+        let Some((_, entry)) = guard
+            .entries
+            .raw_entry_v1()
+            .from_key_hashed_nocheck(hash, key)
+        else {
             return false;
         };
         if entry.is_expired(now) {
@@ -637,18 +722,17 @@ impl CacheTable {
     }
 
     pub fn remove(&self, key: &[u8]) -> bool {
-        let idx = self.shard_index(key);
+        let (hash, idx) = self.hash_and_shard(key);
+        let slot = &self.shards[idx].0;
         let dropped = {
-            let mut guard = self.shards[idx]
-                .0
-                .lock
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some((freed, val)) = guard.remove_key_entry(key) else {
+            let mut guard = slot.lock.write().unwrap_or_else(|e| e.into_inner());
+            let Some((freed, val)) = guard.remove_key_hashed(hash, key) else {
                 return false;
             };
-            self.used_bytes.0.fetch_sub(freed, Ordering::Release);
-            self.entry_count.0.fetch_sub(1, Ordering::Release);
+            self.byte_quota.release(&mut guard.byte_lease, freed);
+            self.row_quota.release(&mut guard.row_lease, 1);
+            slot.live.rows.store(guard.entries.len(), Ordering::Release);
+            slot.live.bytes.store(guard.payload_bytes, Ordering::Release);
             val
         };
         drop(dropped);
@@ -673,19 +757,18 @@ impl CacheTable {
                 break;
             }
             let s = (start_shard + offset) & self.shard_mask;
+            let slot = &self.shards[s].0;
             let mut dropped_off_lock = Vec::new();
             {
-                let mut guard = self.shards[s]
-                    .0
-                    .lock
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut guard = slot.lock.write().unwrap_or_else(|e| e.into_inner());
                 let initial_len = guard.entries.len();
                 if initial_len == 0 {
                     guard.expire_cursor = 0;
                 } else {
                     let mut cursor = guard.expire_cursor % initial_len;
                     let mut shard_steps = 0usize;
+                    let mut shard_removed = 0usize;
+                    let mut shard_freed = 0usize;
                     while scanned < max_scans
                         && removed < budget
                         && shard_steps < initial_len
@@ -699,12 +782,23 @@ impl CacheTable {
                         let expired = guard.entries.get_index(cursor).unwrap().1.is_expired(now);
                         if expired {
                             let (freed, entry) = guard.remove_index(cursor);
-                            dropped_off_lock.push(self.release_victim((freed, true, entry.value)));
+                            shard_freed += freed;
+                            shard_removed += 1;
+                            dropped_off_lock.push(entry.value);
                             removed += 1;
                             // Do NOT advance cursor: swap_remove moved the tail element into `cursor`.
                         } else {
                             cursor += 1;
                         }
+                    }
+                    if shard_removed > 0 {
+                        self.byte_quota.release(&mut guard.byte_lease, shard_freed);
+                        self.row_quota.release(&mut guard.row_lease, shard_removed);
+                        slot.live.rows.store(guard.entries.len(), Ordering::Release);
+                        slot.live.bytes.store(guard.payload_bytes, Ordering::Release);
+                        self.expirations
+                            .0
+                            .fetch_add(shard_removed as u64, Ordering::Relaxed);
                     }
                     guard.expire_cursor = if guard.entries.is_empty() {
                         0
@@ -731,20 +825,25 @@ impl CacheTable {
         let mut total = 0usize;
         let mut detached: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
         for shard in self.shards.iter() {
+            let slot = &shard.0;
             let drained = {
-                let mut guard = shard.0.lock.write().unwrap_or_else(|e| e.into_inner());
+                let mut guard = slot.lock.write().unwrap_or_else(|e| e.into_inner());
                 if guard.entries.capacity() == 0 {
+                    self.row_quota.flush(&mut guard.row_lease);
+                    self.byte_quota.flush(&mut guard.byte_lease);
                     continue;
                 }
                 let hasher = *guard.entries.hasher();
                 let drained = std::mem::replace(&mut guard.entries, IndexMap::with_hasher(hasher));
+                let freed_bytes = std::mem::take(&mut guard.payload_bytes);
+                let freed_rows = drained.len();
                 guard.expire_cursor = 0;
-                self.used_bytes
-                    .0
-                    .fetch_sub(std::mem::take(&mut guard.payload_bytes), Ordering::Release);
-                self.entry_count
-                    .0
-                    .fetch_sub(drained.len(), Ordering::Release);
+                self.byte_quota.release(&mut guard.byte_lease, freed_bytes);
+                self.row_quota.release(&mut guard.row_lease, freed_rows);
+                self.row_quota.flush(&mut guard.row_lease);
+                self.byte_quota.flush(&mut guard.byte_lease);
+                slot.live.rows.store(0, Ordering::Release);
+                slot.live.bytes.store(0, Ordering::Release);
                 drained
             };
             total += drained.len();
