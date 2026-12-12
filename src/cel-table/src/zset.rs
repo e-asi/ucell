@@ -1,6 +1,7 @@
 //! Redis-style sorted set table (`ZSetTable`) with O(1) `zscore` and
 //! **O(log N)** `zadd`/`zincrby`/`zrem`/`zrank`/`zrevrank`/`zrange`/`zrevrange`/`zrange_by_score`
-//! backed by a safe Order-Statistic Treap + `FastBuildHasher` score map.
+//! backed by a contiguous slab-allocated parent-linked Order-Statistic Treap +
+//! single-hash `hashbrown::HashTable<u32>` member index (zero duplicate key storage).
 //!
 //! Kept strictly separate from the four lean Erlang ETS tables so ETS hot paths
 //! pay zero extra metadata or indirection cost.
@@ -8,11 +9,18 @@
 use crate::fast_hash::FastBuildHasher;
 use crate::small_bytes::SmallBytes;
 use crate::snapshots::Error;
+use hashbrown::hash_table::Entry as HashTableEntry;
+use hashbrown::HashTable;
 use std::cmp::Ordering;
-use std::collections::{hash_map::RandomState, HashMap};
+use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+const NONE: u32 = u32::MAX;
+const MAX_POOL_ENTRIES: usize = 4;
+const INLINE_STACK_CAP: usize = 64;
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
@@ -21,6 +29,7 @@ struct CachePadded<T>(T);
 struct OrderedScore(f64);
 
 impl OrderedScore {
+    #[inline]
     fn new(v: f64) -> Result<Self, String> {
         if v.is_nan() {
             return Err("zset score cannot be NaN".into());
@@ -31,6 +40,7 @@ impl OrderedScore {
 }
 
 impl PartialEq for OrderedScore {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.0.to_bits() == other.0.to_bits()
     }
@@ -38,219 +48,307 @@ impl PartialEq for OrderedScore {
 impl Eq for OrderedScore {}
 
 impl PartialOrd for OrderedScore {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for OrderedScore {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         self.0.total_cmp(&other.0)
     }
 }
 
-/// Safe Order-Statistic Treap node maintaining exact subtree `size` for O(log N)
-/// rank queries (`zrank`/`zrevrank`) and rank-slice queries (`zrange`/`zrevrange`).
+/// Inline-first traversal stack avoiding heap allocation and zero-init memset
+/// for all normal treap depths (<= 64) while spilling cleanly for deep trees.
+struct RangeStack {
+    inline: [MaybeUninit<(u32, usize, bool)>; INLINE_STACK_CAP],
+    inline_len: usize,
+    overflow: Vec<(u32, usize, bool)>,
+}
+
+impl RangeStack {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [const { MaybeUninit::uninit() }; INLINE_STACK_CAP],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: (u32, usize, bool)) {
+        if self.inline_len < INLINE_STACK_CAP {
+            self.inline[self.inline_len].write(item);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(item);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<(u32, usize, bool)> {
+        if let Some(item) = self.overflow.pop() {
+            return Some(item);
+        }
+        if self.inline_len > 0 {
+            self.inline_len -= 1;
+            // SAFETY: slots `0..self.inline_len` were initialized via `write`.
+            return Some(unsafe { self.inline[self.inline_len].assume_init() });
+        }
+        None
+    }
+}
+
+/// Parent-linked Order-Statistic Treap node stored in a contiguous `Vec<TreapNode>`
+/// slab (56 bytes exact, filling alignment padding with `parent: u32`).
 struct TreapNode {
     score: OrderedScore,
     member: SmallBytes,
     priority: u64,
-    size: usize,
-    left: Option<Box<TreapNode>>,
-    right: Option<Box<TreapNode>>,
+    size: u32,
+    left: u32,
+    right: u32,
+    parent: u32,
 }
 
-impl Drop for TreapNode {
-    fn drop(&mut self) {
-        let mut stack = Vec::new();
-        if let Some(l) = self.left.take() {
-            stack.push(l);
-        }
-        if let Some(r) = self.right.take() {
-            stack.push(r);
-        }
-        while let Some(mut node) = stack.pop() {
-            if let Some(l) = node.left.take() {
-                stack.push(l);
-            }
-            if let Some(r) = node.right.take() {
-                stack.push(r);
-            }
-        }
-    }
-}
+const _: () = assert!(std::mem::size_of::<TreapNode>() == 56);
 
 impl TreapNode {
-    fn new(score: OrderedScore, member: SmallBytes, priority: u64) -> Box<Self> {
-        Box::new(Self {
+    #[inline]
+    fn new(score: OrderedScore, member: SmallBytes, priority: u64) -> Self {
+        Self {
             score,
             member,
             priority,
             size: 1,
-            left: None,
-            right: None,
-        })
+            left: NONE,
+            right: NONE,
+            parent: NONE,
+        }
     }
 
-    #[inline]
-    fn subtree_size(node: &Option<Box<Self>>) -> usize {
-        node.as_ref().map_or(0, |n| n.size)
+    #[inline(always)]
+    fn subtree_size(nodes: &[Self], idx: u32) -> u32 {
+        if idx == NONE {
+            0
+        } else {
+            nodes[idx as usize].size
+        }
     }
 
-    #[inline]
-    fn update(&mut self) {
-        self.size = 1 + Self::subtree_size(&self.left) + Self::subtree_size(&self.right);
+    #[inline(always)]
+    fn set_left(nodes: &mut [Self], parent: u32, child: u32) {
+        nodes[parent as usize].left = child;
+        if child != NONE {
+            nodes[child as usize].parent = parent;
+        }
     }
 
-    #[inline]
+    #[inline(always)]
+    fn set_right(nodes: &mut [Self], parent: u32, child: u32) {
+        nodes[parent as usize].right = child;
+        if child != NONE {
+            nodes[child as usize].parent = parent;
+        }
+    }
+
+    #[inline(always)]
+    fn update(nodes: &mut [Self], idx: u32) {
+        let (l, r) = {
+            let n = &nodes[idx as usize];
+            (n.left, n.right)
+        };
+        let sz = 1 + Self::subtree_size(nodes, l) + Self::subtree_size(nodes, r);
+        nodes[idx as usize].size = sz;
+    }
+
+    #[inline(always)]
     fn cmp_key(&self, score: OrderedScore, member: &[u8]) -> Ordering {
         self.score
             .cmp(&score)
-            .then_with(|| self.member.as_ref().cmp(member))
+            .then_with(|| self.member.as_slice().cmp(member))
     }
 
-    fn split(
-        root: Option<Box<Self>>,
+    fn split(nodes: &mut [Self], root: u32, score: OrderedScore, member: &[u8]) -> (u32, u32) {
+        if root == NONE {
+            return (NONE, NONE);
+        }
+        if nodes[root as usize].cmp_key(score, member) == Ordering::Less {
+            let right = nodes[root as usize].right;
+            let (rl, rr) = Self::split(nodes, right, score, member);
+            Self::set_right(nodes, root, rl);
+            Self::update(nodes, root);
+            (root, rr)
+        } else {
+            let left = nodes[root as usize].left;
+            let (ll, lr) = Self::split(nodes, left, score, member);
+            Self::set_left(nodes, root, lr);
+            Self::update(nodes, root);
+            (ll, root)
+        }
+    }
+
+    fn merge(nodes: &mut [Self], a: u32, b: u32) -> u32 {
+        if a == NONE {
+            return b;
+        }
+        if b == NONE {
+            return a;
+        }
+        if nodes[a as usize].priority >= nodes[b as usize].priority {
+            let a_right = nodes[a as usize].right;
+            let merged = Self::merge(nodes, a_right, b);
+            Self::set_right(nodes, a, merged);
+            Self::update(nodes, a);
+            a
+        } else {
+            let b_left = nodes[b as usize].left;
+            let merged = Self::merge(nodes, a, b_left);
+            Self::set_left(nodes, b, merged);
+            Self::update(nodes, b);
+            b
+        }
+    }
+
+    fn insert(
+        nodes: &mut [Self],
+        root: u32,
+        new_idx: u32,
         score: OrderedScore,
         member: &[u8],
-    ) -> (Option<Box<Self>>, Option<Box<Self>>) {
-        let Some(mut node) = root else {
-            return (None, None);
-        };
-        if node.cmp_key(score, member) == Ordering::Less {
-            let (rl, rr) = Self::split(node.right.take(), score, member);
-            node.right = rl;
-            node.update();
-            (Some(node), rr)
+        priority: u64,
+    ) -> u32 {
+        if root == NONE {
+            nodes[new_idx as usize].parent = NONE;
+            return new_idx;
+        }
+        if priority >= nodes[root as usize].priority {
+            let (l, r) = Self::split(nodes, root, score, member);
+            Self::set_left(nodes, new_idx, l);
+            Self::set_right(nodes, new_idx, r);
+            Self::update(nodes, new_idx);
+            nodes[new_idx as usize].parent = NONE;
+            return new_idx;
+        }
+        if nodes[root as usize].cmp_key(score, member) == Ordering::Less {
+            let right = nodes[root as usize].right;
+            let new_right = Self::insert(nodes, right, new_idx, score, member, priority);
+            Self::set_right(nodes, root, new_right);
         } else {
-            let (ll, lr) = Self::split(node.left.take(), score, member);
-            node.left = lr;
-            node.update();
-            (ll, Some(node))
+            let left = nodes[root as usize].left;
+            let new_left = Self::insert(nodes, left, new_idx, score, member, priority);
+            Self::set_left(nodes, root, new_left);
         }
+        Self::update(nodes, root);
+        root
     }
 
-    fn merge(a: Option<Box<Self>>, b: Option<Box<Self>>) -> Option<Box<Self>> {
-        match (a, b) {
-            (None, r) => r,
-            (l, None) => l,
-            (Some(mut l), Some(mut r)) => {
-                if l.priority >= r.priority {
-                    l.right = Self::merge(l.right.take(), Some(r));
-                    l.update();
-                    Some(l)
-                } else {
-                    r.left = Self::merge(Some(l), r.left.take());
-                    r.update();
-                    Some(r)
-                }
+    /// Detach known node `idx` directly via `parent` links (zero key comparisons).
+    fn take_idx(nodes: &mut [Self], mut root: u32, idx: u32) -> u32 {
+        let p = nodes[idx as usize].parent;
+        let l = nodes[idx as usize].left;
+        let r = nodes[idx as usize].right;
+        nodes[idx as usize].left = NONE;
+        nodes[idx as usize].right = NONE;
+        nodes[idx as usize].parent = NONE;
+        nodes[idx as usize].size = 1;
+        let merged = Self::merge(nodes, l, r);
+        if p == NONE {
+            root = merged;
+            if merged != NONE {
+                nodes[merged as usize].parent = NONE;
             }
+            return root;
         }
-    }
-
-    fn insert(root: Option<Box<Self>>, new_node: Box<Self>) -> Option<Box<Self>> {
-        let Some(mut node) = root else {
-            return Some(new_node);
-        };
-        if new_node.priority >= node.priority {
-            let mut new_node = new_node;
-            (new_node.left, new_node.right) =
-                Self::split(Some(node), new_node.score, &new_node.member);
-            new_node.update();
-            return Some(new_node);
-        }
-        if node.cmp_key(new_node.score, &new_node.member) == Ordering::Less {
-            node.right = Self::insert(node.right.take(), new_node);
+        if nodes[p as usize].left == idx {
+            Self::set_left(nodes, p, merged);
         } else {
-            node.left = Self::insert(node.left.take(), new_node);
+            Self::set_right(nodes, p, merged);
         }
-        node.update();
-        Some(node)
+        let mut cur = p;
+        while cur != NONE {
+            Self::update(nodes, cur);
+            cur = nodes[cur as usize].parent;
+        }
+        root
     }
 
-    // Keep the allocation and the random priority when changing a member's score.
-    fn take(root: &mut Option<Box<Self>>, score: OrderedScore, member: &[u8]) -> Option<Box<Self>> {
-        let node = root.as_mut()?;
-        let taken = match node.cmp_key(score, member) {
-            Ordering::Equal => {
-                let mut found = root.take().unwrap();
-                *root = Self::merge(found.left.take(), found.right.take());
-                found.size = 1;
-                return Some(found);
-            }
-            Ordering::Greater => Self::take(&mut node.left, score, member),
-            Ordering::Less => Self::take(&mut node.right, score, member),
-        };
-        node.update();
-        taken
-    }
-
-    /// Fast path for `move_score`: if `(new, member)` remains strictly between
-    /// the node's BST predecessor and successor, update `node.score` in place
-    /// in a single iterative O(log N) walk without `take`/`merge`/`split`/`insert`.
-    fn try_update_score_in_place(
-        root: &mut Option<Box<Self>>,
+    /// O(1) amortized in-place score update directly from known node `idx`:
+    /// checks only the immediate BST successor (on increase) or predecessor (on decrease).
+    #[inline]
+    fn try_update_score_in_place_at(
+        nodes: &mut [Self],
+        idx: u32,
         member: &[u8],
         old: OrderedScore,
         new: OrderedScore,
     ) -> bool {
-        let increasing = match new.cmp(&old) {
-            Ordering::Greater => true,
-            Ordering::Less => false,
+        match new.cmp(&old) {
             Ordering::Equal => return true,
-        };
-        let mut cur = root.as_deref_mut();
-        while let Some(node) = cur {
-            match node.cmp_key(old, member) {
-                Ordering::Equal => {
-                    if increasing {
-                        if let Some(mut succ) = node.right.as_deref() {
-                            while let Some(left) = succ.left.as_deref() {
-                                succ = left;
-                            }
-                            if succ.cmp_key(new, member) != Ordering::Greater {
-                                return false;
-                            }
-                        }
-                    } else if let Some(mut pred) = node.left.as_deref() {
-                        while let Some(right) = pred.right.as_deref() {
-                            pred = right;
-                        }
-                        if pred.cmp_key(new, member) != Ordering::Less {
-                            return false;
-                        }
+            Ordering::Greater => {
+                // Find immediate BST successor of `idx`.
+                let succ = if nodes[idx as usize].right != NONE {
+                    let mut s = nodes[idx as usize].right;
+                    while nodes[s as usize].left != NONE {
+                        s = nodes[s as usize].left;
                     }
-                    node.score = new;
-                    return true;
+                    s
+                } else {
+                    let mut cur = idx;
+                    let mut p = nodes[cur as usize].parent;
+                    while p != NONE && nodes[p as usize].right == cur {
+                        cur = p;
+                        p = nodes[cur as usize].parent;
+                    }
+                    p
+                };
+                if succ != NONE && nodes[succ as usize].cmp_key(new, member) != Ordering::Greater {
+                    return false;
                 }
-                Ordering::Greater => {
-                    if increasing && node.cmp_key(new, member) != Ordering::Greater {
-                        return false;
+            }
+            Ordering::Less => {
+                // Find immediate BST predecessor of `idx`.
+                let pred = if nodes[idx as usize].left != NONE {
+                    let mut s = nodes[idx as usize].left;
+                    while nodes[s as usize].right != NONE {
+                        s = nodes[s as usize].right;
                     }
-                    cur = node.left.as_deref_mut();
-                }
-                Ordering::Less => {
-                    if !increasing && node.cmp_key(new, member) != Ordering::Less {
-                        return false;
+                    s
+                } else {
+                    let mut cur = idx;
+                    let mut p = nodes[cur as usize].parent;
+                    while p != NONE && nodes[p as usize].left == cur {
+                        cur = p;
+                        p = nodes[cur as usize].parent;
                     }
-                    cur = node.right.as_deref_mut();
+                    p
+                };
+                if pred != NONE && nodes[pred as usize].cmp_key(new, member) != Ordering::Less {
+                    return false;
                 }
             }
         }
-        false
+        nodes[idx as usize].score = new;
+        true
     }
 
-    /// Expected O(log N) ascending 0-based rank.
-    fn rank(root: &Option<Box<Self>>, score: OrderedScore, member: &[u8]) -> Option<usize> {
-        let mut cur = root.as_ref();
+    /// Expected O(log N) ascending 0-based rank (top-down for L1 & branch-predictor locality).
+    #[inline]
+    fn rank(nodes: &[Self], root: u32, score: OrderedScore, member: &[u8]) -> Option<usize> {
+        let mut cur = root;
         let mut acc = 0usize;
-        while let Some(node) = cur {
+        while cur != NONE {
+            let node = &nodes[cur as usize];
             match node.cmp_key(score, member) {
-                Ordering::Equal => return Some(acc + Self::subtree_size(&node.left)),
-                Ordering::Greater => cur = node.left.as_ref(),
+                Ordering::Equal => return Some(acc + Self::subtree_size(nodes, node.left) as usize),
+                Ordering::Greater => cur = node.left,
                 Ordering::Less => {
-                    acc += Self::subtree_size(&node.left) + 1;
-                    cur = node.right.as_ref();
+                    acc += Self::subtree_size(nodes, node.left) as usize + 1;
+                    cur = node.right;
                 }
             }
         }
@@ -259,127 +357,115 @@ impl TreapNode {
 
     /// Expected O(log N + K) iterative ascending range `[start, stop]` (inclusive, 0-based).
     fn collect_range_asc(
-        node: &Option<Box<Self>>,
+        nodes: &[Self],
+        root: u32,
         base_rank: usize,
         start: usize,
         stop: usize,
         limit: usize,
         out: &mut Vec<ZSetEntry>,
     ) {
-        let Some(root) = node.as_deref() else {
-            return;
-        };
-        if limit == 0 || start > stop {
+        if root == NONE || limit == 0 || start > stop {
             return;
         }
-        // Stack items: (node, base_rank, emit_self_only)
-        let mut stack: Vec<(&Self, usize, bool)> = Vec::with_capacity(64);
+        let mut stack = RangeStack::new();
         stack.push((root, base_rank, false));
-        while let Some((n, base, emit_only)) = stack.pop() {
+        while let Some((idx, base, emit_only)) = stack.pop() {
             if out.len() >= limit {
                 break;
             }
+            let n = &nodes[idx as usize];
             if emit_only {
                 out.push((n.member.to_arc(), n.score.0));
                 continue;
             }
-            let end_rank = base + n.size - 1;
+            let end_rank = base + n.size as usize - 1;
             if end_rank < start || base > stop {
                 continue;
             }
-            let left_size = Self::subtree_size(&n.left);
+            let left_size = Self::subtree_size(nodes, n.left) as usize;
             let my_rank = base + left_size;
-            // Push in reverse order (right, self, left) so LIFO visits left -> self -> right.
-            if stop > my_rank {
-                if let Some(r) = n.right.as_deref() {
-                    stack.push((r, my_rank + 1, false));
-                }
+            if stop > my_rank && n.right != NONE {
+                stack.push((n.right, my_rank + 1, false));
             }
             if my_rank >= start && my_rank <= stop {
-                stack.push((n, my_rank, true));
+                stack.push((idx, my_rank, true));
             }
-            if start < my_rank {
-                if let Some(l) = n.left.as_deref() {
-                    stack.push((l, base, false));
-                }
+            if start < my_rank && n.left != NONE {
+                stack.push((n.left, base, false));
             }
         }
     }
 
     /// Expected O(log N + K) iterative descending range `[start, stop]` (inclusive, 0-based).
     fn collect_range_desc(
-        node: &Option<Box<Self>>,
+        nodes: &[Self],
+        root: u32,
         base_rank: usize,
         start: usize,
         stop: usize,
         limit: usize,
         out: &mut Vec<ZSetEntry>,
     ) {
-        let Some(root) = node.as_deref() else {
-            return;
-        };
-        if limit == 0 || start > stop {
+        if root == NONE || limit == 0 || start > stop {
             return;
         }
-        let mut stack: Vec<(&Self, usize, bool)> = Vec::with_capacity(64);
+        let mut stack = RangeStack::new();
         stack.push((root, base_rank, false));
-        while let Some((n, base, emit_only)) = stack.pop() {
+        while let Some((idx, base, emit_only)) = stack.pop() {
             if out.len() >= limit {
                 break;
             }
+            let n = &nodes[idx as usize];
             if emit_only {
                 out.push((n.member.to_arc(), n.score.0));
                 continue;
             }
-            let end_rank = base + n.size - 1;
+            let end_rank = base + n.size as usize - 1;
             if end_rank < start || base > stop {
                 continue;
             }
-            let right_size = Self::subtree_size(&n.right);
+            let right_size = Self::subtree_size(nodes, n.right) as usize;
             let my_rank = base + right_size;
-            if stop > my_rank {
-                if let Some(l) = n.left.as_deref() {
-                    stack.push((l, my_rank + 1, false));
-                }
+            if stop > my_rank && n.left != NONE {
+                stack.push((n.left, my_rank + 1, false));
             }
             if my_rank >= start && my_rank <= stop {
-                stack.push((n, my_rank, true));
+                stack.push((idx, my_rank, true));
             }
-            if start < my_rank {
-                if let Some(r) = n.right.as_deref() {
-                    stack.push((r, base, false));
-                }
+            if start < my_rank && n.right != NONE {
+                stack.push((n.right, base, false));
             }
         }
     }
 
     /// Expected O(log N + K) score-bounded ascending range `[min_ord, max_ord]`.
     fn collect_by_score(
-        node: &Option<Box<Self>>,
+        nodes: &[Self],
+        idx: u32,
         min_ord: OrderedScore,
         max_ord: OrderedScore,
         limit: usize,
         out: &mut Vec<ZSetEntry>,
     ) {
-        let Some(n) = node.as_ref() else {
-            return;
-        };
-        if out.len() >= limit {
+        if idx == NONE || out.len() >= limit {
             return;
         }
+        let n = &nodes[idx as usize];
         if n.score >= min_ord {
-            Self::collect_by_score(&n.left, min_ord, max_ord, limit, out);
+            Self::collect_by_score(nodes, n.left, min_ord, max_ord, limit, out);
         }
         if out.len() < limit && n.score >= min_ord && n.score <= max_ord {
             out.push((n.member.to_arc(), n.score.0));
         }
         if out.len() < limit && n.score <= max_ord {
-            Self::collect_by_score(&n.right, min_ord, max_ord, limit, out);
+            Self::collect_by_score(nodes, n.right, min_ord, max_ord, limit, out);
         }
     }
 
     fn visit_range<E>(
-        node: &Option<Box<Self>>,
+        nodes: &[Self],
+        root: u32,
         base_rank: usize,
         start: usize,
         stop: usize,
@@ -387,59 +473,49 @@ impl TreapNode {
         reverse: bool,
         f: &mut impl FnMut(&SmallBytes, f64) -> Result<(), E>,
     ) -> Result<usize, E> {
-        let Some(root) = node.as_deref() else {
-            return Ok(0);
-        };
-        if limit == 0 || start > stop {
+        if root == NONE || limit == 0 || start > stop {
             return Ok(0);
         }
         let mut count = 0usize;
-        let mut stack: Vec<(&Self, usize, bool)> = Vec::with_capacity(64);
+        let mut stack = RangeStack::new();
         stack.push((root, base_rank, false));
-        while let Some((n, base, emit_only)) = stack.pop() {
+        while let Some((idx, base, emit_only)) = stack.pop() {
             if count >= limit {
                 break;
             }
+            let n = &nodes[idx as usize];
             if emit_only {
                 f(&n.member, n.score.0)?;
                 count += 1;
                 continue;
             }
-            let end_rank = base + n.size - 1;
+            let end_rank = base + n.size as usize - 1;
             if end_rank < start || base > stop {
                 continue;
             }
             if reverse {
-                let right_size = Self::subtree_size(&n.right);
+                let right_size = Self::subtree_size(nodes, n.right) as usize;
                 let my_rank = base + right_size;
-                if stop > my_rank {
-                    if let Some(l) = n.left.as_deref() {
-                        stack.push((l, my_rank + 1, false));
-                    }
+                if stop > my_rank && n.left != NONE {
+                    stack.push((n.left, my_rank + 1, false));
                 }
                 if my_rank >= start && my_rank <= stop {
-                    stack.push((n, my_rank, true));
+                    stack.push((idx, my_rank, true));
                 }
-                if start < my_rank {
-                    if let Some(r) = n.right.as_deref() {
-                        stack.push((r, base, false));
-                    }
+                if start < my_rank && n.right != NONE {
+                    stack.push((n.right, base, false));
                 }
             } else {
-                let left_size = Self::subtree_size(&n.left);
+                let left_size = Self::subtree_size(nodes, n.left) as usize;
                 let my_rank = base + left_size;
-                if stop > my_rank {
-                    if let Some(r) = n.right.as_deref() {
-                        stack.push((r, my_rank + 1, false));
-                    }
+                if stop > my_rank && n.right != NONE {
+                    stack.push((n.right, my_rank + 1, false));
                 }
                 if my_rank >= start && my_rank <= stop {
-                    stack.push((n, my_rank, true));
+                    stack.push((idx, my_rank, true));
                 }
-                if start < my_rank {
-                    if let Some(l) = n.left.as_deref() {
-                        stack.push((l, base, false));
-                    }
+                if start < my_rank && n.left != NONE {
+                    stack.push((n.left, base, false));
                 }
             }
         }
@@ -447,63 +523,89 @@ impl TreapNode {
     }
 
     fn visit_by_score<E>(
-        node: &Option<Box<Self>>,
+        nodes: &[Self],
+        idx: u32,
         min_ord: OrderedScore,
         max_ord: OrderedScore,
         limit: usize,
         count: &mut usize,
         f: &mut impl FnMut(&SmallBytes, f64) -> Result<(), E>,
     ) -> Result<(), E> {
-        let Some(n) = node.as_ref() else {
-            return Ok(());
-        };
-        if *count >= limit {
+        if idx == NONE || *count >= limit {
             return Ok(());
         }
+        let n = &nodes[idx as usize];
         if n.score >= min_ord {
-            Self::visit_by_score(&n.left, min_ord, max_ord, limit, count, f)?;
+            Self::visit_by_score(nodes, n.left, min_ord, max_ord, limit, count, f)?;
         }
         if *count < limit && n.score >= min_ord && n.score <= max_ord {
             f(&n.member, n.score.0)?;
             *count += 1;
         }
         if *count < limit && n.score <= max_ord {
-            Self::visit_by_score(&n.right, min_ord, max_ord, limit, count, f)?;
+            Self::visit_by_score(nodes, n.right, min_ord, max_ord, limit, count, f)?;
         }
         Ok(())
     }
 }
 
 struct ZSetInner {
-    scores: HashMap<SmallBytes, f64, FastBuildHasher>,
-    root: Option<Box<TreapNode>>,
+    hasher: FastBuildHasher,
+    scores: HashTable<u32>,
+    nodes: Vec<TreapNode>,
+    free_list: Vec<u32>,
+    root: u32,
     payload_bytes: usize,
     rng_state: u64,
 }
 
 impl ZSetInner {
-    fn move_score(&mut self, member: &[u8], old: OrderedScore, new: OrderedScore) {
-        if old == new {
-            return;
+    fn new() -> Self {
+        Self {
+            hasher: FastBuildHasher::new(),
+            scores: HashTable::new(),
+            nodes: Vec::new(),
+            free_list: Vec::new(),
+            root: NONE,
+            payload_bytes: 0,
+            rng_state: RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64) | 1,
         }
-        if TreapNode::try_update_score_in_place(&mut self.root, member, old, new) {
-            return;
-        }
-        let mut node =
-            TreapNode::take(&mut self.root, old, member).expect("member has ranking node");
-        node.score = new;
-        self.root = TreapNode::insert(self.root.take(), node);
     }
 
     #[inline]
-    fn next_priority(&mut self) -> u64 {
-        let mut x = self.rng_state;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.rng_state = x;
-        x
+    fn free_node(&mut self, idx: u32) -> SmallBytes {
+        let node = &mut self.nodes[idx as usize];
+        let member = std::mem::replace(&mut node.member, SmallBytes::new());
+        node.left = NONE;
+        node.right = NONE;
+        node.parent = NONE;
+        node.size = 0;
+        self.free_list.push(idx);
+        member
     }
+
+    #[inline]
+    fn move_score(&mut self, idx: u32, member: &[u8], old: OrderedScore, new: OrderedScore) {
+        if old == new {
+            return;
+        }
+        if TreapNode::try_update_score_in_place_at(&mut self.nodes, idx, member, old, new) {
+            return;
+        }
+        let new_root = TreapNode::take_idx(&mut self.nodes, self.root, idx);
+        self.nodes[idx as usize].score = new;
+        let prio = self.nodes[idx as usize].priority;
+        let root = TreapNode::insert(&mut self.nodes, new_root, idx, new, member, prio);
+        if root != NONE {
+            self.nodes[root as usize].parent = NONE;
+        }
+        self.root = root;
+    }
+}
+
+fn zset_inner_pool() -> &'static Mutex<Vec<ZSetInner>> {
+    static POOL: OnceLock<Mutex<Vec<ZSetInner>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 pub type ZSetEntry = (Arc<[u8]>, f64);
@@ -516,15 +618,47 @@ pub struct ZSetTable {
     entry_count: CachePadded<AtomicUsize>,
 }
 
+impl Drop for ZSetTable {
+    fn drop(&mut self) {
+        let Ok(guard) = self.inner.get_mut() else {
+            return;
+        };
+        guard.scores.clear();
+        guard.nodes.clear();
+        guard.free_list.clear();
+        guard.root = NONE;
+        guard.payload_bytes = 0;
+        if guard.scores.capacity() >= 8192 {
+            guard.scores.shrink_to_fit(|_| 0);
+        }
+        if guard.nodes.capacity() >= 8192 {
+            guard.nodes.shrink_to_fit();
+            guard.free_list.shrink_to_fit();
+        }
+        let mut pool = zset_inner_pool().lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < MAX_POOL_ENTRIES {
+            let empty = ZSetInner {
+                hasher: guard.hasher,
+                scores: HashTable::new(),
+                nodes: Vec::new(),
+                free_list: Vec::new(),
+                root: NONE,
+                payload_bytes: 0,
+                rng_state: 1,
+            };
+            pool.push(std::mem::replace(guard, empty));
+        }
+    }
+}
+
 impl ZSetTable {
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        let inner = {
+            let mut pool = zset_inner_pool().lock().unwrap_or_else(|e| e.into_inner());
+            pool.pop().unwrap_or_else(ZSetInner::new)
+        };
         Self {
-            inner: RwLock::new(ZSetInner {
-                scores: HashMap::with_hasher(FastBuildHasher::new()),
-                root: None,
-                payload_bytes: 0,
-                rng_state: RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64) | 1,
-            }),
+            inner: RwLock::new(inner),
             max_entries: max_entries.max(1),
             max_bytes: max_bytes.max(1),
             used_bytes: CachePadded(AtomicUsize::new(0)),
@@ -562,30 +696,71 @@ impl ZSetTable {
     pub fn zadd(&self, member: &[u8], score: f64) -> Result<bool, String> {
         let ord = OrderedScore::new(score)?;
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(score) = guard.scores.get_mut(member) {
-            let old = OrderedScore(*score);
-            *score = ord.0;
-            guard.move_score(member, old, ord);
-            return Ok(false);
+        let hasher = guard.hasher;
+        let hash = hasher.hash_one(member);
+        let max_entries = self.max_entries;
+        let max_bytes = self.max_bytes;
+        let ZSetInner {
+            scores,
+            nodes,
+            free_list,
+            root,
+            payload_bytes,
+            rng_state,
+            ..
+        } = &mut *guard;
+        let cur_len = scores.len();
+        match scores.entry(
+            hash,
+            |&i| nodes[i as usize].member.as_slice() == member,
+            |&i| hasher.hash_one(nodes[i as usize].member.as_slice()),
+        ) {
+            HashTableEntry::Occupied(occ) => {
+                let idx = *occ.get();
+                let old = nodes[idx as usize].score;
+                drop(occ);
+                guard.move_score(idx, member, old, ord);
+                Ok(false)
+            }
+            HashTableEntry::Vacant(vac) => {
+                if cur_len >= max_entries {
+                    return Err(error_msg(Error::Full));
+                }
+                let delta = member.len().saturating_add(8);
+                let new_bytes = payload_bytes.saturating_add(delta);
+                if new_bytes > max_bytes {
+                    return Err(error_msg(Error::ByteLimit));
+                }
+                let mut x = *rng_state;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *rng_state = x;
+                let prio = x;
+                let new_idx = if let Some(idx) = free_list.pop() {
+                    nodes[idx as usize] = TreapNode::new(ord, SmallBytes::from_slice(member), prio);
+                    idx
+                } else {
+                    let idx = u32::try_from(nodes.len())
+                        .ok()
+                        .filter(|&i| i != NONE)
+                        .ok_or_else(|| error_msg(Error::Full))?;
+                    nodes.push(TreapNode::new(ord, SmallBytes::from_slice(member), prio));
+                    idx
+                };
+                let new_root = TreapNode::insert(nodes, *root, new_idx, ord, member, prio);
+                if new_root != NONE {
+                    nodes[new_root as usize].parent = NONE;
+                }
+                *root = new_root;
+                vac.insert(new_idx);
+                *payload_bytes = new_bytes;
+                let new_len = cur_len + 1;
+                self.used_bytes.0.store(new_bytes, AtomicOrdering::Release);
+                self.entry_count.0.store(new_len, AtomicOrdering::Release);
+                Ok(true)
+            }
         }
-
-        if guard.scores.len() >= self.max_entries {
-            return Err(error_msg(Error::Full));
-        }
-        let delta = member.len().saturating_add(8);
-        let new_bytes = guard.payload_bytes.saturating_add(delta);
-        if new_bytes > self.max_bytes {
-            return Err(error_msg(Error::ByteLimit));
-        }
-        let key_small = SmallBytes::from_slice(member);
-        let prio = guard.next_priority();
-        let root = guard.root.take();
-        guard.root = TreapNode::insert(root, TreapNode::new(ord, key_small.clone(), prio));
-        guard.scores.insert(key_small, ord.0);
-        guard.payload_bytes = new_bytes;
-        self.used_bytes.0.store(new_bytes, AtomicOrdering::Release);
-        self.entry_count.0.store(guard.scores.len(), AtomicOrdering::Release);
-        Ok(true)
     }
 
     pub fn zincrby(&self, member: &[u8], delta: f64) -> Result<f64, String> {
@@ -593,87 +768,175 @@ impl ZSetTable {
             return Err("zset delta cannot be NaN".into());
         }
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(score) = guard.scores.get_mut(member) {
-            let old = OrderedScore(*score);
-            let updated = OrderedScore::new(*score + delta)?;
-            *score = updated.0;
-            guard.move_score(member, old, updated);
-            return Ok(updated.0);
+        let hasher = guard.hasher;
+        let hash = hasher.hash_one(member);
+        let max_entries = self.max_entries;
+        let max_bytes = self.max_bytes;
+        let ZSetInner {
+            scores,
+            nodes,
+            free_list,
+            root,
+            payload_bytes,
+            rng_state,
+            ..
+        } = &mut *guard;
+        let cur_len = scores.len();
+        match scores.entry(
+            hash,
+            |&i| nodes[i as usize].member.as_slice() == member,
+            |&i| hasher.hash_one(nodes[i as usize].member.as_slice()),
+        ) {
+            HashTableEntry::Occupied(occ) => {
+                let idx = *occ.get();
+                let old = nodes[idx as usize].score;
+                let updated = OrderedScore::new(old.0 + delta)?;
+                drop(occ);
+                guard.move_score(idx, member, old, updated);
+                Ok(updated.0)
+            }
+            HashTableEntry::Vacant(vac) => {
+                let new_ord = OrderedScore::new(delta)?;
+                if cur_len >= max_entries {
+                    return Err(error_msg(Error::Full));
+                }
+                let bytes_delta = member.len().saturating_add(8);
+                let new_bytes = payload_bytes.saturating_add(bytes_delta);
+                if new_bytes > max_bytes {
+                    return Err(error_msg(Error::ByteLimit));
+                }
+                let mut x = *rng_state;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *rng_state = x;
+                let prio = x;
+                let new_idx = if let Some(idx) = free_list.pop() {
+                    nodes[idx as usize] =
+                        TreapNode::new(new_ord, SmallBytes::from_slice(member), prio);
+                    idx
+                } else {
+                    let idx = u32::try_from(nodes.len())
+                        .ok()
+                        .filter(|&i| i != NONE)
+                        .ok_or_else(|| error_msg(Error::Full))?;
+                    nodes.push(TreapNode::new(new_ord, SmallBytes::from_slice(member), prio));
+                    idx
+                };
+                let new_root = TreapNode::insert(nodes, *root, new_idx, new_ord, member, prio);
+                if new_root != NONE {
+                    nodes[new_root as usize].parent = NONE;
+                }
+                *root = new_root;
+                vac.insert(new_idx);
+                *payload_bytes = new_bytes;
+                let new_len = cur_len + 1;
+                self.used_bytes.0.store(new_bytes, AtomicOrdering::Release);
+                self.entry_count.0.store(new_len, AtomicOrdering::Release);
+                Ok(new_ord.0)
+            }
         }
-
-        let new_ord = OrderedScore::new(delta)?;
-        if guard.scores.len() >= self.max_entries {
-            return Err(error_msg(Error::Full));
-        }
-        let bytes_delta = member.len().saturating_add(8);
-        let new_bytes = guard.payload_bytes.saturating_add(bytes_delta);
-        if new_bytes > self.max_bytes {
-            return Err(error_msg(Error::ByteLimit));
-        }
-        let key_small = SmallBytes::from_slice(member);
-        let prio = guard.next_priority();
-        let root = guard.root.take();
-        guard.root = TreapNode::insert(root, TreapNode::new(new_ord, key_small.clone(), prio));
-        guard.scores.insert(key_small, new_ord.0);
-        guard.payload_bytes = new_bytes;
-        self.used_bytes.0.store(new_bytes, AtomicOrdering::Release);
-        self.entry_count.0.store(guard.scores.len(), AtomicOrdering::Release);
-        Ok(new_ord.0)
     }
 
     pub fn zscore(&self, member: &[u8]) -> Option<f64> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        guard.scores.get(member).copied()
+        let hash = guard.hasher.hash_one(member);
+        let &idx = guard
+            .scores
+            .find(hash, |&i| guard.nodes[i as usize].member.as_slice() == member)?;
+        Some(guard.nodes[idx as usize].score.0)
     }
 
     pub fn zrem(&self, member: &[u8]) -> bool {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let Some((key_small, old_score)) = guard.scores.remove_entry(member) else {
-            return false;
+        let removed_member = {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let hasher = guard.hasher;
+            let hash = hasher.hash_one(member);
+            let idx = {
+                let ZSetInner { scores, nodes, .. } = &mut *guard;
+                let Ok(occ) =
+                    scores.find_entry(hash, |&i| nodes[i as usize].member.as_slice() == member)
+                else {
+                    return false;
+                };
+                occ.remove().0
+            };
+            let root = guard.root;
+            guard.root = TreapNode::take_idx(&mut guard.nodes, root, idx);
+            let freed_member = guard.free_node(idx);
+            if guard.scores.len() <= 256 && guard.scores.capacity() >= 8192 {
+                let ZSetInner { scores, nodes, .. } = &mut *guard;
+                scores.shrink_to_fit(|&i| hasher.hash_one(nodes[i as usize].member.as_slice()));
+            }
+            let bytes_delta = freed_member.len().saturating_add(8);
+            guard.payload_bytes -= bytes_delta;
+            self.used_bytes
+                .0
+                .store(guard.payload_bytes, AtomicOrdering::Release);
+            self.entry_count
+                .0
+                .store(guard.scores.len(), AtomicOrdering::Release);
+            freed_member
         };
-        TreapNode::take(&mut guard.root, OrderedScore(old_score), &key_small);
-        if guard.scores.len() <= 256 && guard.scores.capacity() >= 8192 {
-            guard.scores.shrink_to_fit();
-        }
-        let bytes_delta = key_small.len().saturating_add(8);
-        guard.payload_bytes -= bytes_delta;
-        self.used_bytes
-            .0
-            .store(guard.payload_bytes, AtomicOrdering::Release);
-        self.entry_count
-            .0
-            .store(guard.scores.len(), AtomicOrdering::Release);
+        drop(removed_member);
         true
     }
 
     /// Expected O(log N) 0-based ascending rank.
     pub fn zrank(&self, member: &[u8]) -> Option<usize> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let &score = guard.scores.get(member)?;
-        let ord = OrderedScore::new(score).ok()?;
-        TreapNode::rank(&guard.root, ord, member)
+        let hash = guard.hasher.hash_one(member);
+        let &idx = guard
+            .scores
+            .find(hash, |&i| guard.nodes[i as usize].member.as_slice() == member)?;
+        let ord = guard.nodes[idx as usize].score;
+        TreapNode::rank(&guard.nodes, guard.root, ord, member)
     }
 
     /// Expected O(log N) 0-based descending rank.
     pub fn zrevrank(&self, member: &[u8]) -> Option<usize> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let &score = guard.scores.get(member)?;
-        let ord = OrderedScore::new(score).ok()?;
-        let asc = TreapNode::rank(&guard.root, ord, member)?;
-        let total = TreapNode::subtree_size(&guard.root);
+        let hash = guard.hasher.hash_one(member);
+        let &idx = guard
+            .scores
+            .find(hash, |&i| guard.nodes[i as usize].member.as_slice() == member)?;
+        let ord = guard.nodes[idx as usize].score;
+        let asc = TreapNode::rank(&guard.nodes, guard.root, ord, member)?;
+        let total = TreapNode::subtree_size(&guard.nodes, guard.root) as usize;
         total.checked_sub(1)?.checked_sub(asc)
     }
 
     /// Page by rank without copying complete member binaries or waiting for a writer.
-    pub fn preview(&self,cursor:u64,limit:usize)->Option<(Option<u64>,Vec<crate::snapshots::RowPreview>)>{
-        let start=usize::try_from(cursor).ok()?;let limit=limit.clamp(1,64);
-        let guard=self.inner.try_read().ok()?;let mut members=Vec::with_capacity(limit);
-        TreapNode::collect_range_asc(&guard.root,0,start,start.saturating_add(limit-1),limit,&mut members);
-        let end=start.saturating_add(members.len());let next=(end<guard.scores.len()).then_some(end as u64);
+    pub fn preview(
+        &self,
+        cursor: u64,
+        limit: usize,
+    ) -> Option<(Option<u64>, Vec<crate::snapshots::RowPreview>)> {
+        let start = usize::try_from(cursor).ok()?;
+        let limit = limit.clamp(1, 64);
+        let guard = self.inner.try_read().ok()?;
+        let mut members = Vec::with_capacity(limit);
+        TreapNode::collect_range_asc(
+            &guard.nodes,
+            guard.root,
+            0,
+            start,
+            start.saturating_add(limit - 1),
+            limit,
+            &mut members,
+        );
+        let end = start.saturating_add(members.len());
+        let next = (end < guard.scores.len()).then_some(end as u64);
         drop(guard);
-        let rows=members.into_iter().map(|(member,score)|crate::snapshots::RowPreview::from_slices(&member,score.to_string().as_bytes())).collect();
-        Some((next,rows))
+        let rows = members
+            .into_iter()
+            .map(|(member, score)| {
+                crate::snapshots::RowPreview::from_slices(&member, score.to_string().as_bytes())
+            })
+            .collect();
+        Some((next, rows))
     }
+
     /// Expected O(log N + K) inclusive 0-based ascending range `[start, stop]`.
     pub fn zrange(&self, start: usize, stop: usize, max_items: usize) -> Vec<ZSetEntry> {
         if start > stop || max_items == 0 {
@@ -682,7 +945,7 @@ impl ZSetTable {
         let limit = (stop - start).saturating_add(1).min(max_items);
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(limit.min(256));
-        TreapNode::collect_range_asc(&guard.root, 0, start, stop, limit, &mut out);
+        TreapNode::collect_range_asc(&guard.nodes, guard.root, 0, start, stop, limit, &mut out);
         out
     }
 
@@ -694,7 +957,7 @@ impl ZSetTable {
         let limit = (stop - start).saturating_add(1).min(max_items);
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(limit.min(256));
-        TreapNode::collect_range_desc(&guard.root, 0, start, stop, limit, &mut out);
+        TreapNode::collect_range_desc(&guard.nodes, guard.root, 0, start, stop, limit, &mut out);
         out
     }
 
@@ -712,7 +975,7 @@ impl ZSetTable {
         }
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(limit.min(256));
-        TreapNode::collect_by_score(&guard.root, min_ord, max_ord, limit, &mut out);
+        TreapNode::collect_by_score(&guard.nodes, guard.root, min_ord, max_ord, limit, &mut out);
         Ok(out)
     }
 
@@ -729,7 +992,7 @@ impl ZSetTable {
         }
         let limit = (stop - start).saturating_add(1).min(max_items);
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        TreapNode::visit_range(&guard.root, 0, start, stop, limit, reverse, &mut f)
+        TreapNode::visit_range(&guard.nodes, guard.root, 0, start, stop, limit, reverse, &mut f)
     }
 
     pub fn zrange_by_score_for_each<E>(
@@ -746,8 +1009,16 @@ impl ZSetTable {
         }
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut count = 0usize;
-        TreapNode::visit_by_score(&guard.root, min_ord, max_ord, limit, &mut count, &mut f)
-            .map_err(Err)?;
+        TreapNode::visit_by_score(
+            &guard.nodes,
+            guard.root,
+            min_ord,
+            max_ord,
+            limit,
+            &mut count,
+            &mut f,
+        )
+        .map_err(Err)?;
         Ok(count)
     }
 
@@ -756,23 +1027,25 @@ impl ZSetTable {
     }
 
     pub fn clear_detached(&self) -> (usize, Vec<Box<dyn std::any::Any + Send>>) {
-        let (drained_scores, drained_root, removed) = {
+        let (drained_scores, drained_nodes, drained_free, removed) = {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             let removed = guard.scores.len();
-            let scores = std::mem::replace(
-                &mut guard.scores,
-                HashMap::with_hasher(FastBuildHasher::new()),
-            );
-            let root = guard.root.take();
+            let scores = std::mem::take(&mut guard.scores);
+            let nodes = std::mem::take(&mut guard.nodes);
+            let free_list = std::mem::take(&mut guard.free_list);
+            guard.root = NONE;
             guard.payload_bytes = 0;
             self.used_bytes.0.store(0, AtomicOrdering::Release);
             self.entry_count.0.store(0, AtomicOrdering::Release);
-            (scores, root, removed)
+            (scores, nodes, free_list, removed)
         };
-        if drained_scores.capacity() == 0 {
+        if drained_scores.capacity() == 0 && drained_nodes.capacity() == 0 {
             return (0, Vec::new());
         }
-        (removed, vec![Box::new((drained_root, drained_scores))])
+        (
+            removed,
+            vec![Box::new((drained_scores, drained_nodes, drained_free))],
+        )
     }
 }
 
