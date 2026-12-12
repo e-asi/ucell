@@ -588,7 +588,7 @@ impl RuntimeHelperIds {
     }
     fn id_ordered_walk_u64_bytes(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
-        *self.ordered_walk_u64_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ordered_walk_u64_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8]))
+        *self.ordered_walk_u64_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ordered_walk_u64_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8, types::I64], &[types::I8]))
     }
     fn id_atomic_u64(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -4738,6 +4738,7 @@ struct FusedOrderedWalkPlan {
     len_map: std::collections::HashMap<usize, usize>,
     unpack_map: std::collections::HashMap<usize, usize>,
     clones: std::collections::HashSet<usize>,
+    reuse_key_calls: std::collections::HashSet<usize>,
     group_count: usize,
 }
 
@@ -4748,6 +4749,7 @@ fn find_fused_ordered_walk_u64(func: &Function) -> FusedOrderedWalkPlan {
     let mut clone_src: Vec<Option<usize>> = vec![None; n];
     let mut bin_clones: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut walk_sites: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut walk_key_arg: Vec<Option<usize>> = vec![None; n];
     for block in &func.blocks {
         for op in &block.operations {
             match op {
@@ -4761,13 +4763,20 @@ fn find_fused_ordered_walk_u64(func: &Function) -> FusedOrderedWalkPlan {
                     clone_src[dest.0] = Some(source.0);
                     bin_clones[source.0].push(dest.0);
                 }
-                Op::Call { dest, name, .. }
+                Op::Call { dest, name, args }
                     if matches!(
                         super::host_call::direct_table_op(name),
                         Some(DirectTableOp::OrderedFirst | DirectTableOp::OrderedLast | DirectTableOp::OrderedNext | DirectTableOp::OrderedPrev)
                     ) =>
                 {
                     walk_sites.insert(dest.0);
+                    if matches!(
+                        super::host_call::direct_table_op(name),
+                        Some(DirectTableOp::OrderedNext | DirectTableOp::OrderedPrev)
+                    ) && args.len() >= 2
+                    {
+                        walk_key_arg[dest.0] = Some(args[1].0);
+                    }
                 }
                 _ => {}
             }
@@ -4779,6 +4788,7 @@ fn find_fused_ordered_walk_u64(func: &Function) -> FusedOrderedWalkPlan {
             len_map: Default::default(),
             unpack_map: Default::default(),
             clones: Default::default(),
+            reuse_key_calls: Default::default(),
             group_count: 0,
         };
     }
@@ -4791,6 +4801,9 @@ fn find_fused_ordered_walk_u64(func: &Function) -> FusedOrderedWalkPlan {
     let mut phi_sources: Vec<Option<Vec<usize>>> = vec![None; n];
     let mut some_extract: Vec<Option<usize>> = vec![None; n];
     let mut some_extract_bad: Vec<bool> = vec![false; n];
+    let mut field0_extract: Vec<Option<usize>> = vec![None; n];
+    let mut field0_multi: Vec<bool> = vec![false; n];
+    let mut reg_use_count: Vec<u32> = vec![0; n];
     let mut field1_extract: Vec<Option<usize>> = vec![None; n];
     let mut pair_bad: Vec<bool> = vec![false; n];
     let mut bin_unpack: Vec<Option<(usize, u8)>> = vec![None; n];
@@ -4799,6 +4812,9 @@ fn find_fused_ordered_walk_u64(func: &Function) -> FusedOrderedWalkPlan {
 
     for block in &func.blocks {
         for op in &block.operations {
+            for r in celc_mir::nested::operand_iter(op) {
+                reg_use_count[r.0] = reg_use_count[r.0].saturating_add(1);
+            }
             match op {
                 Op::Test { .. } => {}
                 Op::Phi { dest, sources } => {
@@ -4864,7 +4880,13 @@ fn find_fused_ordered_walk_u64(func: &Function) -> FusedOrderedWalkPlan {
                         } else {
                             field1_extract[source.0] = Some(dest.0);
                         }
-                    } else if *index != 0 {
+                    } else if *index == 0 {
+                        if field0_extract[source.0].is_some() {
+                            field0_multi[source.0] = true;
+                        } else {
+                            field0_extract[source.0] = Some(dest.0);
+                        }
+                    } else {
                         pair_bad[source.0] = true;
                     }
                     ok_extract_bad[source.0] = true;
@@ -4925,6 +4947,7 @@ fn find_fused_ordered_walk_u64(func: &Function) -> FusedOrderedWalkPlan {
         }
         match &block.exit {
             Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                reg_use_count[r.0] = reg_use_count[r.0].saturating_add(1);
                 ok_extract_bad[r.0] = true;
                 some_extract_bad[r.0] = true;
                 opt_phi_bad[r.0] = true;
@@ -4933,6 +4956,7 @@ fn find_fused_ordered_walk_u64(func: &Function) -> FusedOrderedWalkPlan {
             }
             Some(Exit::ReturnCaptured { reply, values }) => {
                 for r in reply.iter().chain(values) {
+                    reg_use_count[r.0] = reg_use_count[r.0].saturating_add(1);
                     ok_extract_bad[r.0] = true;
                     some_extract_bad[r.0] = true;
                     opt_phi_bad[r.0] = true;
@@ -4949,6 +4973,7 @@ fn find_fused_ordered_walk_u64(func: &Function) -> FusedOrderedWalkPlan {
         len_map: std::collections::HashMap::new(),
         unpack_map: std::collections::HashMap::new(),
         clones: std::collections::HashSet::new(),
+        reuse_key_calls: std::collections::HashSet::new(),
         group_count: 0,
     };
 
@@ -5003,8 +5028,19 @@ fn find_fused_ordered_walk_u64(func: &Function) -> FusedOrderedWalkPlan {
         }
         let group_idx = plan.group_count;
         plan.group_count += 1;
+        let reusable_key = if !field0_multi[pair_r] {
+            field0_extract[pair_r]
+                .filter(|&kr| func.kinds[kr] == ValueShape::Binary && reg_use_count[kr] == 1)
+        } else {
+            None
+        };
         for res_r in producers {
             plan.call_map.insert(res_r, (group_idx, little));
+            if let Some(kr) = reusable_key {
+                if walk_key_arg[res_r] == Some(kr) {
+                    plan.reuse_key_calls.insert(res_r);
+                }
+            }
         }
         plan.len_map.insert(val_r, group_idx);
         plan.unpack_map.insert(unpack_dest, group_idx);
@@ -7624,7 +7660,8 @@ pub(super) fn compile_function(
                                 if let Some(&(_, little)) = dest.and_then(|d| fused_walk.call_map.get(&d.0)) {
                                     let zp = builder.ins().iconst(ptr_ty, 0);
                                     let fl = builder.ins().iconst(types::I8, i64::from(little | 2));
-                                    (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, zp, zp, fl]), 2i64)
+                                    let no_reuse = builder.ins().iconst(types::I64, -1i64);
+                                    (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, zp, zp, fl, no_reuse]), 2i64)
                                 } else {
                                     let rev = builder.ins().iconst(types::I8, 0);
                                     (helpers.call_ordered_first_bytes(&mut builder, &[ctx_ptr, id, rev]), 2i64)
@@ -7635,7 +7672,8 @@ pub(super) fn compile_function(
                                 if let Some(&(_, little)) = dest.and_then(|d| fused_walk.call_map.get(&d.0)) {
                                     let zp = builder.ins().iconst(ptr_ty, 0);
                                     let fl = builder.ins().iconst(types::I8, i64::from(little | 2 | 4));
-                                    (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, zp, zp, fl]), 2i64)
+                                    let no_reuse = builder.ins().iconst(types::I64, -1i64);
+                                    (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, zp, zp, fl, no_reuse]), 2i64)
                                 } else {
                                     let rev = builder.ins().iconst(types::I8, 1);
                                     (helpers.call_ordered_first_bytes(&mut builder, &[ctx_ptr, id, rev]), 2i64)
@@ -7646,7 +7684,12 @@ pub(super) fn compile_function(
                                 let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
                                 if let Some(&(_, little)) = dest.and_then(|d| fused_walk.call_map.get(&d.0)) {
                                     let fl = builder.ins().iconst(types::I8, i64::from(little));
-                                    (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, kp, kl, fl]), 2i64)
+                                    let reuse_h = if dest.is_some_and(|d| fused_walk.reuse_key_calls.contains(&d.0)) {
+                                        regs[args[1].0][0]
+                                    } else {
+                                        builder.ins().iconst(types::I64, -1i64)
+                                    };
+                                    (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, kp, kl, fl, reuse_h]), 2i64)
                                 } else {
                                     let rev = builder.ins().iconst(types::I8, 0);
                                     (helpers.call_ordered_next_bytes(&mut builder, &[ctx_ptr, id, kp, kl, rev]), 2i64)
@@ -7657,7 +7700,12 @@ pub(super) fn compile_function(
                                 let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
                                 if let Some(&(_, little)) = dest.and_then(|d| fused_walk.call_map.get(&d.0)) {
                                     let fl = builder.ins().iconst(types::I8, i64::from(little | 4));
-                                    (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, kp, kl, fl]), 2i64)
+                                    let reuse_h = if dest.is_some_and(|d| fused_walk.reuse_key_calls.contains(&d.0)) {
+                                        regs[args[1].0][0]
+                                    } else {
+                                        builder.ins().iconst(types::I64, -1i64)
+                                    };
+                                    (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, kp, kl, fl, reuse_h]), 2i64)
                                 } else {
                                     let rev = builder.ins().iconst(types::I8, 1);
                                     (helpers.call_ordered_next_bytes(&mut builder, &[ctx_ptr, id, kp, kl, rev]), 2i64)

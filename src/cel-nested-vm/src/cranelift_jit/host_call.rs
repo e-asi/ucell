@@ -2797,6 +2797,7 @@ pub(super) extern "C" fn jit_ordered_next_bytes(
 fn write_result_opt_key_u64_unmetered(
     ctx: &mut JitContext,
     res: Result<Option<(cel_table::SmallBytes, u64, u64)>, String>,
+    reuse_handle: u64,
 ) -> u8 {
     match res {
         Ok(None) => {
@@ -2808,6 +2809,22 @@ fn write_result_opt_key_u64_unmetered(
         }
         Ok(Some((key, len, val))) => {
             let kh = if key.len() <= super::binary::INLINE_BIN_CAP {
+                let kslice = key.as_slice();
+                if reuse_handle != u64::MAX {
+                    if let Some(super::binary::CowBinary::Inline { len: ilen, buf }) =
+                        ctx.binaries.get_mut(reuse_handle as usize)
+                    {
+                        buf[..kslice.len()].copy_from_slice(kslice);
+                        *ilen = kslice.len() as u8;
+                        ctx.binary_headers[reuse_handle as usize].len = kslice.len() as u64;
+                        ctx.ret_slots[0] = 0;
+                        ctx.ret_slots[1] = 1;
+                        ctx.ret_slots[2] = reuse_handle;
+                        ctx.ret_slots[3] = val;
+                        ctx.wide_tmp[0] = len;
+                        return 0;
+                    }
+                }
                 let need = size_of::<super::vec::VecHeader<u8>>();
                 if !super::map::check_mem(ctx, need) {
                     return FAULT_MEMORY as u8;
@@ -2818,7 +2835,7 @@ fn write_result_opt_key_u64_unmetered(
                 {
                     super::binary::reserve_additional(ctx, 64);
                 }
-                super::binary::push_slice_prechecked(ctx, key.as_slice())
+                super::binary::push_slice_prechecked(ctx, kslice)
             } else {
                 if !super::map::check_mem(ctx, key.len()) {
                     return FAULT_MEMORY as u8;
@@ -2908,6 +2925,7 @@ pub(super) extern "C" fn jit_ordered_walk_u64_bytes(
     kptr: *const u8,
     klen: usize,
     flags: u8,
+    reuse_handle: u64,
 ) -> u8 {
     let little = (flags & 1) != 0;
     let is_edge = (flags & 2) != 0;
@@ -2981,7 +2999,7 @@ pub(super) extern "C" fn jit_ordered_walk_u64_bytes(
         }
     };
     let ctx = unsafe { &mut *raw };
-    write_result_opt_key_u64_unmetered(ctx, res)
+    write_result_opt_key_u64_unmetered(ctx, res, reuse_handle)
 }
 
 pub(super) extern "C" fn jit_atomic_u64(

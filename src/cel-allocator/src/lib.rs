@@ -5,6 +5,32 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 
 pub const SMALL_LIMIT: usize = 512 * 1024;
+
+// On Linux with transparent_hugepage/enabled=[madvise], mimalloc v2 defaults
+// allow_thp=1 and issues MADV_HUGEPAGE on 32 MiB segments, causing 5-14 ms
+// synchronous THP split/compaction stalls during 64 KiB page purges. Disable
+// THP by default and widen purge_delay from 10 ms to 100 ms using *_default
+// setters so explicit MIMALLOC_* environment overrides still win.
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static INIT_MIMALLOC_OPTIONS: extern "C" fn() = {
+    extern "C" fn init() {
+        // Enum indices in mimalloc v2.3.2 (libmimalloc-sys 0.1.49):
+        // mi_option_purge_delay = 15, mi_option_allow_thp = 37.
+        const MI_OPTION_PURGE_DELAY: i32 = 15;
+        const MI_OPTION_ALLOW_THP: i32 = 37;
+        unsafe extern "C" {
+            fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+            fn mi_option_set_enabled_default(option: i32, enable: bool);
+        }
+        unsafe {
+            mi_option_set_enabled_default(MI_OPTION_ALLOW_THP, false);
+            mi_option_set_default(MI_OPTION_PURGE_DELAY, 100);
+        }
+    }
+    init
+};
 pub struct RuntimeAllocator;
 
 /// Collect mimalloc's native report on the calling Observer thread.
