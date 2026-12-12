@@ -9242,3 +9242,134 @@ fn analyze_binary_slices(func: &Function, elided_clones: &std::collections::Hash
 
     plan
 }
+
+
+#[cfg(test)]
+mod fusion_regression_tests {
+    use super::*;
+    use crate::cranelift_jit::binary::{BinaryPool, CowBinary};
+
+    fn lower_entry_plan(src: &str, entry: &str) -> celc_async_mir::owned::OwnedProgram {
+        let ast = celc_parser::parse(src).expect("parse test cer");
+        let typed = celc_async_mir::builtins::inject(&ast).expect("inject builtins");
+        let mut specialized = celc_mir::monomorphize::nominal::prepare(&typed).expect("prepare nominals");
+        specialized.items.retain(|item| {
+            !matches!(item, celc_parser::Item::Function(f) if celc_async_mir::builtins::is_builtin(&f.name))
+        });
+        let prog = celc_async_mir::owned::lower_managed_program(&specialized, entry).expect("lower managed async");
+        assert_eq!(prog.entry().segments().len(), 1, "expected table-point entry to lower into 1 managed segment");
+        prog
+    }
+
+    #[test]
+    fn wrapped_get_decode_inlines_and_fuses_u64() {
+        let src = r#"
+            fn __cel_mod_bench__decode_value(bytes: Binary) -> Result<u64, String> {
+                return case bytes of <<value:64/big>> -> Ok(value); _ -> Err("bad") end;
+            }
+            fn __cel_mod_bench__row_value(row: Option<Binary>) -> Result<u64, String> {
+                return case row of Some(bytes) -> __cel_mod_bench__decode_value(bytes); None -> Err("missing") end;
+            }
+            async fn entry(t: u64, ot: u64, k: Binary) -> Result<u64, String> {
+                ra = await std::table::get(t, clone(k));
+                a = __cel_mod_bench__row_value(ra?)?;
+                rb = await std::ordered_set_table::get(ot, clone(k));
+                b = __cel_mod_bench__row_value(rb?)?;
+                rc = await std::process_dict::get(k);
+                c = __cel_mod_bench__row_value(rc?)?;
+                return Ok(a + b + c);
+            }
+        "#;
+        let prog = lower_entry_plan(src, "entry");
+        let entry_fn = &prog.entry().segments()[0].function;
+        let (get_map, unpack_map, _clones) = find_fused_get_unpack_u64(entry_fn);
+        assert_eq!(get_map.len(), 3, "expected pdict + table + ordered_table get+unpack fusion");
+        assert_eq!(unpack_map.len(), 3, "expected 3 fused BinaryUnpackU64 sites");
+    }
+
+    #[test]
+    fn ordered_walk_phi_fuses_first_and_next_u64() {
+        let src = r#"
+            fn __cel_mod_bench__decode_value(bytes: Binary) -> Result<u64, String> {
+                return case bytes of <<value:64/big>> -> Ok(value); _ -> Err("bad") end;
+            }
+            async fn entry(table: u64) -> Result<u64, String> {
+                row = (await std::ordered_set_table::first(table))?;
+                sum: u64 = 0;
+                while true {
+                    case row of
+                        Some(entry) -> begin
+                            {key, bytes} = entry;
+                            sum += __cel_mod_bench__decode_value(bytes)?;
+                            row = (await std::ordered_set_table::next(table, key))?;
+                        end;
+                        None -> begin return Ok(sum); end
+                    end;
+                }
+                return Ok(sum);
+            }
+        "#;
+        let prog = lower_entry_plan(src, "entry");
+        let entry_fn = &prog.entry().segments()[0].function;
+        let plan = find_fused_ordered_walk_u64(entry_fn);
+        assert_eq!(plan.group_count, 1, "expected 1 fused ordered walk group, mir={:#?}", entry_fn.blocks);
+        assert_eq!(plan.call_map.len(), 2, "expected both OrderedFirst and OrderedNext fused");
+        assert_eq!(plan.len_map.len(), 1, "expected value length fused");
+        assert_eq!(plan.unpack_map.len(), 1, "expected value BinaryUnpackU64 fused");
+    }
+
+    #[test]
+    fn sum_rows_elides_index_and_binary_clones_for_readonly_unpack() {
+        let src = r#"
+            fn __cel_mod_bench__decode_value(bytes: Binary) -> Result<u64, String> {
+                return case bytes of <<value:64/big>> -> Ok(value); _ -> Err("bad") end;
+            }
+            fn sum_rows(rows: Vec<{Binary, Binary}>) -> Result<u64, String> {
+                sum: u64 = 0;
+                for row in rows {
+                    {_, bytes} = row;
+                    sum += __cel_mod_bench__decode_value(bytes)?;
+                }
+                return Ok(sum);
+            }
+        "#;
+        let ast = celc_parser::parse(src).expect("parse sum_rows");
+        let lowered = celc_mir::nested::lower(&ast).expect("lower sum_rows");
+        let funcs: HashMap<&str, &Function> = lowered.iter().map(|f| (f.name.as_str(), f)).collect();
+        let sum_fn = funcs["sum_rows"];
+        let elided = find_elided_clones(sum_fn, &funcs);
+        let mut saw_index = false;
+        for block in &sum_fn.blocks {
+            for op in &block.operations {
+                if let Op::Index { dest, source, .. } = op {
+                    if matches!(sum_fn.kinds[source.0], ValueShape::Vector(_)) {
+                        saw_index = true;
+                        assert!(elided.contains(dest), "expected Vec Op::Index clone to be elided");
+                    }
+                }
+            }
+        }
+        assert!(saw_index, "expected Vec Op::Index in sum_rows loop");
+    }
+
+    #[test]
+    fn binary_pool_inline_pointers_stay_stable_across_chunk_growth() {
+        let mut pool = BinaryPool::new();
+        let mut ptrs = Vec::new();
+        for i in 0u64..4096 {
+            let view = CowBinary::from_slice(&i.to_be_bytes());
+            pool.push(view);
+            if matches!(i, 0 | 511 | 1023 | 1024 | 2048 | 4095) {
+                ptrs.push((i as usize, pool[i as usize].as_slice().as_ptr()));
+            }
+        }
+        pool.reserve(4096);
+        for i in 4096u64..8192 {
+            pool.push(CowBinary::from_slice(&i.to_be_bytes()));
+        }
+        for (idx, old_ptr) in ptrs {
+            assert_eq!(pool[idx].as_slice().as_ptr(), old_ptr, "inline binary ptr relocated at idx {idx}");
+            assert_eq!(pool[idx].as_slice(), &(idx as u64).to_be_bytes());
+        }
+    }
+}
