@@ -2357,42 +2357,58 @@ pub(super) fn direct_table_op(name: &str) -> Option<DirectTableOp> {
     })
 }
 
-#[inline]
+#[cold]
+#[inline(never)]
+fn write_err_unmetered(ctx: &mut JitContext, msg: String) -> u8 {
+    if !super::map::check_mem(ctx, msg.capacity()) {
+        return FAULT_MEMORY as u8;
+    }
+    ctx.ret_slots[0] = 1;
+    ctx.ret_slots[1] = ctx.texts.len() as u64;
+    ctx.ret_slots[2] = 0;
+    ctx.ret_slots[3] = 0;
+    ctx.texts.push(msg);
+    0
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_table_slot_cold<'a>(
+    ctx: &'a mut JitContext,
+    reg: &crate::concurrent::Registry,
+    id: u64,
+) -> Option<&'a crate::concurrent::TableSlot> {
+    ctx.cached_table = reg.clone_table_slot(id);
+    ctx.cached_table.as_ref()
+}
+
+#[cold]
+#[inline(never)]
+fn write_closed_handle_err(ctx: &mut JitContext) -> u8 {
+    write_err_unmetered(ctx, "closed, foreign or incorrect shared resource handle".into())
+}
+
+#[inline(always)]
 fn write_result_unit_unmetered(ctx: &mut JitContext, res: Result<(), String>) -> u8 {
     match res {
         Ok(()) => {
             ctx.ret_slots[0] = 0;
+            0
         }
-        Err(msg) => {
-            if !super::map::check_mem(ctx, msg.capacity()) {
-                return FAULT_MEMORY as u8;
-            }
-            ctx.ret_slots[0] = 1;
-            ctx.ret_slots[1] = ctx.texts.len() as u64;
-            ctx.ret_slots[2] = 0;
-            ctx.texts.push(msg);
-        }
+        Err(msg) => write_err_unmetered(ctx, msg),
     }
-    0
 }
 
-#[inline]
+#[inline(always)]
 fn write_result_u64_unmetered(ctx: &mut JitContext, res: Result<u64, String>) -> u8 {
     match res {
         Ok(val) => {
             ctx.ret_slots[0] = 0;
             ctx.ret_slots[1] = val;
+            0
         }
-        Err(msg) => {
-            if !super::map::check_mem(ctx, msg.capacity()) {
-                return FAULT_MEMORY as u8;
-            }
-            ctx.ret_slots[0] = 1;
-            ctx.ret_slots[1] = ctx.texts.len() as u64;
-            ctx.texts.push(msg);
-        }
+        Err(msg) => write_err_unmetered(ctx, msg),
     }
-    0
 }
 
 #[inline]
@@ -2669,6 +2685,25 @@ pub(super) extern "C" fn jit_table_get_bytes(
     write_result_opt_small_bytes_unmetered(ctx, res)
 }
 
+#[cold]
+#[inline(never)]
+fn jit_table_put_host_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    key: &[u8],
+    val: &[u8],
+    ordered: bool,
+    if_absent: bool,
+) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let Some(r) = host.table_put_raw(ordered, id, key, val, if_absent) else {
+        return FAULT_HOST_CALL as u8;
+    };
+    write_result_u64_unmetered(ctx, r.map(u64::from))
+}
+
 pub(super) extern "C" fn jit_table_put_bytes(
     raw: *mut JitContext,
     id: u64,
@@ -2682,39 +2717,37 @@ pub(super) extern "C" fn jit_table_put_bytes(
     let Some(val) = (unsafe { raw_bytes(vptr, vlen) }) else { return FAULT_INVALID_VALUE as u8; };
     let ordered = (flags & 1) != 0;
     let if_absent = (flags & 2) != 0;
-    let res = {
-        let ctx_ro = unsafe { &*raw };
-        if let Some((owner, reg)) = ctx_ro.table_registry {
-            let cached_hit = ctx_ro
-                .cached_table
-                .as_ref()
-                .filter(|s| s.id == id && !s.is_closed());
-            if let Some(slot) = cached_hit {
-                crate::concurrent::Registry::table_put_on_slot(slot, owner, ordered, key, val, if_absent)
-                    .map(u64::from)
-            } else {
-                let slot_opt = reg.clone_table_slot(id);
-                let r = if let Some(ref slot) = slot_opt {
-                    crate::concurrent::Registry::table_put_on_slot(slot, owner, ordered, key, val, if_absent)
-                        .map(u64::from)
-                } else {
-                    Err("closed, foreign or incorrect shared resource handle".into())
-                };
-                unsafe { (*raw).cached_table = slot_opt; }
-                r
-            }
-        } else {
-            let Some(host) = ctx_ro.table_point_host else {
-                return FAULT_HOST_CALL as u8;
-            };
-            let Some(r) = host.table_put_raw(ordered, id, key, val, if_absent) else {
-                return FAULT_HOST_CALL as u8;
-            };
-            r.map(u64::from)
-        }
-    };
     let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return jit_table_put_host_slow(ctx, id, key, val, ordered, if_absent);
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = crate::concurrent::Registry::table_put_on_slot(slot, owner, ordered, key, val, if_absent)
+        .map(u64::from);
     write_result_u64_unmetered(ctx, res)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_table_remove_host_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    key: &[u8],
+    ordered: bool,
+) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let Some(r) = host.table_remove_raw(ordered, id, key) else {
+        return FAULT_HOST_CALL as u8;
+    };
+    write_result_u64_unmetered(ctx, r.map(u64::from))
 }
 
 pub(super) extern "C" fn jit_table_remove_bytes(
@@ -2726,38 +2759,19 @@ pub(super) extern "C" fn jit_table_remove_bytes(
 ) -> u8 {
     let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
     let ordered = ordered != 0;
-    let res = {
-        let ctx_ro = unsafe { &*raw };
-        if let Some((owner, reg)) = ctx_ro.table_registry {
-            let cached_hit = ctx_ro
-                .cached_table
-                .as_ref()
-                .filter(|s| s.id == id && !s.is_closed());
-            if let Some(slot) = cached_hit {
-                crate::concurrent::Registry::table_remove_on_slot(slot, owner, ordered, key)
-                    .map(u64::from)
-            } else {
-                let slot_opt = reg.clone_table_slot(id);
-                let r = if let Some(ref slot) = slot_opt {
-                    crate::concurrent::Registry::table_remove_on_slot(slot, owner, ordered, key)
-                        .map(u64::from)
-                } else {
-                    Err("closed, foreign or incorrect shared resource handle".into())
-                };
-                unsafe { (*raw).cached_table = slot_opt; }
-                r
-            }
-        } else {
-            let Some(host) = ctx_ro.table_point_host else {
-                return FAULT_HOST_CALL as u8;
-            };
-            let Some(r) = host.table_remove_raw(ordered, id, key) else {
-                return FAULT_HOST_CALL as u8;
-            };
-            r.map(u64::from)
-        }
-    };
     let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return jit_table_remove_host_slow(ctx, id, key, ordered);
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = crate::concurrent::Registry::table_remove_on_slot(slot, owner, ordered, key)
+        .map(u64::from);
     write_result_u64_unmetered(ctx, res)
 }
 
@@ -3074,7 +3088,7 @@ pub(super) extern "C" fn jit_atomic_u64(
     write_result_u64_unmetered(ctx, res)
 }
 
-#[inline]
+#[inline(always)]
 fn write_result_opt_u64_unmetered(
     ctx: &mut JitContext,
     res: Result<Option<(u64, u64)>, String>,
@@ -3085,25 +3099,17 @@ fn write_result_opt_u64_unmetered(
             ctx.ret_slots[1] = 0;
             ctx.ret_slots[2] = 0;
             ctx.ret_slots[3] = 0;
+            0
         }
         Ok(Some((len, val))) => {
             ctx.ret_slots[0] = 0;
             ctx.ret_slots[1] = 1;
             ctx.ret_slots[2] = val;
             ctx.ret_slots[3] = len;
+            0
         }
-        Err(msg) => {
-            if !super::map::check_mem(ctx, msg.capacity()) {
-                return FAULT_MEMORY as u8;
-            }
-            ctx.ret_slots[0] = 1;
-            ctx.ret_slots[1] = ctx.texts.len() as u64;
-            ctx.ret_slots[2] = 0;
-            ctx.ret_slots[3] = 0;
-            ctx.texts.push(msg);
-        }
+        Err(msg) => write_err_unmetered(ctx, msg),
     }
-    0
 }
 
 #[cold]
@@ -3230,6 +3236,33 @@ pub(super) extern "C" fn jit_table_get_len_bytes(
     0
 }
 
+#[cold]
+#[inline(never)]
+fn jit_table_get_u64_host_slow(
+    ctx: &mut JitContext,
+    id: u64,
+    key: &[u8],
+    ordered: bool,
+    little: bool,
+) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let Some(r) = host.table_get_raw(ordered, id, key) else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let res = r.map(|opt| opt.map(|b| {
+        let s = b.as_slice();
+        let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
+            if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
+        } else {
+            0
+        };
+        (s.len() as u64, val)
+    }));
+    write_result_opt_u64_unmetered(ctx, res)
+}
+
 pub(super) extern "C" fn jit_table_get_u64_bytes(
     raw: *mut JitContext,
     id: u64,
@@ -3240,71 +3273,38 @@ pub(super) extern "C" fn jit_table_get_u64_bytes(
     let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
     let ordered = (flags & 1) != 0;
     let little = (flags & 2) != 0;
-    let res = {
-        let ctx_ro = unsafe { &*raw };
-        if let Some((owner, reg)) = ctx_ro.table_registry {
-            let cached_hit = ctx_ro
-                .cached_table
-                .as_ref()
-                .filter(|s| s.id == id && !s.is_closed());
-            if let Some(slot) = cached_hit {
-                crate::concurrent::Registry::table_get_u64_on_slot(slot, owner, ordered, key, little)
-            } else {
-                let slot_opt = reg.clone_table_slot(id);
-                let r = if let Some(ref slot) = slot_opt {
-                    crate::concurrent::Registry::table_get_u64_on_slot(slot, owner, ordered, key, little)
-                } else {
-                    Err("closed, foreign or incorrect shared resource handle".into())
-                };
-                unsafe { (*raw).cached_table = slot_opt; }
-                r
-            }
-        } else {
-            let Some(host) = ctx_ro.table_point_host else {
-                return FAULT_HOST_CALL as u8;
-            };
-            let Some(r) = host.table_get_raw(ordered, id, key) else {
-                return FAULT_HOST_CALL as u8;
-            };
-            r.map(|opt| opt.map(|b| {
-                let s = b.as_slice();
-                let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
-                    if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
-                } else {
-                    0
-                };
-                (s.len() as u64, val)
-            }))
-        }
-    };
     let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return jit_table_get_u64_host_slow(ctx, id, key, ordered, little);
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = crate::concurrent::Registry::table_get_u64_on_slot(slot, owner, ordered, key, little);
     write_result_opt_u64_unmetered(ctx, res)
 }
 
-#[inline]
+#[inline(always)]
 fn write_result_opt_scalar_unmetered(ctx: &mut JitContext, res: Result<Option<u64>, String>) -> u8 {
     match res {
         Ok(None) => {
             ctx.ret_slots[0] = 0;
             ctx.ret_slots[1] = 0;
             ctx.ret_slots[2] = 0;
+            0
         }
         Ok(Some(v)) => {
             ctx.ret_slots[0] = 0;
             ctx.ret_slots[1] = 1;
             ctx.ret_slots[2] = v;
+            0
         }
-        Err(msg) => {
-            if !super::map::check_mem(ctx, msg.capacity()) {
-                return FAULT_MEMORY as u8;
-            }
-            ctx.ret_slots[0] = 1;
-            ctx.ret_slots[1] = ctx.texts.len() as u64;
-            ctx.ret_slots[2] = 0;
-            ctx.texts.push(msg);
-        }
+        Err(msg) => write_err_unmetered(ctx, msg),
     }
-    0
 }
 
 pub(super) extern "C" fn jit_cache_get_bytes(
@@ -3349,29 +3349,18 @@ pub(super) extern "C" fn jit_cache_get_u64_bytes(
 ) -> u8 {
     let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
     let little = little != 0;
-    let res = {
-        let ctx_ro = unsafe { &*raw };
-        let Some((owner, reg)) = ctx_ro.table_registry else {
-            return FAULT_HOST_CALL as u8;
-        };
-        let cached_hit = ctx_ro
-            .cached_table
-            .as_ref()
-            .filter(|s| s.id == id && !s.is_closed());
-        if let Some(slot) = cached_hit {
-            crate::concurrent::Registry::cache_get_u64_on_slot(slot, owner, key, little)
-        } else {
-            let slot_opt = reg.clone_table_slot(id);
-            let r = if let Some(ref slot) = slot_opt {
-                crate::concurrent::Registry::cache_get_u64_on_slot(slot, owner, key, little)
-            } else {
-                Err("closed, foreign or incorrect shared resource handle".into())
-            };
-            unsafe { (*raw).cached_table = slot_opt; }
-            r
-        }
-    };
     let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = crate::concurrent::Registry::cache_get_u64_on_slot(slot, owner, key, little);
     write_result_opt_u64_unmetered(ctx, res)
 }
 
@@ -3388,37 +3377,22 @@ pub(super) extern "C" fn jit_cache_put_bytes(
     let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
     let Some(val) = (unsafe { raw_bytes(vptr, vlen) }) else { return FAULT_INVALID_VALUE as u8; };
     let with_ttl = with_ttl != 0;
-    let res = {
-        let ctx_ro = unsafe { &*raw };
-        let Some((owner, reg)) = ctx_ro.table_registry else {
-            return FAULT_HOST_CALL as u8;
-        };
-        let cached_hit = ctx_ro
-            .cached_table
-            .as_ref()
-            .filter(|s| s.id == id && !s.is_closed());
-        if let Some(slot) = cached_hit {
-            if with_ttl {
-                crate::concurrent::Registry::cache_put_ex_on_slot(slot, owner, key, val, ttl_ms).map(u64::from)
-            } else {
-                crate::concurrent::Registry::cache_put_on_slot(slot, owner, key, val).map(u64::from)
-            }
-        } else {
-            let slot_opt = reg.clone_table_slot(id);
-            let r = if let Some(ref slot) = slot_opt {
-                if with_ttl {
-                    crate::concurrent::Registry::cache_put_ex_on_slot(slot, owner, key, val, ttl_ms).map(u64::from)
-                } else {
-                    crate::concurrent::Registry::cache_put_on_slot(slot, owner, key, val).map(u64::from)
-                }
-            } else {
-                Err("closed, foreign or incorrect shared resource handle".into())
-            };
-            unsafe { (*raw).cached_table = slot_opt; }
-            r
-        }
-    };
     let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = if with_ttl {
+        crate::concurrent::Registry::cache_put_ex_on_slot(slot, owner, key, val, ttl_ms).map(u64::from)
+    } else {
+        crate::concurrent::Registry::cache_put_on_slot(slot, owner, key, val).map(u64::from)
+    };
     write_result_u64_unmetered(ctx, res)
 }
 
@@ -3430,51 +3404,26 @@ pub(super) extern "C" fn jit_cache_key_op_bytes(
     op: u8,
 ) -> u8 {
     let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
-    let ctx_ro = unsafe { &*raw };
-    let Some((owner, reg)) = ctx_ro.table_registry else {
+    let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
         return FAULT_HOST_CALL as u8;
     };
-    let cached_hit = ctx_ro
-        .cached_table
-        .as_ref()
-        .filter(|s| s.id == id && !s.is_closed());
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
     if op == 2 {
-        let res = if let Some(slot) = cached_hit {
-            crate::concurrent::Registry::cache_ttl_on_slot(slot, owner, key)
-        } else {
-            let slot_opt = reg.clone_table_slot(id);
-            let r = if let Some(ref slot) = slot_opt {
-                crate::concurrent::Registry::cache_ttl_on_slot(slot, owner, key)
-            } else {
-                Err("closed, foreign or incorrect shared resource handle".into())
-            };
-            unsafe { (*raw).cached_table = slot_opt; }
-            r
-        };
-        let ctx = unsafe { &mut *raw };
+        let res = crate::concurrent::Registry::cache_ttl_on_slot(slot, owner, key);
         return write_result_opt_scalar_unmetered(ctx, res);
     }
-    let res = if let Some(slot) = cached_hit {
-        if op == 0 {
-            crate::concurrent::Registry::cache_remove_on_slot(slot, owner, key).map(u64::from)
-        } else {
-            crate::concurrent::Registry::cache_touch_on_slot(slot, owner, key).map(u64::from)
-        }
+    let res = if op == 0 {
+        crate::concurrent::Registry::cache_remove_on_slot(slot, owner, key).map(u64::from)
     } else {
-        let slot_opt = reg.clone_table_slot(id);
-        let r = if let Some(ref slot) = slot_opt {
-            if op == 0 {
-                crate::concurrent::Registry::cache_remove_on_slot(slot, owner, key).map(u64::from)
-            } else {
-                crate::concurrent::Registry::cache_touch_on_slot(slot, owner, key).map(u64::from)
-            }
-        } else {
-            Err("closed, foreign or incorrect shared resource handle".into())
-        };
-        unsafe { (*raw).cached_table = slot_opt; }
-        r
+        crate::concurrent::Registry::cache_touch_on_slot(slot, owner, key).map(u64::from)
     };
-    let ctx = unsafe { &mut *raw };
     write_result_u64_unmetered(ctx, res)
 }
 
@@ -3491,34 +3440,22 @@ pub(super) extern "C" fn jit_bag_kv_bytes(
     let Some(val) = (unsafe { raw_bytes(vptr, vlen) }) else { return FAULT_INVALID_VALUE as u8; };
     let duplicate = (flags & 1) != 0;
     let op = flags >> 1;
-    let res = {
-        let ctx_ro = unsafe { &*raw };
-        let Some((owner, reg)) = ctx_ro.table_registry else {
-            return FAULT_HOST_CALL as u8;
-        };
-        let run = |slot| match op {
-            0 => crate::concurrent::Registry::bag_insert_on_slot(slot, owner, duplicate, key, val).map(u64::from),
-            1 => crate::concurrent::Registry::bag_contains_on_slot(slot, owner, duplicate, key, val).map(u64::from),
-            _ => crate::concurrent::Registry::bag_delete_object_on_slot(slot, owner, duplicate, key, val),
-        };
-        let cached_hit = ctx_ro
-            .cached_table
-            .as_ref()
-            .filter(|s| s.id == id && !s.is_closed());
-        if let Some(slot) = cached_hit {
-            run(slot)
-        } else {
-            let slot_opt = reg.clone_table_slot(id);
-            let r = if let Some(ref slot) = slot_opt {
-                run(slot)
-            } else {
-                Err("closed, foreign or incorrect shared resource handle".into())
-            };
-            unsafe { (*raw).cached_table = slot_opt; }
-            r
-        }
-    };
     let ctx = unsafe { &mut *raw };
+    let Some((owner, reg)) = ctx.table_registry else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table.as_ref().unwrap()
+    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
+        s
+    } else {
+        return write_closed_handle_err(ctx);
+    };
+    let res = match op {
+        0 => crate::concurrent::Registry::bag_insert_on_slot(slot, owner, duplicate, key, val).map(u64::from),
+        1 => crate::concurrent::Registry::bag_contains_on_slot(slot, owner, duplicate, key, val).map(u64::from),
+        _ => crate::concurrent::Registry::bag_delete_object_on_slot(slot, owner, duplicate, key, val),
+    };
     write_result_u64_unmetered(ctx, res)
 }
 

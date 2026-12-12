@@ -219,19 +219,28 @@ impl Borrow<[u8]> for SmallBytes {
 }
 
 impl SmallBytes {
-    /// Fast equality against a byte slice with an inline 8-byte word path
+    #[inline(never)]
+    fn eq_slice_fallback(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+
+    /// Fast equality against a byte slice with a force-inlined 8-byte word path
     /// avoiding glibc `bcmp`/`memcmp` PLT calls on 64-bit keys.
-    #[inline]
+    #[inline(always)]
     pub fn eq_slice(&self, other: &[u8]) -> bool {
-        let a = self.as_slice();
-        if a.len() != other.len() {
+        if let Repr::Inline { len: 8, buf } = &self.0 {
+            if other.len() == 8 {
+                return u64::from_ne_bytes(buf[..8].try_into().unwrap())
+                    == u64::from_ne_bytes(other.try_into().unwrap());
+            }
             return false;
         }
-        if a.len() == 8 {
-            return u64::from_ne_bytes(a.try_into().unwrap())
-                == u64::from_ne_bytes(other.try_into().unwrap());
-        }
-        a == other
+        self.eq_slice_fallback(other)
+    }
+
+    #[inline(never)]
+    fn cmp_fallback(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp_slice(other.as_slice())
     }
 
     /// Fast lexicographic comparison against a byte slice using big-endian
@@ -257,63 +266,50 @@ impl SmallBytes {
 impl Eq for SmallBytes {}
 
 impl PartialEq for SmallBytes {
-    #[inline]
+    #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (Repr::Inline { len: 8, buf: a }, Repr::Inline { len: 8, buf: b }) => {
-                u64::from_ne_bytes(a[..8].try_into().unwrap())
-                    == u64::from_ne_bytes(b[..8].try_into().unwrap())
-            }
-            _ => self.eq_slice(other.as_slice()),
+        if let (Repr::Inline { len: 8, buf: a }, Repr::Inline { len: 8, buf: b }) =
+            (&self.0, &other.0)
+        {
+            return u64::from_ne_bytes(a[..8].try_into().unwrap())
+                == u64::from_ne_bytes(b[..8].try_into().unwrap());
         }
+        self.eq_slice_fallback(other.as_slice())
     }
 }
 
 impl PartialEq<[u8]> for SmallBytes {
-    #[inline]
+    #[inline(always)]
     fn eq(&self, other: &[u8]) -> bool {
         self.eq_slice(other)
     }
 }
 
 impl PartialEq<&[u8]> for SmallBytes {
-    #[inline]
+    #[inline(always)]
     fn eq(&self, other: &&[u8]) -> bool {
         self.eq_slice(other)
     }
 }
 
 impl PartialOrd for SmallBytes {
-    #[inline]
+    #[inline(always)]
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for SmallBytes {
-    #[inline]
+    #[inline(always)]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        match (&self.0, &other.0) {
-            (Repr::Inline { len: 8, buf: a }, Repr::Inline { len: 8, buf: b }) => {
-                let va = u64::from_be_bytes(a[..8].try_into().unwrap());
-                let vb = u64::from_be_bytes(b[..8].try_into().unwrap());
-                va.cmp(&vb)
-            }
-            (Repr::Inline { len: la, buf: a }, Repr::Inline { len: lb, buf: b }) => {
-                let la = usize::from(*la);
-                let lb = usize::from(*lb);
-                if la >= 8 && lb >= 8 {
-                    let va = u64::from_be_bytes(a[..8].try_into().unwrap());
-                    let vb = u64::from_be_bytes(b[..8].try_into().unwrap());
-                    if va != vb {
-                        return va.cmp(&vb);
-                    }
-                    return a[8..la].cmp(&b[8..lb]);
-                }
-                a[..la].cmp(&b[..lb])
-            }
-            _ => self.cmp_slice(other.as_slice()),
+        if let (Repr::Inline { len: 8, buf: a }, Repr::Inline { len: 8, buf: b }) =
+            (&self.0, &other.0)
+        {
+            let va = u64::from_be_bytes(a[..8].try_into().unwrap());
+            let vb = u64::from_be_bytes(b[..8].try_into().unwrap());
+            return va.cmp(&vb);
         }
+        self.cmp_fallback(other)
     }
 }
 
