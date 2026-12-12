@@ -435,6 +435,32 @@ impl BagTable {
         Ok(arcs.clone())
     }
 
+    pub fn lookup_for_each<E>(
+        &self,
+        key: &[u8],
+        max_bytes: usize,
+        mut f: impl FnMut(&SmallBytes) -> Result<(), E>,
+    ) -> Result<usize, Result<Error, E>> {
+        let map = self.shards[self.shard(key)]
+            .0
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bucket) = map.buckets.get(key) else {
+            return Ok(0);
+        };
+        let len = bucket.items.len();
+        if len > DEFAULT_LOOKUP_MAX_ITEMS {
+            return Err(Ok(Error::Full));
+        }
+        if bucket.value_bytes > max_bytes {
+            return Err(Ok(Error::ByteLimit));
+        }
+        for i in 0..len {
+            f(bucket.items.at(i)).map_err(Err)?;
+        }
+        Ok(len)
+    }
+
     /// Version-bound paginated lookup for a single key (`AUD-03`).
     /// Cursor `0` starts at index `0`; returned cursor `0` signals completion.
     /// If the bucket was mutated between pages, returns `Err(Error::VersionExhausted)`.
@@ -827,5 +853,28 @@ mod tests {
             t.lookup_page(b"k", mid_cursor, 64, 1024),
             Err(Error::VersionExhausted)
         );
+    }
+
+    #[test]
+    fn lookup_for_each_matches_lookup_for_bag_and_duplicate_bag() {
+        for dup in [false, true] {
+            let t = if dup {
+                BagTable::new_duplicate_bag(4, 1024, 1024 * 1024)
+            } else {
+                BagTable::new_bag(4, 1024, 1024 * 1024)
+            };
+            for i in 0..40u64 {
+                let val = format!("bag-entry-with-heap-payload-{i:04}");
+                t.insert_bytes(Cow::Borrowed(b"k1"), val.as_bytes()).unwrap();
+            }
+            let expected = t.lookup(b"k1", usize::MAX).unwrap();
+            let mut got = Vec::new();
+            let n = t.lookup_for_each::<()>(b"k1", usize::MAX, |v| {
+                got.push(v.to_arc());
+                Ok(())
+            }).unwrap();
+            assert_eq!(n, expected.len());
+            assert_eq!(got, expected);
+        }
     }
 }

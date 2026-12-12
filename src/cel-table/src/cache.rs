@@ -326,6 +326,10 @@ impl CacheTable {
     /// Read-lock-only hot path. Uses monotonic `fetch_max` so concurrent readers
     /// never regress `last_access_ms` or require write-lock upgrades.
     pub fn get(&self, key: &[u8]) -> Option<Arc<[u8]>> {
+        self.get_small(key).map(|v| v.to_arc())
+    }
+
+    pub fn get_small(&self, key: &[u8]) -> Option<SmallBytes> {
         let idx = self.shard_index(key);
         let expired = {
             let guard = self.shards[idx]
@@ -345,7 +349,7 @@ impl CacheTable {
                             entry.last_access_ms.fetch_max(now, Ordering::Relaxed);
                         }
                         self.shards[idx].0.hits.fetch_add(1, Ordering::Relaxed);
-                        return Some(entry.value.to_arc());
+                        return Some(entry.value.clone());
                     }
                     true
                 }

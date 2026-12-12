@@ -1462,7 +1462,7 @@ impl Registry {
         let reclaim::ManagedTable::Cache(t) = &entry.table else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
-        Ok(t.get(key).map(cel_table::SmallBytes::from_arc))
+        Ok(t.get_small(key))
     }
     #[inline]
     pub(crate) fn cache_put_on_slot(
@@ -1496,6 +1496,56 @@ impl Registry {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
         Ok(t.remove(key))
+    }
+    #[inline]
+    pub(crate) fn cache_put_ex_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        key: &[u8],
+        val: &[u8],
+        ttl_ms: u64,
+    ) -> Result<bool, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, true)?;
+        let reclaim::ManagedTable::Cache(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        t.put_ex(key, val, ttl_ms).map_err(table::message)
+    }
+    #[inline]
+    pub(crate) fn cache_ttl_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        key: &[u8],
+    ) -> Result<Option<u64>, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        let reclaim::ManagedTable::Cache(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        Ok(t.ttl(key))
+    }
+    #[inline]
+    pub(crate) fn cache_touch_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        key: &[u8],
+    ) -> Result<bool, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, true)?;
+        let reclaim::ManagedTable::Cache(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        Ok(t.touch(key))
     }
     #[inline]
     pub(crate) fn cache_len_on_slot(
@@ -1593,6 +1643,20 @@ impl Registry {
         Ok(t.len() as u64)
     }
     #[inline]
+    pub(crate) fn bag_lookup_for_each_on_slot<E>(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        duplicate: bool,
+        key: &[u8],
+        f: impl FnMut(&cel_table::SmallBytes) -> Result<(), E>,
+    ) -> Result<usize, Result<String, E>> {
+        let t = Self::bag_on_slot(slot_entry, owner, duplicate, false).map_err(Ok)?;
+        t.lookup_for_each(key, usize::MAX, f).map_err(|e| match e {
+            Ok(err) => Ok(table::message(err)),
+            Err(cb) => Err(cb),
+        })
+    }
+    #[inline]
     fn zset_on_slot(
         slot_entry: &slot_dir::SlotEntry<Resource>,
         owner: u64,
@@ -1641,6 +1705,43 @@ impl Registry {
         member: &[u8],
     ) -> Result<bool, String> {
         Ok(Self::zset_on_slot(slot_entry, owner, true)?.zrem(member))
+    }
+    #[inline]
+    pub(crate) fn zset_zrank_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        member: &[u8],
+        reverse: bool,
+    ) -> Result<Option<u64>, String> {
+        let t = Self::zset_on_slot(slot_entry, owner, false)?;
+        let rank = if reverse { t.zrevrank(member) } else { t.zrank(member) };
+        Ok(rank.map(|r| r as u64))
+    }
+    #[inline]
+    pub(crate) fn zset_zrange_for_each_on_slot<E>(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        start: u64,
+        stop: u64,
+        reverse: bool,
+        f: impl FnMut(&cel_table::SmallBytes, f64) -> Result<(), E>,
+    ) -> Result<usize, Result<String, E>> {
+        let t = Self::zset_on_slot(slot_entry, owner, false).map_err(Ok)?;
+        t.zrange_for_each(start as usize, stop as usize, usize::MAX, reverse, f)
+            .map_err(Err)
+    }
+    #[inline]
+    pub(crate) fn zset_zrange_by_score_for_each_on_slot<E>(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        min_score: f64,
+        max_score: f64,
+        limit: u64,
+        f: impl FnMut(&cel_table::SmallBytes, f64) -> Result<(), E>,
+    ) -> Result<usize, Result<String, E>> {
+        let t = Self::zset_on_slot(slot_entry, owner, false).map_err(Ok)?;
+        let cap = usize::try_from(limit).unwrap_or(usize::MAX);
+        t.zrange_by_score_for_each(min_score, max_score, cap, f)
     }
     #[inline]
     pub(crate) fn zset_len_on_slot(

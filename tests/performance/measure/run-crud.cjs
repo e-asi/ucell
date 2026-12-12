@@ -48,6 +48,31 @@ const DEFAULT_CASES = [
     checkRatios: false,
     phaseAliases: { read: 'prefix_256', update: 'put_blob128', traverse: 'prefix_blob128' },
   },
+  // ZSet, Bag, and Cache tables (direct JIT fast paths + zero-copy streaming).
+  {
+    label: 'zset_table@1k',
+    kind: 'zset_table',
+    rounds: 32,
+    size: 1024,
+    checkRatios: false,
+    phaseAliases: { insert: 'zadd', read: 'zrank', update: 'zincrby', traverse: 'zrange_256', delete: 'zrem' },
+  },
+  {
+    label: 'bag_table@1k',
+    kind: 'bag_table',
+    rounds: 32,
+    size: 1024,
+    checkRatios: false,
+    phaseAliases: { read: 'contains', traverse: 'lookup' },
+  },
+  {
+    label: 'cache_table@1k',
+    kind: 'cache_table',
+    rounds: 32,
+    size: 1024,
+    checkRatios: false,
+    phaseAliases: { insert: 'put_ex', read: 'get', update: 'touch', traverse: 'ttl' },
+  },
   // Persistent OrderedMap CoW fork + 10% updates.
   {
     label: 'map_cow@1k',

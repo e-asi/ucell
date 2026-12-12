@@ -274,17 +274,24 @@ enum FastTableOp {
     CachePut,
     CacheRemove,
     CacheLen,
+    CachePutEx,
+    CacheTtl,
+    CacheTouch,
     BagInsert { duplicate: bool },
     BagContains { duplicate: bool },
     BagCount { duplicate: bool },
     BagDeleteKey { duplicate: bool },
     BagDeleteObject { duplicate: bool },
     BagLen { duplicate: bool },
+    BagLookup { duplicate: bool },
     ZSetZadd,
     ZSetZincrby,
     ZSetZscore,
     ZSetZrem,
     ZSetLen,
+    ZSetZrank { reverse: bool },
+    ZSetZrange { reverse: bool },
+    ZSetZrangeByScore,
     MutexTryLock,
     MutexUnlock,
     Generic,
@@ -339,23 +346,33 @@ impl FastTableOp {
             "std::cache_table::put" => Self::CachePut,
             "std::cache_table::remove" => Self::CacheRemove,
             "std::cache_table::len" => Self::CacheLen,
+            "std::cache_table::put_ex" => Self::CachePutEx,
+            "std::cache_table::ttl" => Self::CacheTtl,
+            "std::cache_table::touch" => Self::CacheTouch,
             "std::bag_table::insert" => Self::BagInsert { duplicate: false },
             "std::bag_table::contains" => Self::BagContains { duplicate: false },
             "std::bag_table::count" => Self::BagCount { duplicate: false },
             "std::bag_table::delete_key" => Self::BagDeleteKey { duplicate: false },
             "std::bag_table::delete_object" => Self::BagDeleteObject { duplicate: false },
             "std::bag_table::len" => Self::BagLen { duplicate: false },
+            "std::bag_table::lookup" => Self::BagLookup { duplicate: false },
             "std::duplicate_bag_table::insert" => Self::BagInsert { duplicate: true },
             "std::duplicate_bag_table::contains" => Self::BagContains { duplicate: true },
             "std::duplicate_bag_table::count" => Self::BagCount { duplicate: true },
             "std::duplicate_bag_table::delete_key" => Self::BagDeleteKey { duplicate: true },
             "std::duplicate_bag_table::delete_object" => Self::BagDeleteObject { duplicate: true },
             "std::duplicate_bag_table::len" => Self::BagLen { duplicate: true },
+            "std::duplicate_bag_table::lookup" => Self::BagLookup { duplicate: true },
             "std::zset_table::zadd" => Self::ZSetZadd,
             "std::zset_table::zincrby" => Self::ZSetZincrby,
             "std::zset_table::zscore" => Self::ZSetZscore,
             "std::zset_table::zrem" => Self::ZSetZrem,
             "std::zset_table::len" => Self::ZSetLen,
+            "std::zset_table::zrank" => Self::ZSetZrank { reverse: false },
+            "std::zset_table::zrevrank" => Self::ZSetZrank { reverse: true },
+            "std::zset_table::zrange" => Self::ZSetZrange { reverse: false },
+            "std::zset_table::zrevrange" => Self::ZSetZrange { reverse: true },
+            "std::zset_table::zrange_by_score" => Self::ZSetZrangeByScore,
             "std::mutex::try_lock" => Self::MutexTryLock,
             "std::mutex::unlock" => Self::MutexUnlock,
             _ => Self::Generic,
@@ -1805,6 +1822,334 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                 Err("closed, foreign or incorrect shared resource handle".into())
             };
             Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::CachePutEx => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let ttl_ms = ctx.arg_slots[3];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let val = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                crate::concurrent::Registry::cache_put_ex_on_slot(slot, owner, key, val, ttl_ms).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::CacheTtl => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::cache_ttl_on_slot(slot, owner, key)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_opt_u64(ctx, res))
+        }
+        FastTableOp::CacheTouch => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::cache_touch_on_slot(slot, owner, key).map(u64::from)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::BagLookup { duplicate } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let slot_opt = {
+                let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+                if !hit {
+                    ctx.cached_table = reg.clone_table_slot(id);
+                }
+                ctx.cached_table.clone()
+            };
+            if let Some(slot) = slot_opt {
+                let key_buf = {
+                    let k = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                    cel_table::SmallBytes::from_slice(k)
+                };
+                let mut data = super::arena::ArenaVec::new_in(super::arena::Arena);
+                let mut mem_fault = false;
+                let res = crate::concurrent::Registry::bag_lookup_for_each_on_slot(
+                    &slot,
+                    owner,
+                    duplicate,
+                    key_buf.as_slice(),
+                    |vs| -> Result<(), u8> {
+                        if data.is_empty() {
+                            if !super::map::check_mem(ctx, 32 * 8) {
+                                mem_fault = true;
+                                return Err(FAULT_MEMORY as u8);
+                            }
+                            data.reserve(32);
+                            super::binary::reserve_additional(ctx, 32);
+                        }
+                        let need = size_of::<super::vec::VecHeader<u8>>()
+                            + (if vs.len() > 23 { vs.len() } else { 0 });
+                        if !super::map::check_mem(ctx, need) {
+                            mem_fault = true;
+                            return Err(FAULT_MEMORY as u8);
+                        }
+                        if ctx.binaries.len() + 1 > ctx.binaries.capacity()
+                            || ctx.binary_headers.len() + 1 > ctx.binary_headers.capacity()
+                            || ctx.binary_caps.len() + 1 > ctx.binary_caps.capacity()
+                        {
+                            super::binary::reserve_additional(ctx, 64);
+                        }
+                        let vh = super::binary::push_small_bytes_ref_prechecked(ctx, vs);
+                        data.push(vh);
+                        Ok(())
+                    },
+                );
+                if mem_fault {
+                    return Some(FAULT_MEMORY as u8);
+                }
+                match res {
+                    Ok(count) => {
+                        let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                        let vh = super::vec::push_vec(
+                            ctx,
+                            super::vec::JitVec {
+                                elem_slots: 1,
+                                elem_shape_id: super::BINARY_SINGLE_PLAN_ID,
+                                max_len,
+                                capacity: count,
+                                data,
+                            },
+                        );
+                        ctx.ret_slots[0] = 0;
+                        ctx.ret_slots[1] = vh;
+                        ctx.slice_fuel -= 2 + count as i64;
+                    }
+                    Err(Ok(msg)) => {
+                        if !super::map::check_mem(ctx, msg.capacity()) {
+                            return Some(FAULT_MEMORY as u8);
+                        }
+                        ctx.ret_slots[0] = 1;
+                        ctx.ret_slots[1] = ctx.texts.len() as u64;
+                        ctx.texts.push(msg);
+                        ctx.slice_fuel -= 2;
+                    }
+                    Err(Err(code)) => return Some(code),
+                }
+            } else {
+                let msg: String = "closed, foreign or incorrect shared resource handle".into();
+                if !super::map::check_mem(ctx, msg.capacity()) {
+                    return Some(FAULT_MEMORY as u8);
+                }
+                ctx.ret_slots[0] = 1;
+                ctx.ret_slots[1] = ctx.texts.len() as u64;
+                ctx.texts.push(msg);
+                ctx.slice_fuel -= 2;
+            }
+            Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
+        }
+        FastTableOp::ZSetZrank { reverse } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let res = if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                let member = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                crate::concurrent::Registry::zset_zrank_on_slot(slot, owner, member, reverse)
+            } else {
+                Err("closed, foreign or incorrect shared resource handle".into())
+            };
+            Some(finish_result_opt_u64(ctx, res))
+        }
+        FastTableOp::ZSetZrange { reverse } => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let start = ctx.arg_slots[1];
+            let stop = ctx.arg_slots[2];
+            let slot_opt = {
+                let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+                if !hit {
+                    ctx.cached_table = reg.clone_table_slot(id);
+                }
+                ctx.cached_table.clone()
+            };
+            if let Some(slot) = slot_opt {
+                let cap_hint = if stop >= start {
+                    (stop - start).saturating_add(1).min(256) as usize
+                } else {
+                    0
+                };
+                let mut data = super::arena::ArenaVec::new_in(super::arena::Arena);
+                let mut mem_fault = false;
+                let res = crate::concurrent::Registry::zset_zrange_for_each_on_slot(
+                    &slot,
+                    owner,
+                    start,
+                    stop,
+                    reverse,
+                    |member, score| -> Result<(), u8> {
+                        if data.is_empty() {
+                            let reserve_items = cap_hint.max(16);
+                            if !super::map::check_mem(ctx, reserve_items.saturating_mul(16)) {
+                                mem_fault = true;
+                                return Err(FAULT_MEMORY as u8);
+                            }
+                            data.reserve(reserve_items.saturating_mul(2));
+                            super::binary::reserve_additional(ctx, reserve_items);
+                        }
+                        let need = size_of::<super::vec::VecHeader<u8>>()
+                            + (if member.len() > 23 { member.len() } else { 0 });
+                        if !super::map::check_mem(ctx, need) {
+                            mem_fault = true;
+                            return Err(FAULT_MEMORY as u8);
+                        }
+                        if ctx.binaries.len() + 1 > ctx.binaries.capacity()
+                            || ctx.binary_headers.len() + 1 > ctx.binary_headers.capacity()
+                            || ctx.binary_caps.len() + 1 > ctx.binary_caps.capacity()
+                        {
+                            super::binary::reserve_additional(ctx, 64);
+                        }
+                        let mh = super::binary::push_small_bytes_ref_prechecked(ctx, member);
+                        data.push(mh);
+                        data.push(score.to_bits());
+                        Ok(())
+                    },
+                );
+                if mem_fault {
+                    return Some(FAULT_MEMORY as u8);
+                }
+                match res {
+                    Ok(count) => {
+                        let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                        let vh = super::vec::push_vec(
+                            ctx,
+                            super::vec::JitVec {
+                                elem_slots: 2,
+                                elem_shape_id: super::BINARY_F64_PAIR_PLAN_ID,
+                                max_len,
+                                capacity: count,
+                                data,
+                            },
+                        );
+                        ctx.ret_slots[0] = 0;
+                        ctx.ret_slots[1] = vh;
+                        ctx.slice_fuel -= 2 + count as i64;
+                    }
+                    Err(Ok(msg)) => {
+                        if !super::map::check_mem(ctx, msg.capacity()) {
+                            return Some(FAULT_MEMORY as u8);
+                        }
+                        ctx.ret_slots[0] = 1;
+                        ctx.ret_slots[1] = ctx.texts.len() as u64;
+                        ctx.texts.push(msg);
+                        ctx.slice_fuel -= 2;
+                    }
+                    Err(Err(code)) => return Some(code),
+                }
+            } else {
+                let msg: String = "closed, foreign or incorrect shared resource handle".into();
+                if !super::map::check_mem(ctx, msg.capacity()) {
+                    return Some(FAULT_MEMORY as u8);
+                }
+                ctx.ret_slots[0] = 1;
+                ctx.ret_slots[1] = ctx.texts.len() as u64;
+                ctx.texts.push(msg);
+                ctx.slice_fuel -= 2;
+            }
+            Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
+        }
+        FastTableOp::ZSetZrangeByScore => {
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let min_score = f64::from_bits(ctx.arg_slots[1]);
+            let max_score = f64::from_bits(ctx.arg_slots[2]);
+            let limit = ctx.arg_slots[3];
+            let slot_opt = {
+                let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+                if !hit {
+                    ctx.cached_table = reg.clone_table_slot(id);
+                }
+                ctx.cached_table.clone()
+            };
+            if let Some(slot) = slot_opt {
+                let cap_hint = limit.min(256) as usize;
+                let mut data = super::arena::ArenaVec::new_in(super::arena::Arena);
+                let mut mem_fault = false;
+                let res = crate::concurrent::Registry::zset_zrange_by_score_for_each_on_slot(
+                    &slot,
+                    owner,
+                    min_score,
+                    max_score,
+                    limit,
+                    |member, score| -> Result<(), u8> {
+                        if data.is_empty() {
+                            let reserve_items = cap_hint.max(16);
+                            if !super::map::check_mem(ctx, reserve_items.saturating_mul(16)) {
+                                mem_fault = true;
+                                return Err(FAULT_MEMORY as u8);
+                            }
+                            data.reserve(reserve_items.saturating_mul(2));
+                            super::binary::reserve_additional(ctx, reserve_items);
+                        }
+                        let need = size_of::<super::vec::VecHeader<u8>>()
+                            + (if member.len() > 23 { member.len() } else { 0 });
+                        if !super::map::check_mem(ctx, need) {
+                            mem_fault = true;
+                            return Err(FAULT_MEMORY as u8);
+                        }
+                        if ctx.binaries.len() + 1 > ctx.binaries.capacity()
+                            || ctx.binary_headers.len() + 1 > ctx.binary_headers.capacity()
+                            || ctx.binary_caps.len() + 1 > ctx.binary_caps.capacity()
+                        {
+                            super::binary::reserve_additional(ctx, 64);
+                        }
+                        let mh = super::binary::push_small_bytes_ref_prechecked(ctx, member);
+                        data.push(mh);
+                        data.push(score.to_bits());
+                        Ok(())
+                    },
+                );
+                if mem_fault {
+                    return Some(FAULT_MEMORY as u8);
+                }
+                match res {
+                    Ok(count) => {
+                        let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                        let vh = super::vec::push_vec(
+                            ctx,
+                            super::vec::JitVec {
+                                elem_slots: 2,
+                                elem_shape_id: super::BINARY_F64_PAIR_PLAN_ID,
+                                max_len,
+                                capacity: count,
+                                data,
+                            },
+                        );
+                        ctx.ret_slots[0] = 0;
+                        ctx.ret_slots[1] = vh;
+                        ctx.slice_fuel -= 2 + count as i64;
+                    }
+                    Err(Ok(msg)) => {
+                        if !super::map::check_mem(ctx, msg.capacity()) {
+                            return Some(FAULT_MEMORY as u8);
+                        }
+                        ctx.ret_slots[0] = 1;
+                        ctx.ret_slots[1] = ctx.texts.len() as u64;
+                        ctx.texts.push(msg);
+                        ctx.slice_fuel -= 2;
+                    }
+                    Err(Err(code)) => return Some(code),
+                }
+            } else {
+                let msg: String = "closed, foreign or incorrect shared resource handle".into();
+                if !super::map::check_mem(ctx, msg.capacity()) {
+                    return Some(FAULT_MEMORY as u8);
+                }
+                ctx.ret_slots[0] = 1;
+                ctx.ret_slots[1] = ctx.texts.len() as u64;
+                ctx.texts.push(msg);
+                ctx.slice_fuel -= 2;
+            }
+            Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
         }
         FastTableOp::MutexTryLock => {
             let (owner, reg) = ctx.table_registry?;

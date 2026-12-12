@@ -913,6 +913,193 @@ fn map_cow(size: u64) -> Result<Batch, String> {
         traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
 }
 
+
+fn sum_zset_rows(rows: Vec<{Binary, f64}>) -> Result<u64, String> {
+    sum: u64 = 0;
+    for row in rows { {bytes, _} = row; sum += decode_value(bytes)?; }
+    return Ok(sum);
+}
+
+fn scan_zset_range(table: u64, size: u64) -> Result<u64, String> {
+    lo: u64 = 0;
+    sum: u64 = 0;
+    while lo < size {
+        hi = lo + 255;
+        if hi >= size -> begin hi = size - 1; end end
+        rows = std_zset_table:zrange(table, lo, hi)?;
+        sum += sum_zset_rows(rows)?;
+        lo = hi + 1;
+    }
+    return Ok(sum);
+}
+
+fn zset_table(size: u64) -> Result<Batch, String> {
+    table = std_zset_table:new(size * 2, size * 256)?;
+    defer { _ = std_zset_table:close(table); }
+    i: u64 = 1;
+    score: f64 = 1.0;
+    start = std_time:monotonic_ns();
+    while i <= size {
+        _ = std_zset_table:zadd(table, <<i:64/big>>, score)?;
+        i += 1;
+        score += 1.0;
+    }
+    insert_ns = std_time:monotonic_ns() - start;
+
+    i = 1;
+    rank_sum: u64 = 0;
+    start = std_time:monotonic_ns();
+    while i <= size {
+        case std_zset_table:zrank(table, <<i:64/big>>)? of
+            Some(r) -> rank_sum += r;
+            None -> assert(false)
+        end;
+        i += 1;
+    }
+    read_ns = std_time:monotonic_ns() - start;
+    assert(rank_sum == size * (size - 1) / 2);
+
+    i = 1;
+    start = std_time:monotonic_ns();
+    while i <= size {
+        _ = std_zset_table:zincrby(table, <<i:64/big>>, 1.0)?;
+        i += 1;
+    }
+    update_ns = std_time:monotonic_ns() - start;
+    assert(std_zset_table:size(table)? == size);
+
+    start = std_time:monotonic_ns();
+    range_sum = scan_zset_range(table, size)?;
+    traverse_ns = std_time:monotonic_ns() - start;
+    assert(range_sum == sum_keys(size));
+
+    i = 1;
+    start = std_time:monotonic_ns();
+    while i <= size {
+        assert(std_zset_table:zrem(table, <<i:64/big>>)?);
+        i += 1;
+    }
+    delete_ns = std_time:monotonic_ns() - start;
+    assert(std_zset_table:size(table)? == 0);
+    return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
+}
+
+fn sum_bin_values(vals: Vec<Binary>) -> Result<u64, String> {
+    sum: u64 = 0;
+    for bytes in vals { sum += decode_value(bytes)?; }
+    return Ok(sum);
+}
+
+fn scan_bag_lookup(table: u64, size: u64) -> Result<u64, String> {
+    k: u64 = 0;
+    groups = (size + 3) / 4;
+    sum: u64 = 0;
+    while k < groups {
+        vals = std_bag_table:lookup(table, <<k:64/big>>)?;
+        sum += sum_bin_values(vals)?;
+        k += 1;
+    }
+    return Ok(sum);
+}
+
+fn bag_table(size: u64) -> Result<Batch, String> {
+    table = std_bag_table:new(size * 2, size * 256)?;
+    defer { _ = std_bag_table:close(table); }
+    i: u64 = 1;
+    start = std_time:monotonic_ns();
+    while i <= size {
+        k = (i - 1) / 4;
+        _ = std_bag_table:insert(table, <<k:64/big>>, <<i:64/big>>)?;
+        i += 1;
+    }
+    insert_ns = std_time:monotonic_ns() - start;
+
+    i = 1;
+    hits: u64 = 0;
+    start = std_time:monotonic_ns();
+    while i <= size {
+        k = (i - 1) / 4;
+        if std_bag_table:contains(table, <<k:64/big>>, <<i:64/big>>)? -> begin hits += 1; end end
+        i += 1;
+    }
+    read_ns = std_time:monotonic_ns() - start;
+    assert(hits == size);
+
+    start = std_time:monotonic_ns();
+    lookup_sum = scan_bag_lookup(table, size)?;
+    traverse_ns = std_time:monotonic_ns() - start;
+    assert(lookup_sum == sum_keys(size));
+
+    i = 1;
+    start = std_time:monotonic_ns();
+    while i <= size {
+        k = (i - 1) / 4;
+        _ = std_bag_table:delete_object(table, <<k:64/big>>, <<i:64/big>>)?;
+        i += 1;
+    }
+    delete_ns = std_time:monotonic_ns() - start;
+    assert(std_bag_table:size(table)? == 0);
+    return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: None,
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
+}
+
+fn cache_table(size: u64) -> Result<Batch, String> {
+    table = std_cache_table:new(size * 2, size * 256)?;
+    defer { _ = std_cache_table:close(table); }
+    i: u64 = 1;
+    start = std_time:monotonic_ns();
+    while i <= size {
+        _ = std_cache_table:put_ex(table, <<i:64/big>>, <<i:64/big>>, 60000)?;
+        i += 1;
+    }
+    insert_ns = std_time:monotonic_ns() - start;
+
+    i = 1;
+    sum: u64 = 0;
+    start = std_time:monotonic_ns();
+    while i <= size {
+        sum += row_value(std_cache_table:get(table, <<i:64/big>>)?)?;
+        i += 1;
+    }
+    read_ns = std_time:monotonic_ns() - start;
+    assert(sum == sum_keys(size));
+
+    i = 1;
+    touched: u64 = 0;
+    start = std_time:monotonic_ns();
+    while i <= size {
+        if std_cache_table:touch(table, <<i:64/big>>)? -> begin touched += 1; end end
+        i += 1;
+    }
+    update_ns = std_time:monotonic_ns() - start;
+    assert(touched == size);
+
+    i = 1;
+    live: u64 = 0;
+    start = std_time:monotonic_ns();
+    while i <= size {
+        case std_cache_table:ttl(table, <<i:64/big>>)? of
+            Some(ms) -> begin if ms > 0 -> begin live += 1; end end; end;
+            None -> assert(false)
+        end;
+        i += 1;
+    }
+    traverse_ns = std_time:monotonic_ns() - start;
+    assert(live == size);
+
+    i = 1;
+    start = std_time:monotonic_ns();
+    while i <= size {
+        assert(std_cache_table:remove(table, <<i:64/big>>)?);
+        i += 1;
+    }
+    delete_ns = std_time:monotonic_ns() - start;
+    assert(std_cache_table:size(table)? == 0);
+    return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
+}
+
 fn sample(kind: String, size: u64) -> Result<Batch, String> {
     return case kind of
         "vector" -> vector(size);
@@ -932,6 +1119,9 @@ fn sample(kind: String, size: u64) -> Result<Batch, String> {
         "ordered_table_nav" -> ordered_table_nav(size);
         "ordered_table_prefix" -> ordered_table_prefix(size);
         "map_cow" -> map_cow(size);
+        "zset_table" -> zset_table(size);
+        "bag_table" -> bag_table(size);
+        "cache_table" -> cache_table(size);
         _ -> Err("unknown data structure")
     end;
 }

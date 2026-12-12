@@ -322,6 +322,101 @@ impl TreapNode {
             Self::collect_by_score(&n.right, min_ord, max_ord, limit, out);
         }
     }
+
+    fn visit_range<E>(
+        node: &Option<Box<Self>>,
+        base_rank: usize,
+        start: usize,
+        stop: usize,
+        limit: usize,
+        reverse: bool,
+        f: &mut impl FnMut(&SmallBytes, f64) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let Some(root) = node.as_deref() else {
+            return Ok(0);
+        };
+        if limit == 0 || start > stop {
+            return Ok(0);
+        }
+        let mut count = 0usize;
+        let mut stack: Vec<(&Self, usize, bool)> = Vec::with_capacity(64);
+        stack.push((root, base_rank, false));
+        while let Some((n, base, emit_only)) = stack.pop() {
+            if count >= limit {
+                break;
+            }
+            if emit_only {
+                f(&n.member, n.score.0)?;
+                count += 1;
+                continue;
+            }
+            let end_rank = base + n.size - 1;
+            if end_rank < start || base > stop {
+                continue;
+            }
+            if reverse {
+                let right_size = Self::subtree_size(&n.right);
+                let my_rank = base + right_size;
+                if stop > my_rank {
+                    if let Some(l) = n.left.as_deref() {
+                        stack.push((l, my_rank + 1, false));
+                    }
+                }
+                if my_rank >= start && my_rank <= stop {
+                    stack.push((n, my_rank, true));
+                }
+                if start < my_rank {
+                    if let Some(r) = n.right.as_deref() {
+                        stack.push((r, base, false));
+                    }
+                }
+            } else {
+                let left_size = Self::subtree_size(&n.left);
+                let my_rank = base + left_size;
+                if stop > my_rank {
+                    if let Some(r) = n.right.as_deref() {
+                        stack.push((r, my_rank + 1, false));
+                    }
+                }
+                if my_rank >= start && my_rank <= stop {
+                    stack.push((n, my_rank, true));
+                }
+                if start < my_rank {
+                    if let Some(l) = n.left.as_deref() {
+                        stack.push((l, base, false));
+                    }
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    fn visit_by_score<E>(
+        node: &Option<Box<Self>>,
+        min_ord: OrderedScore,
+        max_ord: OrderedScore,
+        limit: usize,
+        count: &mut usize,
+        f: &mut impl FnMut(&SmallBytes, f64) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Some(n) = node.as_ref() else {
+            return Ok(());
+        };
+        if *count >= limit {
+            return Ok(());
+        }
+        if n.score >= min_ord {
+            Self::visit_by_score(&n.left, min_ord, max_ord, limit, count, f)?;
+        }
+        if *count < limit && n.score >= min_ord && n.score <= max_ord {
+            f(&n.member, n.score.0)?;
+            *count += 1;
+        }
+        if *count < limit && n.score <= max_ord {
+            Self::visit_by_score(&n.right, min_ord, max_ord, limit, count, f)?;
+        }
+        Ok(())
+    }
 }
 
 struct ZSetInner {
@@ -563,6 +658,41 @@ impl ZSetTable {
         Ok(out)
     }
 
+    pub fn zrange_for_each<E>(
+        &self,
+        start: usize,
+        stop: usize,
+        max_items: usize,
+        reverse: bool,
+        mut f: impl FnMut(&SmallBytes, f64) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        if start > stop || max_items == 0 {
+            return Ok(0);
+        }
+        let limit = (stop - start).saturating_add(1).min(max_items);
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        TreapNode::visit_range(&guard.root, 0, start, stop, limit, reverse, &mut f)
+    }
+
+    pub fn zrange_by_score_for_each<E>(
+        &self,
+        min_score: f64,
+        max_score: f64,
+        limit: usize,
+        mut f: impl FnMut(&SmallBytes, f64) -> Result<(), E>,
+    ) -> Result<usize, Result<String, E>> {
+        let min_ord = OrderedScore::new(min_score).map_err(Ok)?;
+        let max_ord = OrderedScore::new(max_score).map_err(Ok)?;
+        if min_ord > max_ord || limit == 0 {
+            return Ok(0);
+        }
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut count = 0usize;
+        TreapNode::visit_by_score(&guard.root, min_ord, max_ord, limit, &mut count, &mut f)
+            .map_err(Err)?;
+        Ok(count)
+    }
+
     pub fn clear(&self) -> usize {
         self.clear_detached().0
     }
@@ -748,5 +878,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn zrange_and_by_score_for_each_match_materialized() {
+        let t = ZSetTable::new(1024, 1024 * 1024);
+        for i in 0..64u64 {
+            let member = format!("member-with-long-payload-{i:04}");
+            assert!(t.zadd(member.as_bytes(), (i % 17) as f64 * 1.5).unwrap());
+        }
+        let expected_asc = t.zrange(5, 30, 100);
+        let mut got_asc = Vec::new();
+        let n_asc = t.zrange_for_each::<()>(5, 30, 100, false, |m, s| {
+            got_asc.push((m.to_arc(), s));
+            Ok(())
+        }).unwrap();
+        assert_eq!(n_asc, expected_asc.len());
+        assert_eq!(got_asc, expected_asc);
+
+        let expected_desc = t.zrevrange(3, 25, 100);
+        let mut got_desc = Vec::new();
+        let n_desc = t.zrange_for_each::<()>(3, 25, 100, true, |m, s| {
+            got_desc.push((m.to_arc(), s));
+            Ok(())
+        }).unwrap();
+        assert_eq!(n_desc, expected_desc.len());
+        assert_eq!(got_desc, expected_desc);
+
+        let expected_score = t.zrange_by_score(3.0, 12.0, 20).unwrap();
+        let mut got_score = Vec::new();
+        let n_score = t.zrange_by_score_for_each::<()>(3.0, 12.0, 20, |m, s| {
+            got_score.push((m.to_arc(), s));
+            Ok(())
+        }).unwrap();
+        assert_eq!(n_score, expected_score.len());
+        assert_eq!(got_score, expected_score);
     }
 }
