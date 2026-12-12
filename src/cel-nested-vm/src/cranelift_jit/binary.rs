@@ -616,6 +616,30 @@ pub(super) extern "C" fn jit_binary_pack_u64(
     push_inline_8(ctx, bytes).unwrap_or(0)
 }
 
+#[inline]
+pub(super) extern "C" fn jit_binary_pack_u64_scratch(
+    ctx: *mut JitContext,
+    slot_idx: u8,
+    word: u64,
+    little: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let bytes = if little != 0 { word.to_le_bytes() } else { word.to_be_bytes() };
+    let si = (slot_idx & 1) as usize;
+    let existing = ctx.scratch_bin_handles[si];
+    if existing != u64::MAX {
+        if let Some(CowBinary::Inline { buf, .. }) = ctx.binaries.get_mut(existing as usize) {
+            buf[..8].copy_from_slice(&bytes);
+            return existing;
+        }
+    }
+    let h = push_inline_8(ctx, bytes).unwrap_or(0);
+    if ctx.fault == 0 {
+        ctx.scratch_bin_handles[si] = h;
+    }
+    h
+}
+
 pub(super) extern "C" fn jit_binary_from_const(
     ctx: *mut JitContext,
     const_id: u64,

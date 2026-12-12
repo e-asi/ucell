@@ -2277,6 +2277,32 @@ pub(super) enum DirectTableOp {
     EtsMemberU64,
 }
 
+pub(super) fn fast_table_borrowed_bin_args(callee: &str) -> Option<&'static [usize]> {
+    let fast = FastTableOp::classify(callee);
+    match fast {
+        FastTableOp::OrderedRange => Some(&[1, 2]),
+        FastTableOp::OrderedPrefix
+        | FastTableOp::CacheGet
+        | FastTableOp::CacheRemove
+        | FastTableOp::CacheTtl
+        | FastTableOp::CacheTouch
+        | FastTableOp::BagCount { .. }
+        | FastTableOp::BagDeleteKey { .. }
+        | FastTableOp::BagLookup { .. }
+        | FastTableOp::ZSetZadd
+        | FastTableOp::ZSetZincrby
+        | FastTableOp::ZSetZscore
+        | FastTableOp::ZSetZrem
+        | FastTableOp::ZSetZrank { .. } => Some(&[1]),
+        FastTableOp::CachePut
+        | FastTableOp::CachePutEx
+        | FastTableOp::BagInsert { .. }
+        | FastTableOp::BagContains { .. }
+        | FastTableOp::BagDeleteObject { .. } => Some(&[1, 2]),
+        _ => None,
+    }
+}
+
 pub(super) fn direct_table_op(name: &str) -> Option<DirectTableOp> {
     let callee = celc_async_mir::owned::table_point_callee(name)?;
     Some(match callee {

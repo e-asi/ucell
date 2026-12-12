@@ -63,6 +63,7 @@ pub(super) struct RuntimeHelperIds {
     binary_concat_const: Option<FuncId>,
     binary_pack_u64_concat_const: Option<FuncId>,
     fill_ephemeral_blob: Option<FuncId>,
+    binary_pack_u64_scratch: Option<FuncId>,
     vec_new: Option<FuncId>,
     vec_clone: Option<FuncId>,
     vec_len: Option<FuncId>,
@@ -166,6 +167,7 @@ impl RuntimeHelperIds {
             binary_concat_const: None,
             binary_pack_u64_concat_const: None,
             fill_ephemeral_blob: None,
+            binary_pack_u64_scratch: None,
             vec_new: None,
             vec_clone: None,
             vec_len: None,
@@ -333,6 +335,10 @@ impl RuntimeHelperIds {
     fn id_fill_ephemeral_blob(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.fill_ephemeral_blob.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_fill_ephemeral_blob", &[ptr_ty, types::I8, types::I64, types::I8, types::I64], &[ptr_ty]))
+    }
+    fn id_binary_pack_u64_scratch(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_pack_u64_scratch.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_pack_u64_scratch", &[ptr_ty, types::I8, types::I64, types::I8], &[types::I64]))
     }
     fn id_vec_new(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -656,6 +662,7 @@ pub(super) struct RuntimeHelperRefs<'a> {
     binary_concat_const: Option<FuncRef>,
     binary_pack_u64_concat_const: Option<FuncRef>,
     fill_ephemeral_blob: Option<FuncRef>,
+    binary_pack_u64_scratch: Option<FuncRef>,
     vec_new: Option<FuncRef>,
     vec_clone: Option<FuncRef>,
     vec_len: Option<FuncRef>,
@@ -759,6 +766,7 @@ impl<'a> RuntimeHelperRefs<'a> {
             binary_concat_const: None,
             binary_pack_u64_concat_const: None,
             fill_ephemeral_blob: None,
+            binary_pack_u64_scratch: None,
             vec_new: None,
             vec_clone: None,
             vec_len: None,
@@ -1073,6 +1081,17 @@ impl<'a> RuntimeHelperRefs<'a> {
     }
     #[inline] pub(super) fn call_fill_ephemeral_blob(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
         let fref = self.fill_ephemeral_blob(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_pack_u64_scratch(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_pack_u64_scratch { return r; }
+        let id = self.ids.id_binary_pack_u64_scratch(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_pack_u64_scratch = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_pack_u64_scratch(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_pack_u64_scratch(builder.func);
         builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn vec_new(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
@@ -5665,7 +5684,7 @@ fn find_fused_const_binary_concats(
                     if args.len() == 2
                         && !ephemeral_pack_u64.contains_key(&dest.0)
                         && use_counts[dest.0] == 1
-                        && matches!(name.as_str(), "std::binary::pack_u64" | "std::binary::pack_i64") =>
+                        && matches!(super::codecs::operation(name), Some(super::codecs::Codec::Value(celc_parser::value_builtins::ValueBuiltin::BinaryPackU64))) =>
                 {
                     pack_defs.insert(dest.0, (args[0], args[1]));
                 }
@@ -5763,6 +5782,119 @@ fn find_fused_const_binary_concats(
         fused.remove(&k);
     }
     (fused, skipped, eph_blobs)
+}
+
+
+fn find_scratch_pack_u64_for_fast_table(
+    func: &Function,
+    ephemeral_pack_u64: &std::collections::HashMap<usize, (Reg, Reg)>,
+    fused_skips: &std::collections::HashSet<usize>,
+) -> std::collections::HashMap<usize, u8> {
+    let mut use_counts = vec![0u32; func.kinds.len()];
+    for block in &func.blocks {
+        for op in &block.operations {
+            for r in celc_mir::nested::operand_iter(op) {
+                if r.0 < use_counts.len() {
+                    use_counts[r.0] = use_counts[r.0].saturating_add(1);
+                }
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                if r.0 < use_counts.len() { use_counts[r.0] = use_counts[r.0].saturating_add(1); }
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    if r.0 < use_counts.len() { use_counts[r.0] = use_counts[r.0].saturating_add(1); }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut result = std::collections::HashMap::new();
+    for block in &func.blocks {
+        // Track pending single-use pack_u64 defs in this block that have not been crossed by an intervening non-pack Call.
+        let mut pending: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for op in &block.operations {
+            match op {
+                Op::Call { dest, name, args }
+                    if args.len() == 2
+                        && !ephemeral_pack_u64.contains_key(&dest.0)
+                        && !fused_skips.contains(&dest.0)
+                        && use_counts[dest.0] == 1
+                        && matches!(name.as_str(), "std::binary::pack_u64" | "std::binary::pack_i64") =>
+                {
+                    pending.insert(dest.0);
+                }
+                Op::Call { name, args, .. } | Op::CallUnit { name, args } => {
+                    if let Some(bin_indices) = super::host_call::fast_table_borrowed_bin_args(name) {
+                        for (slot, &arg_idx) in bin_indices.iter().enumerate() {
+                            if let Some(&r) = args.get(arg_idx) {
+                                if pending.remove(&r.0) {
+                                    result.insert(r.0, (slot & 1) as u8);
+                                }
+                            }
+                        }
+                    }
+                    // Any call clears remaining pending defs to guarantee scratch slot isolation.
+                    pending.clear();
+                }
+                _ => {}
+            }
+        }
+    }
+    result
+}
+
+fn find_elided_binary_slice_lens(
+    func: &Function,
+) -> (std::collections::HashSet<usize>, std::collections::HashMap<usize, (Reg, Reg, Reg)>) {
+    let mut use_counts = vec![0u32; func.kinds.len()];
+    for block in &func.blocks {
+        for op in &block.operations {
+            for r in celc_mir::nested::operand_iter(op) {
+                if r.0 < use_counts.len() {
+                    use_counts[r.0] = use_counts[r.0].saturating_add(1);
+                }
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                if r.0 < use_counts.len() { use_counts[r.0] = use_counts[r.0].saturating_add(1); }
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    if r.0 < use_counts.len() { use_counts[r.0] = use_counts[r.0].saturating_add(1); }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut skipped_slices = std::collections::HashSet::new();
+    let mut len_map = std::collections::HashMap::new();
+    for block in &func.blocks {
+        let mut slice_defs: std::collections::HashMap<usize, (Reg, Reg, Reg)> = std::collections::HashMap::new();
+        for op in &block.operations {
+            match op {
+                Op::Slice { dest, source, start, end }
+                    if func.kinds[source.0] == ValueShape::Binary
+                        && func.kinds[start.0] == ValueShape::U64
+                        && func.kinds[end.0] == ValueShape::U64
+                        && use_counts[dest.0] == 1 =>
+                {
+                    slice_defs.insert(dest.0, (*source, *start, *end));
+                }
+                Op::Len { dest, source } => {
+                    if let Some(triple) = slice_defs.remove(&source.0) {
+                        skipped_slices.insert(source.0);
+                        len_map.insert(dest.0, triple);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (skipped_slices, len_map)
 }
 
 #[allow(clippy::vec_box)]
@@ -5986,6 +6118,8 @@ pub(super) fn compile_function(
     let (skip_div_rems, div_cmps) = find_divisibility_rems(func);
     let ephemeral_pack_u64 = find_ephemeral_pack_u64(func);
     let (fused_const_bin_concats, fused_const_bin_skips, ephemeral_blobs) = find_fused_const_binary_concats(func, &ephemeral_pack_u64, const_bytes);
+    let scratch_pack_u64 = find_scratch_pack_u64_for_fast_table(func, &ephemeral_pack_u64, &fused_const_bin_skips);
+    let (elided_bin_slices, elided_bin_slice_lens) = find_elided_binary_slice_lens(func);
     const INLINE_BUDGET_LIMIT: usize = 640;
     let ephemeral_packed_regs = find_ephemeral_packed_binaries(func, functions, &callee_refs, INLINE_BUDGET_LIMIT);
     let mut ephemeral_packed_bins: HashMap<Reg, (ClifVal, usize)> = HashMap::new();
@@ -8257,7 +8391,12 @@ pub(super) fn compile_function(
                             } else {
                                 builder.ins().ireduce(types::I8, little_raw)
                             };
-                            let call = helpers.call_binary_pack_u64(&mut builder, &[ctx_ptr, word, little]);
+                            let call = if let Some(&slot_idx) = scratch_pack_u64.get(&dest.0) {
+                                let sidx = builder.ins().iconst(types::I8, i64::from(slot_idx));
+                                helpers.call_binary_pack_u64_scratch(&mut builder, &[ctx_ptr, sidx, word, little])
+                            } else {
+                                helpers.call_binary_pack_u64(&mut builder, &[ctx_ptr, word, little])
+                            };
                             let handle = builder.inst_results(call)[0];
                             super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
                             regs[dest.0] = vec![handle];
@@ -8653,6 +8792,31 @@ pub(super) fn compile_function(
                             Op::VecRemove { .. } => st.vec_remove_c += 1,
                             Op::MapGet { .. } | Op::MapPut { .. } | Op::MapRemove { .. } => st.map_ops_c += 1,
                             _ => {}
+                        }
+                    }
+                    if let Op::Slice { dest, .. } = other {
+                        if elided_bin_slices.contains(&dest.0) {
+                            let zero = builder.ins().iconst(types::I64, 0);
+                            regs[dest.0] = vec![zero];
+                            continue;
+                        }
+                    }
+                    if let Op::Len { dest, .. } = other {
+                        if let Some(&(src_reg, start_reg, end_reg)) = elided_bin_slice_lens.get(&dest.0) {
+                            let h = regs[src_reg.0][0];
+                            let hdrs = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_BINARY_HEADERS_PTR);
+                            let off = builder.ins().ishl_imm(h, 4);
+                            let addr = builder.ins().iadd(hdrs, off);
+                            let blen = builder.ins().load(types::I64, MemFlags::trusted(), addr, 8);
+                            let st = regs[start_reg.0][0];
+                            let en = regs[end_reg.0][0];
+                            let bad1 = builder.ins().icmp(IntCC::UnsignedGreaterThan, st, en);
+                            let bad2 = builder.ins().icmp(IntCC::UnsignedGreaterThan, en, blen);
+                            let bad = builder.ins().bor(bad1, bad2);
+                            super::ops::trap_if(&mut builder, bad, fault_block, super::FAULT_INVALID_VALUE);
+                            let diff = builder.ins().isub(en, st);
+                            regs[dest.0] = vec![diff];
+                            continue;
                         }
                     }
                     if let Op::Const { dest, .. } = other {
