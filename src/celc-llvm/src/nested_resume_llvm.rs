@@ -340,7 +340,7 @@ impl<'a> Emitter<'a>{
      Op::VecRemove{..}|Op::Capacity{..}|Op::Clone{..}|Op::VecExtend{..}|
      Op::VecTruncate{..}|Op::VecReverse{..}|Op::VecSwap{..}|Op::TextSplice{..}|
      Op::TextTruncate{..}|Op::TextQuery{..}|Op::MapNew{..}|Op::MapPut{..}|Op::MapGet{..}|
-     Op::BinaryNew{..}|Op::BinaryPush{..}|Op::MapRemove{..}|Op::BinaryConcat{..}){
+     Op::BinaryNew{..}|Op::BinaryPush{..}|Op::MapRemove{..}|Op::BinaryConcat{..}|Op::Const{value:celc_mir::sum_layout::Value::Bytes(_),..}){
    return fail("native Actor continuation does not support array/slice/text operations");
   }
   if matches!(op,Op::Record{..}|Op::Field{..}|Op::WithField{..}){
@@ -550,7 +550,7 @@ pub fn emit_function(f:&Function)->Result<NativeStateMachine>{
      Op::VecRemove{..}|Op::Capacity{..}|Op::Clone{..}|Op::VecExtend{..}|
      Op::VecTruncate{..}|Op::VecReverse{..}|Op::VecSwap{..}|Op::TextSplice{..}|
      Op::TextTruncate{..}|Op::TextQuery{..}|Op::MapNew{..}|Op::MapPut{..}|Op::MapGet{..}|
-     Op::BinaryNew{..}|Op::BinaryPush{..}|Op::MapRemove{..}|Op::BinaryConcat{..}))){
+     Op::BinaryNew{..}|Op::BinaryPush{..}|Op::MapRemove{..}|Op::BinaryConcat{..}|Op::Const{value:celc_mir::sum_layout::Value::Bytes(_),..}))){
   return fail("native Actor continuation does not support array/slice/text operations");
  }
  if f.blocks.iter().any(|block|block.operations.iter()

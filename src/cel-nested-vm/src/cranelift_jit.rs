@@ -170,6 +170,8 @@ pub(super) struct JitContext<'a> {
     host_heap_ops: *const host_heap::Operations,
     host_calls: *const host_call::Calls,
     pub const_texts: *const Vec<String>,
+    pub const_bytes: *const Vec<std::sync::Arc<[u8]>>,
+    pub(in crate::cranelift_jit) ephemeral_blob_bufs: [Vec<u8>; 2],
     clone_plans: *const Vec<ClonePlan>,
     pub texts: Vec<String>,
     pub(in crate::cranelift_jit) text_fast_handle: u64,
@@ -1286,6 +1288,7 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
                 if !matches!(
                     (&func.kinds[dest.0], value),
                     (ValueShape::Text | ValueShape::HeapText, Value::Text(_))
+                        | (ValueShape::Binary, Value::Bytes(_))
                 ) {
                     let mut tmp = Vec::new();
                     encode_value(&func.kinds[dest.0], value, &mut tmp)?;
@@ -1679,6 +1682,7 @@ pub(crate) struct CompiledProgram {
     _module: CodeMemory,
     entries: HashMap<String, EntryInfo>,
     const_texts: Vec<String>,
+    const_bytes: Vec<std::sync::Arc<[u8]>>,
     #[allow(clippy::vec_box)]
     _dispatch_tables: Vec<Box<branches::DispatchTable>>,
     clone_plans: Vec<ClonePlan>,
@@ -1911,6 +1915,10 @@ impl CompiledProgram {
                 "cel_jit_binary_slice" => Some(binary::jit_binary_slice as *const u8),
                 "cel_jit_binary_slice_u64_moved" => Some(binary::jit_binary_slice_u64_moved as *const u8),
                 "cel_jit_binary_pack_u64" => Some(binary::jit_binary_pack_u64 as *const u8),
+                "cel_jit_binary_from_const" => Some(binary::jit_binary_from_const as *const u8),
+                "cel_jit_binary_concat_const" => Some(binary::jit_binary_concat_const as *const u8),
+                "cel_jit_binary_pack_u64_concat_const" => Some(binary::jit_binary_pack_u64_concat_const as *const u8),
+                "cel_jit_fill_ephemeral_blob" => Some(binary::jit_fill_ephemeral_blob as *const u8),
                 "cel_jit_vec_new" => Some(vec::jit_vec_new as *const u8),
                 "cel_jit_vec_clone" => Some(vec::jit_vec_clone as *const u8),
                 "cel_jit_vec_len" => Some(vec::jit_vec_len as *const u8),
@@ -2049,6 +2057,7 @@ impl CompiledProgram {
         let mut trampoline_ids: Vec<(String, FuncId, &Function)> = Vec::with_capacity(names.len());
         let mut ctx = module.make_context();
         let mut const_texts = Vec::new();
+        let mut const_bytes = Vec::new();
         let mut dispatch_tables = Vec::new();
         let mut clone_shapes: Vec<ValueShape> = Vec::new();
         let carrier_abi = has_carrier_abi(root);
@@ -2087,6 +2096,7 @@ impl CompiledProgram {
                 &mut helpers,
                 &mut fn_ctx,
                 &mut const_texts,
+                &mut const_bytes,
                 &mut dispatch_tables,
                 &mut clone_shapes,
                 use_host_cells.then_some(&mut host_heap_ops),
@@ -2133,6 +2143,7 @@ impl CompiledProgram {
             host_calls,
             entries,
             const_texts,
+            const_bytes,
             _dispatch_tables: dispatch_tables,
             clone_plans: clone_shapes.iter().map(ClonePlan::new).collect::<Option<_>>().ok_or_else(|| "unsupported clone layout".to_owned())?,
         })
@@ -2471,6 +2482,8 @@ impl CompiledProgram {
             host_heap_ops: &self.host_heap_ops,
             host_calls: &self.host_calls,
             const_texts: &self.const_texts,
+            const_bytes: &self.const_bytes,
+            ephemeral_blob_bufs: [Vec::new(), Vec::new()],
             clone_plans: &self.clone_plans,
             texts: Vec::new(),
             text_fast_handle: u64::MAX,

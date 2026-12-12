@@ -616,6 +616,126 @@ pub(super) extern "C" fn jit_binary_pack_u64(
     push_inline_8(ctx, bytes).unwrap_or(0)
 }
 
+pub(super) extern "C" fn jit_binary_from_const(
+    ctx: *mut JitContext,
+    const_id: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if ctx.const_bytes.is_null() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let pool = unsafe { &*ctx.const_bytes };
+    let Some(shared) = pool.get(const_id as usize) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let slice: &[u8] = shared.as_ref();
+    if slice.len() <= INLINE_BIN_CAP {
+        return push_inline_n(ctx, slice).unwrap_or(0);
+    }
+    let len = slice.len();
+    push_view(ctx, CowBinary::ArcSlice {
+        data: shared.clone(),
+        start: 0,
+        end: len,
+    }).unwrap_or(0)
+}
+
+pub(super) extern "C" fn jit_binary_concat_const(
+    ctx: *mut JitContext,
+    left: u64,
+    const_id: u64,
+    moved: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if ctx.const_bytes.is_null() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let pool = unsafe { &*ctx.const_bytes };
+    let Some(shared) = pool.get(const_id as usize) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let tail: &[u8] = shared.as_ref();
+    let l_idx = left as usize;
+    if moved != 0 {
+        if let Some(res) = try_append_bytes_in_place(ctx, l_idx, tail) {
+            return res;
+        }
+    }
+    append_bytes_persistent(ctx, l_idx, tail)
+}
+
+pub(super) extern "C" fn jit_fill_ephemeral_blob(
+    ctx: *mut JitContext,
+    slot_idx: u8,
+    word: u64,
+    little: u8,
+    const_id: u64,
+) -> *const u8 {
+    let ctx = unsafe { &mut *ctx };
+    let pool = unsafe { &*ctx.const_bytes };
+    let tail: &[u8] = pool[const_id as usize].as_ref();
+    let total = 8 + tail.len();
+    let buf = &mut ctx.ephemeral_blob_bufs[(slot_idx & 1) as usize];
+    if buf.len() != total {
+        buf.resize(total, 0);
+        // Copy tail once when buffer size changes, or always copy tail if const_id varies
+    }
+    let wbytes = if little != 0 { word.to_le_bytes() } else { word.to_be_bytes() };
+    unsafe {
+        std::ptr::copy_nonoverlapping(wbytes.as_ptr(), buf.as_mut_ptr(), 8);
+        std::ptr::copy_nonoverlapping(tail.as_ptr(), buf.as_mut_ptr().add(8), tail.len());
+    }
+    buf.as_ptr()
+}
+
+pub(super) extern "C" fn jit_binary_pack_u64_concat_const(
+    ctx: *mut JitContext,
+    word: u64,
+    little: u8,
+    const_id: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if ctx.const_bytes.is_null() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let pool = unsafe { &*ctx.const_bytes };
+    let Some(shared) = pool.get(const_id as usize) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let tail: &[u8] = shared.as_ref();
+    let wbytes = if little != 0 { word.to_le_bytes() } else { word.to_be_bytes() };
+    let Some(total) = 8usize.checked_add(tail.len()) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    if total > max_heap_bytes() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    if total <= INLINE_BIN_CAP {
+        let mut buf = [0u8; INLINE_BIN_CAP];
+        buf[..8].copy_from_slice(&wbytes);
+        buf[8..total].copy_from_slice(tail);
+        return push_inline_buf(ctx, buf, total).unwrap_or(0);
+    }
+    let Some(mut owned) = try_alloc_vec(ctx, total) else {
+        return 0;
+    };
+    owned.extend_from_slice(&wbytes);
+    owned.extend_from_slice(tail);
+    push_view(ctx, CowBinary::Shared {
+        data: SharedBytes::new(owned),
+        start: 0,
+        end: total,
+    }).unwrap_or(0)
+}
+
 #[inline]
 pub(super) fn push_slice(ctx: &mut JitContext, bytes: &[u8]) -> Option<u64> {
     if bytes.len() == 8 {

@@ -1881,6 +1881,25 @@ impl Writer{
      let destination=self.byte_pointer(&pointer,"24");self.copy_bytes(&destination,&literal,&length);
      self.finish_pointer(*dest,&pointer);return Ok(());
     }
+    if let (ValueShape::Binary,Value::Bytes(raw_bytes))=(shape,value){
+     let length=raw_bytes.len().to_string();
+     let pointer=self.allocate_heap(shape,&length,&length)?;
+     if !raw_bytes.is_empty(){
+      let literal=format!("@.{}.{}",self.literal_prefix,self.literals.len());
+      let arr_ty=format!("[{} x i8]",raw_bytes.len());
+      let mut contents=String::with_capacity(raw_bytes.len()*3+4);
+      contents.push_str("c\"");
+      for &b in raw_bytes.as_slice(){
+       use std::fmt::Write;
+       let _=write!(contents,"\\{:02X}",b);
+      }
+      contents.push('"');
+      self.literals.push(format!("{literal} = private unnamed_addr constant {arr_ty} {contents}"));
+      let destination=self.byte_pointer(&pointer,"24");
+      self.copy_bytes(&destination,&literal,&length);
+     }
+     self.finish_pointer(*dest,&pointer);return Ok(());
+    }
     match value{
      Value::I64(n)=>self.line(format!(
       "{} = add {} 0, {n}",reg(*dest),ty(kind(*dest)?)?

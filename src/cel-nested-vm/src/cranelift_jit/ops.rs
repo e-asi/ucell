@@ -259,6 +259,7 @@ pub(super) fn lower_op(
     helpers: &mut RuntimeHelperRefs<'_>,
     moved: bool,
     const_texts: &mut Vec<String>,
+    const_bytes: &mut Vec<std::sync::Arc<[u8]>>,
     clone_shapes: &mut Vec<ValueShape>,
     index_read: IndexRead,
 ) -> Result<(), String> {
@@ -405,6 +406,7 @@ pub(super) fn lower_op(
         helpers,
         moved,
         const_texts,
+        const_bytes,
         clone_shapes,
         index_read,
     )? {
@@ -424,6 +426,7 @@ fn lower_single_op(
     helpers: &mut RuntimeHelperRefs<'_>,
     moved: bool,
     const_texts: &mut Vec<String>,
+    const_bytes: &mut Vec<std::sync::Arc<[u8]>>,
     clone_shapes: &mut Vec<ValueShape>,
     index_read: IndexRead,
 ) -> Result<Option<(Reg, Vec<ClifVal>)>, String> {
@@ -439,6 +442,20 @@ fn lower_single_op(
                     pos
                 };
                 let handle = builder.ins().iconst(types::I64, (id | CONST_TEXT_TAG) as i64);
+                return Ok(Some((*dest, vec![handle])));
+            }
+            if let (ValueShape::Binary, Value::Bytes(bytes)) = (shape, value) {
+                let id = if let Some(pos) = const_bytes.iter().position(|existing| existing.as_ref() == bytes.as_slice()) {
+                    pos as u64
+                } else {
+                    let pos = const_bytes.len() as u64;
+                    const_bytes.push(std::sync::Arc::<[u8]>::from(bytes.as_slice()));
+                    pos
+                };
+                let id_val = builder.ins().iconst(types::I64, id as i64);
+                let call = helpers.call_binary_from_const(builder, &[ctx_ptr, id_val]);
+                let handle = builder.inst_results(call)[0];
+                check_ctx_fault(builder, ctx_ptr, fault_block);
                 return Ok(Some((*dest, vec![handle])));
             }
             let layout = ShapeLayout::of(shape).ok_or("unsupported const shape")?;

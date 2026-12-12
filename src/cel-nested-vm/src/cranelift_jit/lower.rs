@@ -59,6 +59,10 @@ pub(super) struct RuntimeHelperIds {
     binary_slice: Option<FuncId>,
     binary_slice_u64_moved: Option<FuncId>,
     binary_pack_u64: Option<FuncId>,
+    binary_from_const: Option<FuncId>,
+    binary_concat_const: Option<FuncId>,
+    binary_pack_u64_concat_const: Option<FuncId>,
+    fill_ephemeral_blob: Option<FuncId>,
     vec_new: Option<FuncId>,
     vec_clone: Option<FuncId>,
     vec_len: Option<FuncId>,
@@ -158,6 +162,10 @@ impl RuntimeHelperIds {
             binary_slice: None,
             binary_slice_u64_moved: None,
             binary_pack_u64: None,
+            binary_from_const: None,
+            binary_concat_const: None,
+            binary_pack_u64_concat_const: None,
+            fill_ephemeral_blob: None,
             vec_new: None,
             vec_clone: None,
             vec_len: None,
@@ -309,6 +317,22 @@ impl RuntimeHelperIds {
     fn id_binary_pack_u64(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.binary_pack_u64.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_pack_u64", &[ptr_ty, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_binary_from_const(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_from_const.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_from_const", &[ptr_ty, types::I64], &[types::I64]))
+    }
+    fn id_binary_concat_const(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_concat_const.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_concat_const", &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_binary_pack_u64_concat_const(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_pack_u64_concat_const.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_pack_u64_concat_const", &[ptr_ty, types::I64, types::I8, types::I64], &[types::I64]))
+    }
+    fn id_fill_ephemeral_blob(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.fill_ephemeral_blob.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_fill_ephemeral_blob", &[ptr_ty, types::I8, types::I64, types::I8, types::I64], &[ptr_ty]))
     }
     fn id_vec_new(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -628,6 +652,10 @@ pub(super) struct RuntimeHelperRefs<'a> {
     binary_slice: Option<FuncRef>,
     binary_slice_u64_moved: Option<FuncRef>,
     binary_pack_u64: Option<FuncRef>,
+    binary_from_const: Option<FuncRef>,
+    binary_concat_const: Option<FuncRef>,
+    binary_pack_u64_concat_const: Option<FuncRef>,
+    fill_ephemeral_blob: Option<FuncRef>,
     vec_new: Option<FuncRef>,
     vec_clone: Option<FuncRef>,
     vec_len: Option<FuncRef>,
@@ -727,6 +755,10 @@ impl<'a> RuntimeHelperRefs<'a> {
             binary_slice: None,
             binary_slice_u64_moved: None,
             binary_pack_u64: None,
+            binary_from_const: None,
+            binary_concat_const: None,
+            binary_pack_u64_concat_const: None,
+            fill_ephemeral_blob: None,
             vec_new: None,
             vec_clone: None,
             vec_len: None,
@@ -997,6 +1029,50 @@ impl<'a> RuntimeHelperRefs<'a> {
     }
     #[inline] pub(super) fn call_binary_pack_u64(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
         let fref = self.binary_pack_u64(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_from_const(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_from_const { return r; }
+        let id = self.ids.id_binary_from_const(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_from_const = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_from_const(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_from_const(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_concat_const(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_concat_const { return r; }
+        let id = self.ids.id_binary_concat_const(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_concat_const = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_concat_const(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_concat_const(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_pack_u64_concat_const(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_pack_u64_concat_const { return r; }
+        let id = self.ids.id_binary_pack_u64_concat_const(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_pack_u64_concat_const = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_pack_u64_concat_const(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_pack_u64_concat_const(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn fill_ephemeral_blob(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.fill_ephemeral_blob { return r; }
+        let id = self.ids.id_fill_ephemeral_blob(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.fill_ephemeral_blob = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_fill_ephemeral_blob(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.fill_ephemeral_blob(builder.func);
         builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn vec_new(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
@@ -2669,6 +2745,7 @@ fn try_emit_branchless_scalar_leaf(
     fault: Block,
     helpers: &mut RuntimeHelperRefs<'_>,
     texts: &mut Vec<String>,
+    const_bytes: &mut Vec<std::sync::Arc<[u8]>>,
     shapes: &mut Vec<ValueShape>,
 ) -> Result<Option<Vec<ClifVal>>, String> {
     use celc_mir::nested::{Binary, Unary};
@@ -2780,6 +2857,7 @@ fn try_emit_branchless_scalar_leaf(
         fault: Block,
         helpers: &mut RuntimeHelperRefs<'_>,
         texts: &mut Vec<String>,
+        const_bytes: &mut Vec<std::sync::Arc<[u8]>>,
         shapes: &mut Vec<ValueShape>,
     ) -> Result<ClifVal, String> {
         let blk = &leaf.blocks[b_idx];
@@ -2812,22 +2890,22 @@ fn try_emit_branchless_scalar_leaf(
             } else if let Op::Clone { dest, source } = op {
                 constants[dest.0] = constants[source.0];
             }
-            lower_op(builder, leaf, op, values, constants, ctx, fault, helpers, false, texts, shapes, Default::default())?;
+            lower_op(builder, leaf, op, values, constants, ctx, fault, helpers, false, texts, const_bytes, shapes, Default::default())?;
         }
         match blk.exit {
             Some(Exit::Return(r)) => Ok(values[r.0][0]),
-            Some(Exit::Jump(t)) => eval_tree(builder, leaf, t.0, values, constants, leaf_safe_ops, ctx, fault, helpers, texts, shapes),
+            Some(Exit::Jump(t)) => eval_tree(builder, leaf, t.0, values, constants, leaf_safe_ops, ctx, fault, helpers, texts, const_bytes, shapes),
             Some(Exit::Branch { condition, yes, no }) => {
                 let cond = values[condition.0][0];
-                let yv = eval_tree(builder, leaf, yes.0, values, constants, leaf_safe_ops, ctx, fault, helpers, texts, shapes)?;
-                let nv = eval_tree(builder, leaf, no.0, values, constants, leaf_safe_ops, ctx, fault, helpers, texts, shapes)?;
+                let yv = eval_tree(builder, leaf, yes.0, values, constants, leaf_safe_ops, ctx, fault, helpers, texts, const_bytes, shapes)?;
+                let nv = eval_tree(builder, leaf, no.0, values, constants, leaf_safe_ops, ctx, fault, helpers, texts, const_bytes, shapes)?;
                 Ok(builder.ins().select(cond, yv, nv))
             }
             _ => Err("invalid branchless leaf exit".into()),
         }
     }
 
-    let res = eval_tree(builder, leaf, 0, values, constants, leaf_safe_ops, ctx, fault, helpers, texts, shapes)?;
+    let res = eval_tree(builder, leaf, 0, values, constants, leaf_safe_ops, ctx, fault, helpers, texts, const_bytes, shapes)?;
     Ok(Some(vec![res]))
 }
 
@@ -2842,7 +2920,7 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
     ephemeral_packed_out: Option<&mut Option<(ClifVal, usize)>>,
     ctx: ClifVal, fault: Block,
     helpers: &mut RuntimeHelperRefs<'_>, host_calls: &mut super::host_call::Calls,
-    texts: &mut Vec<String>, shapes: &mut Vec<ValueShape>,
+    texts: &mut Vec<String>, const_bytes: &mut Vec<std::sync::Arc<[u8]>>, shapes: &mut Vec<ValueShape>,
 ) -> Result<Vec<ClifVal>, String> {
     let mut values = vec![Vec::new(); leaf.kinds.len()];
     let mut constants = vec![None; leaf.kinds.len()];
@@ -2871,7 +2949,7 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
         None,
     );
     if let Some(res) = try_emit_branchless_scalar_leaf(
-        builder, leaf, &mut values, &mut constants, &leaf_safe_ops, ctx, fault, helpers, texts, shapes,
+        builder, leaf, &mut values, &mut constants, &leaf_safe_ops, ctx, fault, helpers, texts, const_bytes, shapes,
     )? {
         return Ok(res);
     }
@@ -2934,7 +3012,7 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
                     }
                     lower_op(
                         builder, leaf, op, &mut values, &constants,
-                        ctx, fault, helpers, false, texts, shapes, Default::default(),
+                        ctx, fault, helpers, false, texts, const_bytes, shapes, Default::default(),
                     )?;
                 }
             }
@@ -3230,7 +3308,7 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
                             builder, sub_leaf, call_args, &values, &constants, &leaf_range_info,
                             &param_bin_hdrs, &param_packed_bins, functions,
                             sub_depth_val.unwrap_or(caller_depth), next_inline_var, None,
-                            ctx, fault, helpers, host_calls, texts, shapes,
+                            ctx, fault, helpers, host_calls, texts, const_bytes, shapes,
                         )?;
                         continue;
                     }
@@ -3308,7 +3386,7 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
             } else {
                 Default::default()
             };
-            lower_op(builder, leaf, op, &mut values, &constants, ctx, fault, helpers, false, texts, shapes, idx_read)?;
+            lower_op(builder, leaf, op, &mut values, &constants, ctx, fault, helpers, false, texts, const_bytes, shapes, idx_read)?;
         }
         match body.exit {
             Some(Exit::Return(r)) if single => return Ok(values[r.0].clone()),
@@ -5164,12 +5242,30 @@ fn emit_binary_slice_args(
     builder: &mut FunctionBuilder,
     reg: Reg,
     slot: Option<cranelift_codegen::ir::StackSlot>,
+    blob_slot_idx: u8,
     regs: &[Vec<ClifVal>],
     const_ints: &[Option<u64>],
     ephemeral_pack_u64: &std::collections::HashMap<usize, (Reg, Reg)>,
+    ephemeral_blobs: &std::collections::HashMap<usize, (Reg, Reg, u64, usize)>,
+    helpers: &mut RuntimeHelperRefs<'_>,
     ctx_ptr: ClifVal,
     ptr_ty: cranelift_codegen::ir::Type,
 ) -> (ClifVal, ClifVal) {
+    if let Some(&(word_reg, little_reg, const_id, total_len)) = ephemeral_blobs.get(&reg.0) {
+        let sidx = builder.ins().iconst(types::I8, i64::from(blob_slot_idx));
+        let word = regs[word_reg.0][0];
+        let l_raw = regs[little_reg.0][0];
+        let little = if builder.func.dfg.value_type(l_raw) == types::I8 {
+            l_raw
+        } else {
+            builder.ins().ireduce(types::I8, l_raw)
+        };
+        let cid = builder.ins().iconst(types::I64, const_id as i64);
+        let call = helpers.call_fill_ephemeral_blob(builder, &[ctx_ptr, sidx, word, little, cid]);
+        let ptr = builder.inst_results(call)[0];
+        let len = builder.ins().iconst(ptr_ty, total_len as i64);
+        return (ptr, len);
+    }
     if let (Some(&(word_reg, little_reg)), Some(ss)) = (ephemeral_pack_u64.get(&reg.0), slot) {
         let word = regs[word_reg.0][0];
         let bytes_word = match const_ints[little_reg.0] {
@@ -5518,6 +5614,157 @@ impl JitLowerStats {
     }
 }
 
+
+enum FusedConstBinConcat {
+    LeftConst { left: Reg, const_id: u64 },
+    PackU64Const { word: Reg, little: Reg, const_id: u64 },
+}
+
+fn find_fused_const_binary_concats(
+    func: &Function,
+    ephemeral_pack_u64: &std::collections::HashMap<usize, (Reg, Reg)>,
+    const_bytes: &mut Vec<std::sync::Arc<[u8]>>,
+) -> (std::collections::HashMap<usize, FusedConstBinConcat>, std::collections::HashSet<usize>, std::collections::HashMap<usize, (Reg, Reg, u64, usize)>) {
+    let mut use_counts = vec![0u32; func.kinds.len()];
+    for block in &func.blocks {
+        for op in &block.operations {
+            for r in celc_mir::nested::operand_iter(op) {
+                if r.0 < use_counts.len() {
+                    use_counts[r.0] = use_counts[r.0].saturating_add(1);
+                }
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) => {
+                if r.0 < use_counts.len() { use_counts[r.0] = use_counts[r.0].saturating_add(1); }
+            }
+            Some(Exit::Branch { condition, .. }) => {
+                if condition.0 < use_counts.len() { use_counts[condition.0] = use_counts[condition.0].saturating_add(1); }
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    if r.0 < use_counts.len() { use_counts[r.0] = use_counts[r.0].saturating_add(1); }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut fused = std::collections::HashMap::new();
+    let mut skipped = std::collections::HashSet::new();
+    for block in &func.blocks {
+        let mut const_defs: std::collections::HashMap<usize, &celc_mir::sum_layout::SharedBytes> = std::collections::HashMap::new();
+        let mut pack_defs: std::collections::HashMap<usize, (Reg, Reg)> = std::collections::HashMap::new();
+        for op in &block.operations {
+            match op {
+                Op::Const { dest, value: celc_mir::sum_layout::Value::Bytes(bytes) }
+                    if func.kinds[dest.0] == ValueShape::Binary && use_counts[dest.0] == 1 =>
+                {
+                    const_defs.insert(dest.0, bytes);
+                }
+                Op::Call { dest, name, args }
+                    if args.len() == 2
+                        && !ephemeral_pack_u64.contains_key(&dest.0)
+                        && use_counts[dest.0] == 1
+                        && matches!(name.as_str(), "std::binary::pack_u64" | "std::binary::pack_i64") =>
+                {
+                    pack_defs.insert(dest.0, (args[0], args[1]));
+                }
+                Op::BinaryConcat { dest, left, right }
+                    if *left != *right && const_defs.contains_key(&right.0) =>
+                {
+                    let bytes = const_defs.remove(&right.0).unwrap();
+                    let const_id = if let Some(pos) = const_bytes.iter().position(|e| e.as_ref() == bytes.as_slice()) {
+                        pos as u64
+                    } else {
+                        let pos = const_bytes.len() as u64;
+                        const_bytes.push(std::sync::Arc::<[u8]>::from(bytes.as_slice()));
+                        pos
+                    };
+                    skipped.insert(right.0);
+                    if let Some((word, little)) = pack_defs.remove(&left.0) {
+                        skipped.insert(left.0);
+                        fused.insert(dest.0, FusedConstBinConcat::PackU64Const { word, little, const_id });
+                    } else {
+                        fused.insert(dest.0, FusedConstBinConcat::LeftConst { left: *left, const_id });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Identify PackU64Const concats used solely as DirectTableOp binary args in the same block (<= 4096B).
+    let mut eph_cand: std::collections::HashMap<usize, (usize, Reg, Reg, u64, usize)> = std::collections::HashMap::new();
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for op in &block.operations {
+            if let Op::BinaryConcat { dest, .. } = op {
+                if let Some(FusedConstBinConcat::PackU64Const { word, little, const_id }) = fused.get(&dest.0) {
+                    let total_len = 8 + const_bytes[*const_id as usize].len();
+                    if total_len <= 4096 && use_counts[dest.0] == 1 {
+                        eph_cand.insert(dest.0, (bi, *word, *little, *const_id, total_len));
+                    }
+                }
+            }
+        }
+    }
+    if !eph_cand.is_empty() {
+        use super::host_call::DirectTableOp;
+        for (bi, block) in func.blocks.iter().enumerate() {
+            for op in &block.operations {
+                match op {
+                    Op::Call { name, args, .. } | Op::CallUnit { name, args }
+                        if super::host_call::direct_table_op(name).is_some() =>
+                    {
+                        let dop = super::host_call::direct_table_op(name).unwrap();
+                        let bin_indices: &[usize] = match dop {
+                            DirectTableOp::PdictGet | DirectTableOp::PdictErase => &[0],
+                            DirectTableOp::PdictPut => &[0, 1],
+                            DirectTableOp::TableGet { .. }
+                            | DirectTableOp::TableRemove { .. }
+                            | DirectTableOp::OrderedNext
+                            | DirectTableOp::OrderedPrev => &[1],
+                            DirectTableOp::TablePut { .. } => &[1, 2],
+                            _ => &[],
+                        };
+                        for (idx, r) in args.iter().enumerate() {
+                            if bin_indices.contains(&idx) {
+                                if eph_cand.get(&r.0).is_some_and(|&(def_bi, ..)| def_bi != bi) {
+                                    eph_cand.remove(&r.0);
+                                }
+                            } else {
+                                eph_cand.remove(&r.0);
+                            }
+                        }
+                    }
+                    _ => {
+                        for r in celc_mir::nested::operand_iter(op) {
+                            eph_cand.remove(&r.0);
+                        }
+                    }
+                }
+            }
+            match &block.exit {
+                Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                    eph_cand.remove(&r.0);
+                }
+                Some(Exit::ReturnCaptured { reply, values }) => {
+                    for r in reply.iter().chain(values) {
+                        eph_cand.remove(&r.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let eph_blobs: std::collections::HashMap<usize, (Reg, Reg, u64, usize)> = eph_cand
+        .into_iter()
+        .map(|(k, (_, w, l, cid, tlen))| (k, (w, l, cid, tlen)))
+        .collect();
+    for &k in eph_blobs.keys() {
+        fused.remove(&k);
+    }
+    (fused, skipped, eph_blobs)
+}
+
 #[allow(clippy::vec_box)]
 pub(super) fn compile_function(
     module: &mut JITModule,
@@ -5532,6 +5779,7 @@ pub(super) fn compile_function(
     helper_ids: &mut RuntimeHelperIds,
     fn_ctx: &mut FunctionBuilderContext,
     const_texts: &mut Vec<String>,
+    const_bytes: &mut Vec<std::sync::Arc<[u8]>>,
     dispatch_tables: &mut Vec<Box<super::branches::DispatchTable>>,
     clone_shapes: &mut Vec<ValueShape>,
     mut host_heap_ops: Option<&mut super::host_heap::Operations>,
@@ -5737,6 +5985,7 @@ pub(super) fn compile_function(
     let mut fused_get_actual_len: std::collections::HashMap<usize, ClifVal> = std::collections::HashMap::new();
     let (skip_div_rems, div_cmps) = find_divisibility_rems(func);
     let ephemeral_pack_u64 = find_ephemeral_pack_u64(func);
+    let (fused_const_bin_concats, fused_const_bin_skips, ephemeral_blobs) = find_fused_const_binary_concats(func, &ephemeral_pack_u64, const_bytes);
     const INLINE_BUDGET_LIMIT: usize = 640;
     let ephemeral_packed_regs = find_ephemeral_packed_binaries(func, functions, &callee_refs, INLINE_BUDGET_LIMIT);
     let mut ephemeral_packed_bins: HashMap<Reg, (ClifVal, usize)> = HashMap::new();
@@ -7041,7 +7290,7 @@ pub(super) fn compile_function(
                         }
                         let (call, fuel_cost) = match dop {
                             DirectTableOp::PdictGet => {
-                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
                                 if let Some(&(_, little)) = dest.and_then(|d| fused_get_map.get(&d.0)) {
                                     let lflag = builder.ins().iconst(types::I8, i64::from(little));
                                     (helpers.call_pdict_get_u64_bytes(&mut builder, &[ctx_ptr, kp, kl, lflag]), 2i64)
@@ -7050,21 +7299,21 @@ pub(super) fn compile_function(
                                 }
                             }
                             DirectTableOp::PdictPut => {
-                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
-                                let (vp, vl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot1, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                let (vp, vl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot1, 1, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
                                 let discard = dest.is_none_or(|d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0]);
                                 let dflag = builder.ins().iconst(types::I8, i64::from(discard));
                                 (helpers.call_pdict_put_bytes(&mut builder, &[ctx_ptr, kp, kl, vp, vl, dflag]), 2i64)
                             }
                             DirectTableOp::PdictErase => {
-                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
                                 let discard = dest.is_none_or(|d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0]);
                                 let dflag = builder.ins().iconst(types::I8, i64::from(discard));
                                 (helpers.call_pdict_erase_bytes(&mut builder, &[ctx_ptr, kp, kl, dflag]), 2i64)
                             }
                             DirectTableOp::TableGet { ordered } => {
                                 let id = regs[args[0].0][0];
-                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
                                 if let Some(&(_, little)) = dest.and_then(|d| fused_get_map.get(&d.0)) {
                                     let flags = u8::from(ordered) | (little << 1);
                                     let fval = builder.ins().iconst(types::I8, i64::from(flags));
@@ -7079,15 +7328,15 @@ pub(super) fn compile_function(
                             }
                             DirectTableOp::TablePut { ordered, if_absent } => {
                                 let id = regs[args[0].0][0];
-                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
-                                let (vp, vl) = emit_binary_slice_args(&mut builder, args[2], ephemeral_bin_slot1, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                let (vp, vl) = emit_binary_slice_args(&mut builder, args[2], ephemeral_bin_slot1, 1, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
                                 let flags = (u8::from(ordered)) | (u8::from(if_absent) << 1);
                                 let fval = builder.ins().iconst(types::I8, i64::from(flags));
                                 (helpers.call_table_put_bytes(&mut builder, &[ctx_ptr, id, kp, kl, vp, vl, fval]), 2i64)
                             }
                             DirectTableOp::TableRemove { ordered } => {
                                 let id = regs[args[0].0][0];
-                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
                                 let oflag = builder.ins().iconst(types::I8, i64::from(ordered));
                                 (helpers.call_table_remove_bytes(&mut builder, &[ctx_ptr, id, kp, kl, oflag]), 2i64)
                             }
@@ -7115,7 +7364,7 @@ pub(super) fn compile_function(
                             }
                             DirectTableOp::OrderedNext => {
                                 let id = regs[args[0].0][0];
-                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
                                 if let Some(&(_, little)) = dest.and_then(|d| fused_walk.call_map.get(&d.0)) {
                                     let fl = builder.ins().iconst(types::I8, i64::from(little));
                                     (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, kp, kl, fl]), 2i64)
@@ -7126,7 +7375,7 @@ pub(super) fn compile_function(
                             }
                             DirectTableOp::OrderedPrev => {
                                 let id = regs[args[0].0][0];
-                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
                                 if let Some(&(_, little)) = dest.and_then(|d| fused_walk.call_map.get(&d.0)) {
                                     let fl = builder.ins().iconst(types::I8, i64::from(little | 4));
                                     (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, kp, kl, fl]), 2i64)
@@ -7801,7 +8050,7 @@ pub(super) fn compile_function(
                                 &mut builder, leaf, args, &regs, &const_ints,
                                 &u64_ranges, &entry_bin_hdrs, &ephemeral_packed_bins, functions,
                                 next_rem, &mut next_inline_var, is_ephemeral_packed.then_some(&mut packed_slot),
-                                ctx_ptr, fault_block, &mut helpers, host_calls, const_texts, clone_shapes,
+                                ctx_ptr, fault_block, &mut helpers, host_calls, const_texts, const_bytes, clone_shapes,
                             )?;
                             if let Some(packed_info) = packed_slot {
                                 ephemeral_packed_bins.insert(*dest, packed_info);
@@ -7996,7 +8245,7 @@ pub(super) fn compile_function(
                             celc_parser::value_builtins::ValueBuiltin::BinaryPackU64
                             | celc_parser::value_builtins::ValueBuiltin::BinaryPackI64,
                         )) => {
-                            if ephemeral_pack_u64.contains_key(&dest.0) {
+                            if ephemeral_pack_u64.contains_key(&dest.0) || fused_const_bin_skips.contains(&dest.0) {
                                 let zero = builder.ins().iconst(types::I64, 0);
                                 regs[dest.0] = vec![zero];
                                 continue;
@@ -8406,6 +8655,45 @@ pub(super) fn compile_function(
                             _ => {}
                         }
                     }
+                    if let Op::Const { dest, .. } = other {
+                        if fused_const_bin_skips.contains(&dest.0) {
+                            let zero = builder.ins().iconst(types::I64, 0);
+                            regs[dest.0] = vec![zero];
+                            continue;
+                        }
+                    }
+                    if let Op::BinaryConcat { dest, .. } = other {
+                        if ephemeral_blobs.contains_key(&dest.0) {
+                            let zero = builder.ins().iconst(types::I64, 0);
+                            regs[dest.0] = vec![zero];
+                            continue;
+                        }
+                        if let Some(fused_kind) = fused_const_bin_concats.get(&dest.0) {
+                            let call = match *fused_kind {
+                                FusedConstBinConcat::PackU64Const { word, little, const_id } => {
+                                    let w = regs[word.0][0];
+                                    let l_raw = regs[little.0][0];
+                                    let l = if builder.func.dfg.value_type(l_raw) == types::I8 {
+                                        l_raw
+                                    } else {
+                                        builder.ins().ireduce(types::I8, l_raw)
+                                    };
+                                    let cid = builder.ins().iconst(types::I64, const_id as i64);
+                                    helpers.call_binary_pack_u64_concat_const(&mut builder, &[ctx_ptr, w, l, cid])
+                                }
+                                FusedConstBinConcat::LeftConst { left, const_id } => {
+                                    let cid = builder.ins().iconst(types::I64, const_id as i64);
+                                    let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+                                    helpers.call_binary_concat_const(&mut builder, &[ctx_ptr, regs[left.0][0], cid, m_flag])
+                                }
+                            };
+                            let h = builder.inst_results(call)[0];
+                            super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                            regs[dest.0] = vec![h];
+                            block_bin_hdrs.clear();
+                            continue;
+                        }
+                    }
                     lower_op(
                         &mut builder,
                         func,
@@ -8417,6 +8705,7 @@ pub(super) fn compile_function(
                         &mut helpers,
                         moved,
                         const_texts,
+                        const_bytes,
                         clone_shapes,
                         index_read,
                     )?;

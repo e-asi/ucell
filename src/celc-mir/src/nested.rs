@@ -1135,6 +1135,22 @@ impl<'program> Lower<'program>{
    }
    Expr::BinaryLiteral(values)=>{
     if *expected!=ValueShape::Binary{return fail("binary literal requires Binary type");}
+    if !values.is_empty() && values.len()<=crate::sum_layout::max_heap_bytes(){
+     let mut bytes=Vec::with_capacity(values.len());
+     let mut all_const=true;
+     for value in values{
+      match value{
+       Expr::Integer(n) if (0..=255).contains(n)=>bytes.push(*n as u8),
+       Expr::UnsignedInteger(n) if *n<=255=>bytes.push(*n as u8),
+       _=>{all_const=false;break;}
+      }
+     }
+     if all_const{
+      let dest=self.reg(ValueShape::Binary)?;
+      self.op(Op::Const{dest,value:Value::Bytes(bytes.into())})?;
+      return Ok(dest);
+     }
+    }
     let mut source=self.reg(ValueShape::Binary)?;self.op(Op::BinaryNew{dest:source})?;
     for value in values{
      let value=self.index_expr(value)?;let dest=self.reg(ValueShape::Binary)?;
@@ -3075,7 +3091,7 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
    match op{
     Op::Const{dest,value}=>{
      let expected=kind(*dest)?;
-     if !matches!(value,Value::I64(_)|Value::U64(_)|Value::Wide(_)|Value::Float(_)|Value::Char(_)|Value::Bool(_)|Value::Text(_)|Value::Atom(_))||
+     if !matches!(value,Value::I64(_)|Value::U64(_)|Value::Wide(_)|Value::Float(_)|Value::Char(_)|Value::Bool(_)|Value::Text(_)|Value::Atom(_)|Value::Bytes(_))||
         expected.validate_value(value).is_err(){
       return fail("nested constant has wrong scalar register type");
      }

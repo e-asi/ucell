@@ -285,31 +285,125 @@ impl Parser<'_> {
         self.expression_tail(lhs, 0, false)
     }
 
+    fn try_const_int_expr(expr: &Expr) -> Option<i128> {
+        match expr {
+            Expr::Integer(n) => Some(*n as i128),
+            Expr::UnsignedInteger(n) => Some(*n as i128),
+            Expr::Group(inner) => Self::try_const_int_expr(inner),
+            Expr::Unary { operator, operand } if operator == "-" => {
+                Self::try_const_int_expr(operand).and_then(|v| v.checked_neg())
+            }
+            _ => None,
+        }
+    }
+
+    fn try_const_segment_bytes(value: &Expr, spec: &SegSpec, saw_spec: bool) -> Option<Vec<u8>> {
+        match spec.kind {
+            SegKind::Integer => {
+                let val = Self::try_const_int_expr(value)?;
+                if !saw_spec && spec.is_plain_u8() {
+                    if (0..=255).contains(&val) {
+                        return Some(vec![val as u8]);
+                    }
+                    return None;
+                }
+                let bits = spec.fixed_bit_width()?;
+                if bits == 0 || bits % 8 != 0 || bits > 128 {
+                    return None;
+                }
+                let byte_count = bits / 8;
+                let mut out = Vec::with_capacity(byte_count);
+                if spec.little {
+                    for b in 0..byte_count {
+                        out.push(((val >> (b * 8)) & 0xff) as u8);
+                    }
+                } else {
+                    for b in (0..byte_count).rev() {
+                        out.push(((val >> (b * 8)) & 0xff) as u8);
+                    }
+                }
+                Some(out)
+            }
+            SegKind::Utf8 => match value {
+                Expr::String(s) => Some(s.as_bytes().to_vec()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn bytes_to_literal_expr(bytes: Vec<u8>) -> Expr {
+        Expr::BinaryLiteral(bytes.into_iter().map(|b| Expr::UnsignedInteger(u64::from(b))).collect())
+    }
+
     /// Lower a segmented binary construction `<<seg1, seg2, ...>>` into a `wrap_expr_block`
     /// building a `Binary` with `binary_new`, `binary_push`, and `binary_extend`.
     pub(crate) fn lower_segmented_binary(&mut self, segments: Vec<(Expr, SegSpec, bool)>) -> Expr {
-        let mut segments = segments.into_iter();
-        if let [(_, spec, _)] = segments.as_slice() {
+        if segments.len() == 1 {
+            let (word, spec, saw_spec) = &segments[0];
+            if let Some(bytes) = Self::try_const_segment_bytes(word, spec, *saw_spec) {
+                return Self::bytes_to_literal_expr(bytes);
+            }
             if spec.kind == SegKind::Integer && spec.fixed_bit_width() == Some(64) {
                 let operator = if spec.little { PACK_WORD_LE } else { PACK_WORD_BE };
-                let (word, _, _) = segments.next().expect("single integer segment");
+                let (word, _, _) = segments.into_iter().next().expect("single integer segment");
                 return Expr::Unary { operator: operator.into(), operand: Box::new(word) };
             }
         }
+
+        // Coalesce consecutive constant segments into single byte runs.
+        enum SegmentChunk {
+            Const(Vec<u8>),
+            Dynamic(Expr, SegSpec, bool),
+        }
+        let mut chunks: Vec<SegmentChunk> = Vec::with_capacity(segments.len());
+        for (value, spec, saw_spec) in segments {
+            if let Some(bytes) = Self::try_const_segment_bytes(&value, &spec, saw_spec) {
+                if let Some(SegmentChunk::Const(prev)) = chunks.last_mut() {
+                    prev.extend_from_slice(&bytes);
+                } else {
+                    chunks.push(SegmentChunk::Const(bytes));
+                }
+            } else {
+                chunks.push(SegmentChunk::Dynamic(value, spec, saw_spec));
+            }
+        }
+        if matches!(chunks.as_slice(), [SegmentChunk::Const(_)]) {
+            if let SegmentChunk::Const(bytes) = chunks.pop().unwrap() {
+                return Self::bytes_to_literal_expr(bytes);
+            }
+        }
+
         let id = self.binding_id();
         let acc = format!("__cel_bin_build_{id}");
-        let mut iter = segments.peekable();
+        let mut iter = chunks.into_iter().peekable();
         // Appendable Binary Optimization (matching Erlang BEAM):
-        // When the first segment is an unsized `var/binary`, reuse `var` directly
-        // as the accumulator so CowBinary appends in-place in amortized O(1).
-        let first_unsized_bin = matches!(
-            iter.peek(),
-            Some((_, SegSpec { kind: SegKind::Binary, size: None, .. }, _))
-        );
-        let init_val = if first_unsized_bin {
-            iter.next().expect("peeked").0
-        } else {
-            call("binary_new", vec![])
+        // - Unsized `var/binary`: reuse `var` directly so CowBinary appends in-place in O(1).
+        // - Leading constant run: initialize directly from folded `BinaryLiteral`.
+        // - Leading 64-bit integer: initialize directly via `PACK_WORD_BE/LE`.
+        let init_val = match iter.peek() {
+            Some(SegmentChunk::Dynamic(_, SegSpec { kind: SegKind::Binary, size: None, .. }, _)) => {
+                match iter.next().expect("peeked") {
+                    SegmentChunk::Dynamic(value, _, _) => value,
+                    _ => unreachable!(),
+                }
+            }
+            Some(SegmentChunk::Const(_)) => match iter.next().expect("peeked") {
+                SegmentChunk::Const(bytes) => Self::bytes_to_literal_expr(bytes),
+                _ => unreachable!(),
+            },
+            Some(SegmentChunk::Dynamic(_, spec, _))
+                if spec.kind == SegKind::Integer && spec.fixed_bit_width() == Some(64) =>
+            {
+                match iter.next().expect("peeked") {
+                    SegmentChunk::Dynamic(word, spec, _) => {
+                        let operator = if spec.little { PACK_WORD_LE } else { PACK_WORD_BE };
+                        Expr::Unary { operator: operator.into(), operand: Box::new(word) }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => call("binary_new", vec![]),
         };
         let mut stmts = vec![Statement::Let {
             name: acc.clone(),
@@ -317,7 +411,19 @@ impl Parser<'_> {
             value: init_val,
         }];
 
-        for (idx, (value, spec, saw_spec)) in iter.enumerate() {
+        for (idx, chunk) in iter.enumerate() {
+            let (value, spec, saw_spec) = match chunk {
+                SegmentChunk::Const(bytes) => {
+                    if !bytes.is_empty() {
+                        stmts.push(Statement::Expr(call(
+                            "binary_extend",
+                            vec![Expr::Variable(acc.clone()), Self::bytes_to_literal_expr(bytes)],
+                        )));
+                    }
+                    continue;
+                }
+                SegmentChunk::Dynamic(value, spec, saw_spec) => (value, spec, saw_spec),
+            };
             match spec.kind {
                 SegKind::Utf8 => {
                     if let Expr::String(_) = value {
@@ -390,6 +496,15 @@ impl Parser<'_> {
                         continue;
                     }
                     let bits = spec.fixed_bit_width().unwrap_or(8);
+                    if bits == 64 {
+                        let operator = if spec.little { PACK_WORD_LE } else { PACK_WORD_BE };
+                        let packed = Expr::Unary { operator: operator.into(), operand: Box::new(value) };
+                        stmts.push(Statement::Expr(call(
+                            "binary_extend",
+                            vec![Expr::Variable(acc.clone()), packed],
+                        )));
+                        continue;
+                    }
                     let byte_count = bits / 8;
                     let tmp = format!("__cel_bin_seg_{id}_{idx}");
                     stmts.push(Statement::Let { name: tmp.clone(), ty: None, value });
