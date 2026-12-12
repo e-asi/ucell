@@ -595,6 +595,26 @@ impl<K: Clone, V: Clone> EntryTree<K, V> {
     }
 }
 
+impl<K: Copy, V: Copy> EntryTree<K, V> {
+    fn to_vec(&self) -> Vec<Option<(K, V)>> {
+        fn collect<K: Copy, V: Copy>(node: &EntryNode<K, V>, out: &mut Vec<Option<(K, V)>>) {
+            match node {
+                EntryNode::Leaf(items) => out.extend_from_slice(items),
+                EntryNode::Branch(children) => {
+                    for child in children {
+                        collect(child.as_ref(), out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(self.len);
+        if self.len > 0 {
+            collect(self.root.as_ref(), &mut out);
+        }
+        out
+    }
+}
+
 pub(super) struct EntryTreeIter<'a, K, V> {
     #[allow(clippy::type_complexity)]
     stack: Vec<(&'a [Arc<EntryNode<K, V>>], usize)>,
@@ -692,6 +712,34 @@ impl PersistentScalarTable {
             reserved: st.table.reserved,
             flat: st.flat,
             flat_len: st.flat_len,
+        }
+    }
+
+    fn into_scalar_table(self) -> ScalarTable {
+        let entries = self.entries.to_vec();
+        let index = Arc::try_unwrap(self.index).unwrap_or_else(|a| (*a).clone());
+        ScalarTable {
+            table: OrderedTable {
+                entries,
+                index,
+                ordinal_cursor: AtomicU64::new(0),
+                reserved: self.reserved,
+            },
+            flat: self.flat,
+            flat_len: self.flat_len,
+        }
+    }
+
+    fn to_scalar_table(&self) -> ScalarTable {
+        ScalarTable {
+            table: OrderedTable {
+                entries: self.entries.to_vec(),
+                index: (*self.index).clone(),
+                ordinal_cursor: AtomicU64::new(0),
+                reserved: self.reserved,
+            },
+            flat: self.flat,
+            flat_len: self.flat_len,
         }
     }
 
@@ -1603,7 +1651,80 @@ pub(super) extern "C" fn jit_map_remove1(
     moved: u8,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some(target_idx) = ensure_writable(ctx, handle as usize, moved) else { return 0; };
+    let idx = handle as usize;
+    if let Some(JitMap::ScalarPersistent { max_len, entries }) = ctx.maps.get(idx) {
+        let max_len = *max_len;
+        if !entries.index.contains_key(&key) {
+            ctx.wide_tmp[0] = 0;
+            ctx.wide_tmp[1] = 0;
+            if moved != 0 {
+                return idx as u64;
+            }
+            let cloned = JitMap::ScalarPersistent { max_len, entries: Arc::clone(entries) };
+            return ctx.push_map(cloned);
+        }
+        let outer_unique = moved != 0 && Arc::strong_count(entries) == 1;
+        if !outer_unique {
+            let bytes = ctx.maps[idx].estimated_bytes();
+            if !check_mem(ctx, bytes) {
+                return 0;
+            }
+        }
+        // `remove` already requires a mutable HashMap index; demote back to a flat
+        // `ScalarTable` so subsequent deletes run at O(1) array speed without
+        // per-leaf radix path-copying or EntryTree compaction rebuilds.
+        let mut st = if outer_unique {
+            let placeholder = JitMap::Scalar {
+                max_len: 0,
+                val_shape_id: u32::MAX,
+                entries: Arc::new(ScalarTable::new()),
+            };
+            let old = std::mem::replace(&mut ctx.maps[idx], placeholder);
+            let JitMap::ScalarPersistent { entries, .. } = old else { unreachable!() };
+            match Arc::try_unwrap(entries) {
+                Ok(pst) => pst.into_scalar_table(),
+                Err(arc) => arc.to_scalar_table(),
+            }
+        } else {
+            let JitMap::ScalarPersistent { entries, .. } = &ctx.maps[idx] else { unreachable!() };
+            entries.to_scalar_table()
+        };
+        let (removed, compact_work) = match st.remove(&key) {
+            Some((v, work)) => (Some(v), work),
+            None => (None, 0),
+        };
+        st.sync_flat();
+        let scalar_map = JitMap::Scalar {
+            max_len,
+            val_shape_id: u32::MAX,
+            entries: Arc::new(st),
+        };
+        let target_idx = if moved != 0 {
+            ctx.maps[idx] = scalar_map;
+            ctx.sync_map_header(idx);
+            idx
+        } else {
+            ctx.push_map(scalar_map) as usize
+        };
+        if compact_work > 0 {
+            ctx.slice_fuel = ctx.slice_fuel.saturating_sub(compact_work as i64);
+            if ctx.slice_fuel < 0 && super::jit_safepoint(ctx) != 0 {
+                return 0;
+            }
+        }
+        match removed {
+            Some(v) => {
+                ctx.wide_tmp[0] = 1;
+                ctx.wide_tmp[1] = v;
+            }
+            None => {
+                ctx.wide_tmp[0] = 0;
+                ctx.wide_tmp[1] = 0;
+            }
+        }
+        return target_idx as u64;
+    }
+    let Some(target_idx) = ensure_writable(ctx, idx, moved) else { return 0; };
     let (removed, compact_work) = match &mut ctx.maps[target_idx] {
         JitMap::Scalar { entries, .. } => {
             let Some(st) = Arc::get_mut(entries) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };

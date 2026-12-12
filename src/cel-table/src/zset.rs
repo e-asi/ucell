@@ -185,6 +185,61 @@ impl TreapNode {
         taken
     }
 
+    /// Fast path for `move_score`: if `(new, member)` remains strictly between
+    /// the node's BST predecessor and successor, update `node.score` in place
+    /// in a single iterative O(log N) walk without `take`/`merge`/`split`/`insert`.
+    fn try_update_score_in_place(
+        root: &mut Option<Box<Self>>,
+        member: &[u8],
+        old: OrderedScore,
+        new: OrderedScore,
+    ) -> bool {
+        let increasing = match new.cmp(&old) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => return true,
+        };
+        let mut cur = root.as_deref_mut();
+        while let Some(node) = cur {
+            match node.cmp_key(old, member) {
+                Ordering::Equal => {
+                    if increasing {
+                        if let Some(mut succ) = node.right.as_deref() {
+                            while let Some(left) = succ.left.as_deref() {
+                                succ = left;
+                            }
+                            if succ.cmp_key(new, member) != Ordering::Greater {
+                                return false;
+                            }
+                        }
+                    } else if let Some(mut pred) = node.left.as_deref() {
+                        while let Some(right) = pred.right.as_deref() {
+                            pred = right;
+                        }
+                        if pred.cmp_key(new, member) != Ordering::Less {
+                            return false;
+                        }
+                    }
+                    node.score = new;
+                    return true;
+                }
+                Ordering::Greater => {
+                    if increasing && node.cmp_key(new, member) != Ordering::Greater {
+                        return false;
+                    }
+                    cur = node.left.as_deref_mut();
+                }
+                Ordering::Less => {
+                    if !increasing && node.cmp_key(new, member) != Ordering::Less {
+                        return false;
+                    }
+                    cur = node.right.as_deref_mut();
+                }
+            }
+        }
+        false
+    }
+
     /// Expected O(log N) ascending 0-based rank.
     fn rank(root: &Option<Box<Self>>, score: OrderedScore, member: &[u8]) -> Option<usize> {
         let mut cur = root.as_ref();
@@ -429,6 +484,9 @@ struct ZSetInner {
 impl ZSetInner {
     fn move_score(&mut self, member: &[u8], old: OrderedScore, new: OrderedScore) {
         if old == new {
+            return;
+        }
+        if TreapNode::try_update_score_in_place(&mut self.root, member, old, new) {
             return;
         }
         let mut node =
@@ -913,5 +971,69 @@ mod tests {
         }).unwrap();
         assert_eq!(n_score, expected_score.len());
         assert_eq!(got_score, expected_score);
+    }
+
+    #[test]
+    fn zincrby_in_place_and_cross_neighbor_updates_preserve_order() {
+        use std::collections::{BTreeSet, HashMap as StdMap};
+        let z = ZSetTable::new(2048, 1024 * 1024);
+        let mut ref_scores: StdMap<Vec<u8>, f64> = StdMap::new();
+        let mut ref_order: BTreeSet<(OrderedScore, Vec<u8>)> = BTreeSet::new();
+
+        for i in 1..=128u64 {
+            let key = i.to_be_bytes().to_vec();
+            let score = i as f64;
+            assert!(z.zadd(&key, score).unwrap());
+            ref_scores.insert(key.clone(), score);
+            ref_order.insert((OrderedScore(score), key));
+        }
+
+        // Order-preserving +1.0 sweep (tie-broken by big-endian member bytes):
+        // hits the in-place fast path on every single member.
+        for i in 1..=128u64 {
+            let key = i.to_be_bytes().to_vec();
+            let old = ref_scores[&key];
+            let updated = z.zincrby(&key, 1.0).unwrap();
+            assert_eq!(updated, old + 1.0);
+            ref_order.remove(&(OrderedScore(old), key.clone()));
+            ref_scores.insert(key.clone(), updated);
+            ref_order.insert((OrderedScore(updated), key));
+        }
+
+        // Order-preserving -0.25 reverse sweep (decreasing in-place path).
+        for i in (1..=128u64).rev() {
+            let key = i.to_be_bytes().to_vec();
+            let old = ref_scores[&key];
+            let updated = z.zincrby(&key, -0.25).unwrap();
+            assert_eq!(updated, old - 0.25);
+            ref_order.remove(&(OrderedScore(old), key.clone()));
+            ref_scores.insert(key.clone(), updated);
+            ref_order.insert((OrderedScore(updated), key));
+        }
+
+        // Mixed small (in-place) and large (cross-neighbor) +/- deltas.
+        let deltas = [0.1, -0.1, 15.0, -30.0, 0.0, 0.5, -0.5, 64.0, -64.0];
+        for (step, &delta) in deltas.iter().cycle().take(256).enumerate() {
+            let i = ((step * 17) % 128 + 1) as u64;
+            let key = i.to_be_bytes().to_vec();
+            let old = ref_scores[&key];
+            let updated = z.zincrby(&key, delta).unwrap();
+            assert_eq!(updated, old + delta);
+            ref_order.remove(&(OrderedScore(old), key.clone()));
+            ref_scores.insert(key.clone(), updated);
+            ref_order.insert((OrderedScore(updated), key));
+        }
+
+        let expected: Vec<(Vec<u8>, f64)> =
+            ref_order.iter().map(|(s, m)| (m.clone(), s.0)).collect();
+        let actual: Vec<(Vec<u8>, f64)> = z
+            .zrange(0, expected.len(), usize::MAX)
+            .into_iter()
+            .map(|(m, s)| (m.to_vec(), s))
+            .collect();
+        assert_eq!(actual, expected);
+        for (rank, (m, _)) in expected.iter().enumerate() {
+            assert_eq!(z.zrank(m), Some(rank));
+        }
     }
 }
