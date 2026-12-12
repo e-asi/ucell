@@ -819,6 +819,27 @@ fn finish_result_opt_pair(
         Ok(Some((key, val))) => {
             let ks = key;
             let vs = val;
+            if ks.len() <= super::binary::INLINE_BIN_CAP
+                && vs.len() <= super::binary::INLINE_BIN_CAP
+            {
+                let need = 2 * size_of::<super::vec::VecHeader<u8>>();
+                if !super::map::check_mem(ctx, need) {
+                    return FAULT_MEMORY as u8;
+                }
+                if ctx.binaries.len() + 2 > ctx.binaries.capacity()
+                    || ctx.binary_headers.len() + 2 > ctx.binary_headers.capacity()
+                    || ctx.binary_caps.len() + 2 > ctx.binary_caps.capacity()
+                {
+                    super::binary::reserve_additional(ctx, 64);
+                }
+                let kh = super::binary::push_slice_prechecked(ctx, ks.as_slice());
+                let vh = super::binary::push_slice_prechecked(ctx, vs.as_slice());
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = 1;
+                ctx.ret_slots[2] = kh;
+                ctx.ret_slots[3] = vh;
+                return 0;
+            }
             let extra = (if ks.len() > 23 { ks.len() } else { 0 })
                 + (if vs.len() > 23 { vs.len() } else { 0 });
             if extra > 0 && !super::map::check_mem(ctx, extra) {
@@ -1668,6 +1689,7 @@ pub(super) enum DirectTableOp {
     TableGet { ordered: bool },
     TablePut { ordered: bool, if_absent: bool },
     TableRemove { ordered: bool },
+    OrderedFirst,
     OrderedNext,
     AtomicLoadU64,
     AtomicStoreU64,
@@ -1693,6 +1715,7 @@ pub(super) fn direct_table_op(name: &str) -> Option<DirectTableOp> {
         "std::ordered_set_table::put_if_absent" => DirectTableOp::TablePut { ordered: true, if_absent: true },
         "std::table::remove" => DirectTableOp::TableRemove { ordered: false },
         "std::ordered_set_table::remove" => DirectTableOp::TableRemove { ordered: true },
+        "std::ordered_set_table::first" => DirectTableOp::OrderedFirst,
         "std::ordered_set_table::next" => DirectTableOp::OrderedNext,
         "std::atomic::load_u64" => DirectTableOp::AtomicLoadU64,
         "std::atomic::store_u64" => DirectTableOp::AtomicStoreU64,
@@ -2126,6 +2149,169 @@ pub(super) extern "C" fn jit_ordered_next_bytes(
     };
     let ctx = unsafe { &mut *raw };
     write_result_opt_pair_unmetered(ctx, res)
+}
+
+#[inline]
+fn write_result_opt_key_u64_unmetered(
+    ctx: &mut JitContext,
+    res: Result<Option<(cel_table::SmallBytes, u64, u64)>, String>,
+) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[3] = 0;
+            ctx.wide_tmp[0] = 0;
+        }
+        Ok(Some((key, len, val))) => {
+            let kh = if key.len() <= super::binary::INLINE_BIN_CAP {
+                let need = size_of::<super::vec::VecHeader<u8>>();
+                if !super::map::check_mem(ctx, need) {
+                    return FAULT_MEMORY as u8;
+                }
+                if ctx.binaries.len() + 1 > ctx.binaries.capacity()
+                    || ctx.binary_headers.len() + 1 > ctx.binary_headers.capacity()
+                    || ctx.binary_caps.len() + 1 > ctx.binary_caps.capacity()
+                {
+                    super::binary::reserve_additional(ctx, 64);
+                }
+                super::binary::push_slice_prechecked(ctx, key.as_slice())
+            } else {
+                if !super::map::check_mem(ctx, key.len()) {
+                    return FAULT_MEMORY as u8;
+                }
+                let Some(h) = super::binary::push_small_bytes(ctx, key) else {
+                    return FAULT_MEMORY as u8;
+                };
+                h
+            };
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = kh;
+            ctx.ret_slots[3] = val;
+            ctx.wide_tmp[0] = len;
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[3] = 0;
+            ctx.wide_tmp[0] = 0;
+            ctx.texts.push(msg);
+        }
+    }
+    0
+}
+
+pub(super) extern "C" fn jit_ordered_first_bytes(
+    raw: *mut JitContext,
+    id: u64,
+) -> u8 {
+    let res = {
+        let ctx_ro = unsafe { &*raw };
+        if let Some((owner, reg)) = ctx_ro.table_registry {
+            let cached_hit = ctx_ro
+                .cached_table
+                .as_ref()
+                .filter(|s| s.id == id && !s.is_closed());
+            if let Some(slot) = cached_hit {
+                crate::concurrent::Registry::ordered_first_on_slot(slot, owner)
+            } else {
+                let slot_opt = reg.clone_table_slot(id);
+                let r = if let Some(ref slot) = slot_opt {
+                    crate::concurrent::Registry::ordered_first_on_slot(slot, owner)
+                } else {
+                    Err("closed, foreign or incorrect shared resource handle".into())
+                };
+                unsafe { (*raw).cached_table = slot_opt; }
+                r
+            }
+        } else {
+            let Some(host) = ctx_ro.table_point_host else {
+                return FAULT_HOST_CALL as u8;
+            };
+            let Some(r) = host.ordered_table_first_raw(id) else {
+                return FAULT_HOST_CALL as u8;
+            };
+            r
+        }
+    };
+    let ctx = unsafe { &mut *raw };
+    write_result_opt_pair_unmetered(ctx, res)
+}
+
+/// Fused ordered-table walk helper (`flags & 1 = little`, `flags & 2 = is_first`).
+/// Returns `Ok(Some((key_handle, decoded_u64)))` in `ret_slots[0..4]` and actual value length in `wide_tmp[0]`.
+pub(super) extern "C" fn jit_ordered_walk_u64_bytes(
+    raw: *mut JitContext,
+    id: u64,
+    kptr: *const u8,
+    klen: usize,
+    flags: u8,
+) -> u8 {
+    let little = (flags & 1) != 0;
+    let is_first = (flags & 2) != 0;
+    let key = if is_first {
+        &[][..]
+    } else {
+        let Some(k) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+        k
+    };
+    let res = {
+        let ctx_ro = unsafe { &*raw };
+        if let Some((owner, reg)) = ctx_ro.table_registry {
+            let cached_hit = ctx_ro
+                .cached_table
+                .as_ref()
+                .filter(|s| s.id == id && !s.is_closed());
+            if let Some(slot) = cached_hit {
+                if is_first {
+                    crate::concurrent::Registry::ordered_first_u64_on_slot(slot, owner, little)
+                } else {
+                    crate::concurrent::Registry::ordered_next_u64_on_slot(slot, owner, key, little)
+                }
+            } else {
+                let slot_opt = reg.clone_table_slot(id);
+                let r = if let Some(ref slot) = slot_opt {
+                    if is_first {
+                        crate::concurrent::Registry::ordered_first_u64_on_slot(slot, owner, little)
+                    } else {
+                        crate::concurrent::Registry::ordered_next_u64_on_slot(slot, owner, key, little)
+                    }
+                } else {
+                    Err("closed, foreign or incorrect shared resource handle".into())
+                };
+                unsafe { (*raw).cached_table = slot_opt; }
+                r
+            }
+        } else {
+            let Some(host) = ctx_ro.table_point_host else {
+                return FAULT_HOST_CALL as u8;
+            };
+            let raw_pair = if is_first {
+                let Some(r) = host.ordered_table_first_raw(id) else { return FAULT_HOST_CALL as u8; };
+                r
+            } else {
+                let Some(r) = host.ordered_table_next_raw(id, key) else { return FAULT_HOST_CALL as u8; };
+                r
+            };
+            raw_pair.map(|opt| opt.map(|(k, v)| {
+                let s = v.as_slice();
+                let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
+                    if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
+                } else {
+                    0
+                };
+                (k, s.len() as u64, val)
+            }))
+        }
+    };
+    let ctx = unsafe { &mut *raw };
+    write_result_opt_key_u64_unmetered(ctx, res)
 }
 
 pub(super) extern "C" fn jit_atomic_u64(

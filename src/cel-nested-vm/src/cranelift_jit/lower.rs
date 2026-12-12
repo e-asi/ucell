@@ -115,7 +115,9 @@ pub(super) struct RuntimeHelperIds {
     table_get_bytes: Option<FuncId>,
     table_put_bytes: Option<FuncId>,
     table_remove_bytes: Option<FuncId>,
+    ordered_first_bytes: Option<FuncId>,
     ordered_next_bytes: Option<FuncId>,
+    ordered_walk_u64_bytes: Option<FuncId>,
     atomic_u64: Option<FuncId>,
     ets_insert_u64_4: Option<FuncId>,
     ets_lookup_element_u64: Option<FuncId>,
@@ -212,7 +214,9 @@ impl RuntimeHelperIds {
             table_get_bytes: None,
             table_put_bytes: None,
             table_remove_bytes: None,
+            ordered_first_bytes: None,
             ordered_next_bytes: None,
+            ordered_walk_u64_bytes: None,
             atomic_u64: None,
             ets_insert_u64_4: None,
             ets_lookup_element_u64: None,
@@ -530,9 +534,17 @@ impl RuntimeHelperIds {
         let ptr_ty = self.ptr_ty;
         *self.table_remove_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_table_remove_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8]))
     }
+    fn id_ordered_first_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.ordered_first_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ordered_first_bytes", &[ptr_ty, types::I64], &[types::I8]))
+    }
     fn id_ordered_next_bytes(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.ordered_next_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ordered_next_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty], &[types::I8]))
+    }
+    fn id_ordered_walk_u64_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.ordered_walk_u64_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ordered_walk_u64_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8]))
     }
     fn id_atomic_u64(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -672,7 +684,9 @@ pub(super) struct RuntimeHelperRefs<'a> {
     table_get_bytes: Option<FuncRef>,
     table_put_bytes: Option<FuncRef>,
     table_remove_bytes: Option<FuncRef>,
+    ordered_first_bytes: Option<FuncRef>,
     ordered_next_bytes: Option<FuncRef>,
+    ordered_walk_u64_bytes: Option<FuncRef>,
     atomic_u64: Option<FuncRef>,
     ets_insert_u64_4: Option<FuncRef>,
     ets_lookup_element_u64: Option<FuncRef>,
@@ -769,7 +783,9 @@ impl<'a> RuntimeHelperRefs<'a> {
             table_get_bytes: None,
             table_put_bytes: None,
             table_remove_bytes: None,
+            ordered_first_bytes: None,
             ordered_next_bytes: None,
+            ordered_walk_u64_bytes: None,
             atomic_u64: None,
             ets_insert_u64_4: None,
             ets_lookup_element_u64: None,
@@ -1610,6 +1626,17 @@ impl<'a> RuntimeHelperRefs<'a> {
         let fref = self.table_remove_bytes(builder.func);
         builder.ins().call(fref, args)
     }
+    #[inline] pub(super) fn ordered_first_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.ordered_first_bytes { return r; }
+        let id = self.ids.id_ordered_first_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.ordered_first_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_ordered_first_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.ordered_first_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
     #[inline] pub(super) fn ordered_next_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
         if let Some(r) = self.ordered_next_bytes { return r; }
         let id = self.ids.id_ordered_next_bytes(self.module);
@@ -1619,6 +1646,17 @@ impl<'a> RuntimeHelperRefs<'a> {
     }
     #[inline] pub(super) fn call_ordered_next_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
         let fref = self.ordered_next_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn ordered_walk_u64_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.ordered_walk_u64_bytes { return r; }
+        let id = self.ids.id_ordered_walk_u64_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.ordered_walk_u64_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_ordered_walk_u64_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.ordered_walk_u64_bytes(builder.func);
         builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn atomic_u64(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
@@ -4464,6 +4502,287 @@ fn find_fused_get_unpack_u64(
     (get_map, unpack_map, unpack_clones)
 }
 
+
+struct FusedOrderedWalkPlan {
+    call_map: std::collections::HashMap<usize, (usize, u8)>,
+    len_map: std::collections::HashMap<usize, usize>,
+    unpack_map: std::collections::HashMap<usize, usize>,
+    clones: std::collections::HashSet<usize>,
+    group_count: usize,
+}
+
+fn find_fused_ordered_walk_u64(func: &Function) -> FusedOrderedWalkPlan {
+    use super::host_call::DirectTableOp;
+    let n = func.kinds.len();
+    let mut c_int: Vec<Option<u64>> = vec![None; n];
+    let mut clone_src: Vec<Option<usize>> = vec![None; n];
+    let mut bin_clones: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut walk_sites: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for block in &func.blocks {
+        for op in &block.operations {
+            match op {
+                Op::Const { dest, value } => match value {
+                    super::Value::I64(v) => c_int[dest.0] = Some(*v as u64),
+                    super::Value::U64(v) => c_int[dest.0] = Some(*v),
+                    super::Value::Bool(b) => c_int[dest.0] = Some(u64::from(*b)),
+                    _ => {}
+                },
+                Op::Clone { dest, source } if func.kinds[source.0] == ValueShape::Binary => {
+                    clone_src[dest.0] = Some(source.0);
+                    bin_clones[source.0].push(dest.0);
+                }
+                Op::Call { dest, name, .. }
+                    if matches!(
+                        super::host_call::direct_table_op(name),
+                        Some(DirectTableOp::OrderedFirst | DirectTableOp::OrderedNext)
+                    ) =>
+                {
+                    walk_sites.insert(dest.0);
+                }
+                _ => {}
+            }
+        }
+    }
+    if walk_sites.is_empty() {
+        return FusedOrderedWalkPlan {
+            call_map: Default::default(),
+            len_map: Default::default(),
+            unpack_map: Default::default(),
+            clones: Default::default(),
+            group_count: 0,
+        };
+    }
+
+    let mut ok_extract: Vec<Option<usize>> = vec![None; n];
+    let mut ok_extract_bad: Vec<bool> = vec![false; n];
+    let mut opt_producer: Vec<Option<usize>> = vec![None; n];
+    let mut opt_phi_target: Vec<Option<usize>> = vec![None; n];
+    let mut opt_phi_bad: Vec<bool> = vec![false; n];
+    let mut phi_sources: Vec<Option<Vec<usize>>> = vec![None; n];
+    let mut some_extract: Vec<Option<usize>> = vec![None; n];
+    let mut some_extract_bad: Vec<bool> = vec![false; n];
+    let mut field1_extract: Vec<Option<usize>> = vec![None; n];
+    let mut pair_bad: Vec<bool> = vec![false; n];
+    let mut bin_unpack: Vec<Option<(usize, u8)>> = vec![None; n];
+    let mut valid_clone: Vec<bool> = vec![false; n];
+    let mut bin_bad: Vec<bool> = vec![false; n];
+
+    for block in &func.blocks {
+        for op in &block.operations {
+            match op {
+                Op::Test { .. } => {}
+                Op::Phi { dest, sources } => {
+                    let mut srcs = Vec::with_capacity(sources.len());
+                    for &(_, s) in sources {
+                        srcs.push(s.0);
+                        if opt_phi_target[s.0].is_some() {
+                            opt_phi_bad[s.0] = true;
+                        } else {
+                            opt_phi_target[s.0] = Some(dest.0);
+                        }
+                        ok_extract_bad[s.0] = true;
+                        some_extract_bad[s.0] = true;
+                        pair_bad[s.0] = true;
+                        bin_bad[s.0] = true;
+                    }
+                    phi_sources[dest.0] = Some(srcs);
+                }
+                Op::Extract { dest, source, variant } => {
+                    match variant {
+                        celc_mir::sum_layout::SumVariant::Ok => {
+                            if ok_extract[source.0].is_some() {
+                                ok_extract_bad[source.0] = true;
+                            } else {
+                                ok_extract[source.0] = Some(dest.0);
+                                opt_producer[dest.0] = Some(source.0);
+                            }
+                            some_extract_bad[source.0] = true;
+                            opt_phi_bad[source.0] = true;
+                            pair_bad[source.0] = true;
+                            bin_bad[source.0] = true;
+                        }
+                        celc_mir::sum_layout::SumVariant::Err => {
+                            some_extract_bad[source.0] = true;
+                            opt_phi_bad[source.0] = true;
+                            pair_bad[source.0] = true;
+                            bin_bad[source.0] = true;
+                        }
+                        celc_mir::sum_layout::SumVariant::Some => {
+                            if some_extract[source.0].is_some() {
+                                some_extract_bad[source.0] = true;
+                            } else {
+                                some_extract[source.0] = Some(dest.0);
+                            }
+                            ok_extract_bad[source.0] = true;
+                            opt_phi_bad[source.0] = true;
+                            pair_bad[source.0] = true;
+                            bin_bad[source.0] = true;
+                        }
+                        _ => {
+                            ok_extract_bad[source.0] = true;
+                            some_extract_bad[source.0] = true;
+                            opt_phi_bad[source.0] = true;
+                            pair_bad[source.0] = true;
+                            bin_bad[source.0] = true;
+                        }
+                    }
+                }
+                Op::Field { dest, source, index } => {
+                    if *index == 1 {
+                        if field1_extract[source.0].is_some() {
+                            pair_bad[source.0] = true;
+                        } else {
+                            field1_extract[source.0] = Some(dest.0);
+                        }
+                    } else if *index != 0 {
+                        pair_bad[source.0] = true;
+                    }
+                    ok_extract_bad[source.0] = true;
+                    some_extract_bad[source.0] = true;
+                    opt_phi_bad[source.0] = true;
+                    bin_bad[source.0] = true;
+                }
+                Op::Len { source, .. } if func.kinds[source.0] == ValueShape::Binary => {
+                    ok_extract_bad[source.0] = true;
+                    some_extract_bad[source.0] = true;
+                    opt_phi_bad[source.0] = true;
+                    pair_bad[source.0] = true;
+                }
+                Op::Clone { source, .. } if func.kinds[source.0] == ValueShape::Binary => {
+                    ok_extract_bad[source.0] = true;
+                    some_extract_bad[source.0] = true;
+                    opt_phi_bad[source.0] = true;
+                    pair_bad[source.0] = true;
+                }
+                Op::Call { dest, name, args }
+                    if args.len() == 2
+                        && matches!(
+                            super::codecs::operation(name),
+                            Some(super::codecs::Codec::Value(
+                                celc_parser::value_builtins::ValueBuiltin::BinaryUnpackU64
+                            ))
+                        ) =>
+                {
+                    let arg_r = args[0].0;
+                    let root = clone_src[arg_r].unwrap_or(arg_r);
+                    if let Some(lv) = c_int[args[1].0] {
+                        if bin_unpack[root].is_some() {
+                            bin_bad[root] = true;
+                        } else {
+                            bin_unpack[root] = Some((dest.0, u8::from(lv != 0)));
+                            if arg_r != root {
+                                valid_clone[arg_r] = true;
+                            }
+                        }
+                    } else {
+                        bin_bad[root] = true;
+                    }
+                    ok_extract_bad[arg_r] = true;
+                    some_extract_bad[arg_r] = true;
+                    opt_phi_bad[arg_r] = true;
+                    pair_bad[arg_r] = true;
+                }
+                _ => {
+                    for r in celc_mir::nested::operand_iter(op) {
+                        ok_extract_bad[r.0] = true;
+                        some_extract_bad[r.0] = true;
+                        opt_phi_bad[r.0] = true;
+                        pair_bad[r.0] = true;
+                        bin_bad[r.0] = true;
+                    }
+                }
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                ok_extract_bad[r.0] = true;
+                some_extract_bad[r.0] = true;
+                opt_phi_bad[r.0] = true;
+                pair_bad[r.0] = true;
+                bin_bad[r.0] = true;
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    ok_extract_bad[r.0] = true;
+                    some_extract_bad[r.0] = true;
+                    opt_phi_bad[r.0] = true;
+                    pair_bad[r.0] = true;
+                    bin_bad[r.0] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut plan = FusedOrderedWalkPlan {
+        call_map: std::collections::HashMap::new(),
+        len_map: std::collections::HashMap::new(),
+        unpack_map: std::collections::HashMap::new(),
+        clones: std::collections::HashSet::new(),
+        group_count: 0,
+    };
+
+    for opt_r in 0..n {
+        if some_extract_bad[opt_r] {
+            continue;
+        }
+        let Some(pair_r) = some_extract[opt_r] else { continue };
+        if pair_bad[pair_r] {
+            continue;
+        }
+        let Some(val_r) = field1_extract[pair_r] else { continue };
+        if func.kinds[val_r] != ValueShape::Binary || bin_bad[val_r] {
+            continue;
+        }
+        let Some((unpack_dest, little)) = bin_unpack[val_r] else { continue };
+        if bin_clones[val_r].iter().any(|&c| bin_bad[c] || !valid_clone[c]) {
+            continue;
+        }
+        let producers: Vec<usize> = if let Some(srcs) = &phi_sources[opt_r] {
+            if srcs.is_empty() {
+                continue;
+            }
+            let mut ps = Vec::with_capacity(srcs.len());
+            let mut ok = true;
+            for &s in srcs {
+                if opt_phi_bad[s] {
+                    ok = false;
+                    break;
+                }
+                let Some(res_r) = opt_producer[s] else { ok = false; break };
+                if !walk_sites.contains(&res_r) || ok_extract_bad[res_r] {
+                    ok = false;
+                    break;
+                }
+                ps.push(res_r);
+            }
+            if !ok {
+                continue;
+            }
+            ps
+        } else {
+            let Some(res_r) = opt_producer[opt_r] else { continue };
+            if !walk_sites.contains(&res_r) || ok_extract_bad[res_r] {
+                continue;
+            }
+            vec![res_r]
+        };
+
+        if producers.iter().any(|p| plan.call_map.contains_key(p)) {
+            continue;
+        }
+        let group_idx = plan.group_count;
+        plan.group_count += 1;
+        for res_r in producers {
+            plan.call_map.insert(res_r, (group_idx, little));
+        }
+        plan.len_map.insert(val_r, group_idx);
+        plan.unpack_map.insert(unpack_dest, group_idx);
+        plan.clones.extend(bin_clones[val_r].iter().copied());
+    }
+    plan
+}
+
 fn find_dead_ok_results(func: &Function, live_regs: &[bool]) -> Vec<bool> {
     let mut dead_ok = vec![true; func.kinds.len()];
     for block in &func.blocks {
@@ -4791,7 +5110,8 @@ fn find_ephemeral_pack_u64(func: &Function) -> std::collections::HashMap<usize, 
                         | DirectTableOp::TableRemove { .. }
                         | DirectTableOp::OrderedNext => &[1],
                         DirectTableOp::TablePut { .. } => &[1, 2],
-                        DirectTableOp::AtomicLoadU64
+                        DirectTableOp::OrderedFirst
+                        | DirectTableOp::AtomicLoadU64
                         | DirectTableOp::AtomicStoreU64
                         | DirectTableOp::AtomicFetchAddU64
                         | DirectTableOp::EtsInsertU64_4
@@ -5410,6 +5730,7 @@ pub(super) fn compile_function(
 
     let dead_ok_results = find_dead_ok_results(func, &live_regs);
     let (fused_get_map, fused_unpack_map, fused_unpack_clones) = find_fused_get_unpack_u64(func);
+    let fused_walk = find_fused_ordered_walk_u64(func);
     let (fused_get_len_sites, fused_get_len_bins) = find_fused_get_len(func);
     let mut fused_get_actual_len: std::collections::HashMap<usize, ClifVal> = std::collections::HashMap::new();
     let (skip_div_rems, div_cmps) = find_divisibility_rems(func);
@@ -5473,6 +5794,15 @@ pub(super) fn compile_function(
     };
     let elided_clones = find_elided_clones(func, functions);
     let binary_slice_plan = analyze_binary_slices(func, &elided_clones);
+    let mut walk_len_vars: Vec<Variable> = Vec::with_capacity(fused_walk.group_count);
+    for _ in 0..fused_walk.group_count {
+        let v = Variable::from_u32(next_inline_var);
+        next_inline_var += 1;
+        builder.declare_var(v, types::I64);
+        let z = builder.ins().iconst(types::I64, 0);
+        builder.def_var(v, z);
+        walk_len_vars.push(v);
+    }
     let cached_inline_frame = can_cache_inline_frames(
         func, &schedule, functions, &callee_refs, &elided_clones, &binary_slice_plan, &ephemeral_packed_regs,
     ).then(|| {
@@ -6759,10 +7089,25 @@ pub(super) fn compile_function(
                                 let oflag = builder.ins().iconst(types::I8, i64::from(ordered));
                                 (helpers.call_table_remove_bytes(&mut builder, &[ctx_ptr, id, kp, kl, oflag]), 2i64)
                             }
+                            DirectTableOp::OrderedFirst => {
+                                let id = regs[args[0].0][0];
+                                if let Some(&(_, little)) = dest.and_then(|d| fused_walk.call_map.get(&d.0)) {
+                                    let zp = builder.ins().iconst(ptr_ty, 0);
+                                    let fl = builder.ins().iconst(types::I8, i64::from(little | 2));
+                                    (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, zp, zp, fl]), 2i64)
+                                } else {
+                                    (helpers.call_ordered_first_bytes(&mut builder, &[ctx_ptr, id]), 2i64)
+                                }
+                            }
                             DirectTableOp::OrderedNext => {
                                 let id = regs[args[0].0][0];
                                 let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
-                                (helpers.call_ordered_next_bytes(&mut builder, &[ctx_ptr, id, kp, kl]), 2i64)
+                                if let Some(&(_, little)) = dest.and_then(|d| fused_walk.call_map.get(&d.0)) {
+                                    let fl = builder.ins().iconst(types::I8, i64::from(little));
+                                    (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, kp, kl, fl]), 2i64)
+                                } else {
+                                    (helpers.call_ordered_next_bytes(&mut builder, &[ctx_ptr, id, kp, kl]), 2i64)
+                                }
                             }
                             DirectTableOp::AtomicLoadU64 => {
                                 let op_c = builder.ins().iconst(types::I8, 0);
@@ -6827,6 +7172,10 @@ pub(super) fn compile_function(
                             if let Some(&(bin_r, _)) = fused_get_map.get(&dest.0) {
                                 let actual_len = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 24);
                                 fused_get_actual_len.insert(bin_r, actual_len);
+                            }
+                            if let Some(&(group_idx, _)) = fused_walk.call_map.get(&dest.0) {
+                                let actual_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, super::OFF_WIDE_TMP);
+                                builder.def_var(walk_len_vars[group_idx], actual_len);
                             }
                             let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported host result")?;
                             let discard = matches!(dop, DirectTableOp::PdictPut | DirectTableOp::PdictErase)
@@ -7651,6 +8000,14 @@ pub(super) fn compile_function(
                                     continue;
                                 }
                             }
+                            if let Some(&group_idx) = fused_walk.unpack_map.get(&dest.0) {
+                                let actual_len = builder.use_var(walk_len_vars[group_idx]);
+                                let not_8 = builder.ins().icmp_imm(IntCC::NotEqual, actual_len, 8);
+                                super::ops::trap_if(&mut builder, not_8, fault_block, super::FAULT_INVALID_VALUE);
+                                let val = regs[args[0].0][0];
+                                regs[dest.0] = vec![val];
+                                continue;
+                            }
                             let handle = regs[args[0].0][0];
                             let little_raw = regs[args[1].0][0];
                             let hdrs = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_BINARY_HEADERS_PTR);
@@ -7791,7 +8148,7 @@ pub(super) fn compile_function(
                     builder.ins().brif(failed, fault_block, &[st], cont, &[]);
                     builder.switch_to_block(cont);
                 }
-                Op::Clone { dest, source } if elided_clones.contains(dest) || fused_unpack_clones.contains(&dest.0) => {
+                Op::Clone { dest, source } if elided_clones.contains(dest) || fused_unpack_clones.contains(&dest.0) || fused_walk.clones.contains(&dest.0) => {
                     const_ints[dest.0] = const_ints[source.0];
                     regs[dest.0] = regs[source.0].clone();
                     if let Some(&pair) = entry_bin_hdrs.get(source) {
@@ -7852,6 +8209,10 @@ pub(super) fn compile_function(
                         }
                         if let Some(&actual_len) = fused_get_actual_len.get(&source.0) {
                             regs[dest.0] = vec![actual_len];
+                            continue;
+                        }
+                        if let Some(&group_idx) = fused_walk.len_map.get(&source.0) {
+                            regs[dest.0] = vec![builder.use_var(walk_len_vars[group_idx])];
                             continue;
                         }
                         if let Some(&(_, sub_len)) = ephemeral_bin_slices.get(source) {

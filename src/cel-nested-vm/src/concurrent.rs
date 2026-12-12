@@ -1079,6 +1079,39 @@ impl Registry {
         Ok(t.next_small(key))
     }
 
+    pub(crate) fn ordered_first_u64_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        little: bool,
+    ) -> Result<Option<(cel_table::SmallBytes, u64, u64)>, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let reclaim::ManagedTable::OrderedSet(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        Ok(t.first_small_u64(little).map(|(k, n, v)| (k, n as u64, v)))
+    }
+
+    pub(crate) fn ordered_next_u64_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        key: &[u8],
+        little: bool,
+    ) -> Result<Option<(cel_table::SmallBytes, u64, u64)>, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let reclaim::ManagedTable::OrderedSet(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        Ok(t.next_small_u64(key, little).map(|(k, n, v)| (k, n as u64, v)))
+    }
+
     pub(crate) fn table_get_raw(&self, owner: u64, ordered: bool, id: u64, key: &[u8]) -> Result<Option<cel_table::SmallBytes>, String> {
         let module = if ordered { "ordered_set_table" } else { "table" };
         let Some(slot_entry) = self.slots.read(id) else {

@@ -63,7 +63,7 @@ impl SharedBytes {
 
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
 
-const INLINE_BIN_CAP: usize = 23;
+pub(super) const INLINE_BIN_CAP: usize = 23;
 
 #[derive(Clone, Debug)]
 pub enum CowBinary {
@@ -254,6 +254,130 @@ impl Deref for CowBinary {
     }
 }
 
+const BIN_CHUNK_SHIFT: usize = 10;
+const BIN_CHUNK_SIZE: usize = 1 << BIN_CHUNK_SHIFT;
+const BIN_CHUNK_MASK: usize = BIN_CHUNK_SIZE - 1;
+
+/// Segmented arena for `CowBinary` values with stable element addresses.
+/// Inline binary buffers (`CowBinary::Inline`) never relocate on growth, so
+/// `JitContext::binary_headers` pointers remain valid without O(N) fixups.
+#[derive(Default)]
+pub struct BinaryPool {
+    chunks: Vec<Vec<CowBinary>>,
+    len: usize,
+}
+
+impl BinaryPool {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { chunks: Vec::new(), len: 0 }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.chunks.len() << BIN_CHUNK_SHIFT
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&CowBinary> {
+        if idx >= self.len {
+            return None;
+        }
+        Some(&self.chunks[idx >> BIN_CHUNK_SHIFT][idx & BIN_CHUNK_MASK])
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, idx: usize) -> Option<&mut CowBinary> {
+        if idx >= self.len {
+            return None;
+        }
+        Some(&mut self.chunks[idx >> BIN_CHUNK_SHIFT][idx & BIN_CHUNK_MASK])
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: CowBinary) {
+        let c = self.len >> BIN_CHUNK_SHIFT;
+        if c == self.chunks.len() {
+            self.chunks.push(Vec::with_capacity(BIN_CHUNK_SIZE));
+        }
+        self.chunks[c].push(value);
+        self.len += 1;
+    }
+
+    /// # Safety
+    /// Caller must ensure `self.len < self.capacity()`.
+    #[inline(always)]
+    pub unsafe fn push_unchecked_ptr(&mut self, value: CowBinary) -> *const CowBinary {
+        let id = self.len;
+        let c = id >> BIN_CHUNK_SHIFT;
+        let off = id & BIN_CHUNK_MASK;
+        let chunk = self.chunks.get_unchecked_mut(c);
+        let slot = chunk.as_mut_ptr().add(off);
+        slot.write(value);
+        chunk.set_len(off + 1);
+        self.len = id + 1;
+        slot
+    }
+
+    pub fn try_reserve(&mut self, extra: usize) -> Result<(), std::collections::TryReserveError> {
+        let target = self.len.saturating_add(extra);
+        let need_chunks = (target.saturating_add(BIN_CHUNK_MASK)) >> BIN_CHUNK_SHIFT;
+        if need_chunks > self.chunks.len() {
+            self.chunks.try_reserve(need_chunks - self.chunks.len())?;
+            while self.chunks.len() < need_chunks {
+                let mut v = Vec::new();
+                v.try_reserve_exact(BIN_CHUNK_SIZE)?;
+                self.chunks.push(v);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reserve(&mut self, extra: usize) {
+        let target = self.len.saturating_add(extra);
+        let need_chunks = (target.saturating_add(BIN_CHUNK_MASK)) >> BIN_CHUNK_SHIFT;
+        if need_chunks > self.chunks.len() {
+            self.chunks.reserve(need_chunks - self.chunks.len());
+            while self.chunks.len() < need_chunks {
+                self.chunks.push(Vec::with_capacity(BIN_CHUNK_SIZE));
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        let used_chunks = (self.len + BIN_CHUNK_MASK) >> BIN_CHUNK_SHIFT;
+        for chunk in self.chunks.iter_mut().take(used_chunks) {
+            chunk.clear();
+        }
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = &CowBinary> {
+        self.chunks.iter().flat_map(|c| c.iter())
+    }
+}
+
+impl std::ops::Index<usize> for BinaryPool {
+    type Output = CowBinary;
+    #[inline]
+    fn index(&self, idx: usize) -> &Self::Output {
+        &self.chunks[idx >> BIN_CHUNK_SHIFT][idx & BIN_CHUNK_MASK]
+    }
+}
+
+impl std::ops::IndexMut<usize> for BinaryPool {
+    #[inline]
+    fn index_mut(&mut self, idx: usize) -> &mut Self::Output {
+        &mut self.chunks[idx >> BIN_CHUNK_SHIFT][idx & BIN_CHUNK_MASK]
+    }
+}
+
 #[inline]
 fn check_alloc(ctx: &mut JitContext, extra_bytes: usize) -> bool {
     if ctx.max_memory_bytes == usize::MAX {
@@ -356,29 +480,10 @@ pub(super) fn push_view(ctx: &mut JitContext, view: CowBinary) -> Option<u64> {
     let id = ctx.binaries.len();
     let wcap = compute_write_cap(&view);
     if id == ctx.binaries.capacity() {
-        let extra = if id == 0 { 64 } else { id };
-        if ctx.binaries.try_reserve(extra).is_err()
-            || ctx.binary_headers.try_reserve(extra).is_err()
-            || ctx.binary_caps.try_reserve(extra).is_err()
-        {
+        if ctx.binaries.try_reserve(BIN_CHUNK_SIZE).is_err() {
             ctx.fault = FAULT_MEMORY;
             return None;
         }
-        ctx.binaries.push(view);
-        for (i, bin) in ctx.binaries.iter().enumerate().take(id) {
-            if matches!(bin, CowBinary::Inline { .. }) {
-                ctx.binary_headers[i].ptr = bin.as_slice().as_ptr();
-            }
-        }
-        let slice = ctx.binaries[id].as_slice();
-        ctx.binary_headers.push(super::vec::VecHeader {
-            ptr: slice.as_ptr(),
-            len: slice.len() as u64,
-        });
-        ctx.binary_caps.push(wcap);
-        ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
-        ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
-        return Some(id as u64);
     }
     ctx.binaries.push(view);
     let slice = ctx.binaries[id].as_slice();
@@ -406,11 +511,6 @@ pub(super) fn reserve_additional(ctx: &mut JitContext, extra: usize) {
     let len = ctx.binaries.len();
     if len + extra > ctx.binaries.capacity() {
         ctx.binaries.reserve(extra);
-        for (i, bin) in ctx.binaries.iter().enumerate() {
-            if matches!(bin, CowBinary::Inline { .. }) {
-                ctx.binary_headers[i].ptr = bin.as_slice().as_ptr();
-            }
-        }
     }
     if len + extra > ctx.binary_headers.capacity() {
         ctx.binary_headers.reserve(extra);
@@ -907,9 +1007,7 @@ fn push_inline_buf(ctx: &mut JitContext, buf: [u8; INLINE_BIN_CAP], n: usize) ->
         }
         ctx.heap_bytes = next;
         unsafe {
-            let bin_slot = ctx.binaries.as_mut_ptr().add(id);
-            bin_slot.write(view);
-            ctx.binaries.set_len(id + 1);
+            let bin_slot = ctx.binaries.push_unchecked_ptr(view);
             let ptr = match &*bin_slot {
                 CowBinary::Inline { buf, .. } => buf.as_ptr(),
                 _ => std::hint::unreachable_unchecked(),
@@ -1213,23 +1311,23 @@ pub(super) extern "C" fn jit_binary_slice_u64_moved(
 
 const MAX_POOLED_BINARIES: usize = 16_384;
 
-type BinaryPoolBufs = (Vec<CowBinary>, Vec<super::vec::VecHeader<u8>>, Vec<u64>);
+type BinaryPoolBufs = (BinaryPool, Vec<super::vec::VecHeader<u8>>, Vec<u64>);
 
 thread_local! {
     static BINARY_POOL: std::cell::RefCell<Option<BinaryPoolBufs>> =
         const { std::cell::RefCell::new(None) };
 }
 
-pub(super) fn take_pooled_buffers() -> (Vec<CowBinary>, Vec<super::vec::VecHeader<u8>>, Vec<u64>) {
+pub(super) fn take_pooled_buffers() -> BinaryPoolBufs {
     BINARY_POOL
         .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut g| g.take()))
         .ok()
         .flatten()
-        .unwrap_or_else(|| (Vec::new(), Vec::new(), Vec::new()))
+        .unwrap_or_else(|| (BinaryPool::new(), Vec::new(), Vec::new()))
 }
 
 pub(super) fn recycle_buffers(
-    binaries: &mut Vec<CowBinary>,
+    binaries: &mut BinaryPool,
     headers: &mut Vec<super::vec::VecHeader<u8>>,
     caps: &mut Vec<u64>,
 ) {

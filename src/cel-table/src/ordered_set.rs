@@ -579,8 +579,52 @@ impl OrderedSetTable {
     pub fn first(&self) -> Option<KeyedRow> {
         self.neighbor(None, false)
     }
+    #[inline]
+    fn decode_u64_len(bytes: &[u8], little: bool) -> (usize, u64) {
+        let val = if bytes.len() == 8 {
+            let arr: [u8; 8] = bytes.try_into().unwrap();
+            if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
+        } else {
+            0
+        };
+        (bytes.len(), val)
+    }
+
     pub fn first_small(&self) -> Option<(SmallBytes, SmallBytes)> {
         self.neighbor_small(None, false)
+    }
+
+    pub fn first_small_u64(&self, little: bool) -> Option<(SmallBytes, usize, u64)> {
+        self.neighbor_small(None, false).map(|(k, v)| {
+            let (len, val) = Self::decode_u64_len(v.as_slice(), little);
+            (k, len, val)
+        })
+    }
+
+    pub fn next_small_u64(&self, key: &[u8], little: bool) -> Option<(SmallBytes, usize, u64)> {
+        let epoch = self.mutation_epoch.load(Ordering::Acquire);
+        let hit = NEXT_WALK_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.table_id == self.table_id
+                && cache.epoch == epoch
+                && cache.pos + 1 < cache.entries.len()
+                && cache.entries[cache.pos].0.as_slice() == key
+            {
+                cache.pos += 1;
+                let (ref k, ref v) = cache.entries[cache.pos];
+                let (len, val) = Self::decode_u64_len(v.bytes.as_slice(), little);
+                Some((k.clone(), len, val))
+            } else {
+                None
+            }
+        });
+        if hit.is_some() {
+            return hit;
+        }
+        self.next_refill_small(key).map(|(k, v)| {
+            let (len, val) = Self::decode_u64_len(v.as_slice(), little);
+            (k, len, val)
+        })
     }
     pub fn next_small(&self, key: &[u8]) -> Option<(SmallBytes, SmallBytes)> {
         let epoch = self.mutation_epoch.load(Ordering::Acquire);
