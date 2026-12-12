@@ -18,7 +18,6 @@ use hashbrown::hash_table::Entry as HashTableEntry;
 use hashbrown::HashTable;
 use indexmap::IndexSet;
 use std::borrow::Cow;
-use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -224,7 +223,7 @@ impl BagShard {
         self.bytes -= bytes;
         if self.buckets.len() <= 256 && self.buckets.capacity() >= 8192 {
             self.buckets
-                .shrink_to_fit(|entry| hasher.hash_one(entry.key.as_slice()));
+                .shrink_to_fit(|entry| hasher.hash_bytes(entry.key.as_slice()));
         }
     }
 }
@@ -399,7 +398,7 @@ impl BagTable {
 
     #[inline(always)]
     fn hash_and_shard(&self, key: &[u8]) -> (u64, usize) {
-        let hash = self.shard_hash.hash_one(key);
+        let hash = self.shard_hash.hash_bytes(key);
         let shard = self.shard_hash.shard_from_hash(hash, self.shards.len());
         (hash, shard)
     }
@@ -446,8 +445,8 @@ impl BagTable {
             } = &mut *map;
             let (add_bytes, retired_cache) = match buckets.entry(
                 hash,
-                |entry| entry.key.as_slice() == key_ref,
-                |entry| hasher.hash_one(entry.key.as_slice()),
+                |entry| entry.key.eq_slice(key_ref),
+                |entry| hasher.hash_bytes(entry.key.as_slice()),
             ) {
                 HashTableEntry::Occupied(mut occ) => {
                     if !self.allow_duplicates && occ.get().bucket.contains(value) {

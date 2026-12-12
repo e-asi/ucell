@@ -25,7 +25,7 @@ impl Dictionary {
     pub(crate) fn get_ref(&self, key: &[u8]) -> Option<&SmallBytes> {
         let hash = self.hasher.hash_bytes(key);
         self.entries
-            .find(hash, |(k, _)| k.as_slice() == key)
+            .find(hash, |(k, _)| k.eq_slice(key))
             .map(|(_, v)| v)
     }
 
@@ -113,7 +113,7 @@ impl Dictionary {
         };
         match self.entries.entry(
             hash,
-            |(k, _)| k.as_slice() == key,
+            |(k, _)| k.eq_slice(key),
             |(k, _)| hasher.hash_bytes(k.as_slice()),
         ) {
             Entry::Occupied(mut occ) => {
@@ -139,7 +139,7 @@ impl Dictionary {
         let len = value.len();
         match self.entries.entry(
             hash,
-            |(k, _)| k.as_slice() == key,
+            |(k, _)| k.eq_slice(key),
             |(k, _)| hasher.hash_bytes(k.as_slice()),
         ) {
             Entry::Occupied(mut occ) => {
@@ -165,7 +165,7 @@ impl Dictionary {
         let len = value.len();
         match self.entries.entry(
             hash,
-            |(k, _)| k.as_slice() == key,
+            |(k, _)| k.eq_slice(key),
             |(k, _)| hasher.hash_bytes(k.as_slice()),
         ) {
             Entry::Occupied(mut occ) => {
@@ -188,7 +188,7 @@ impl Dictionary {
         let hash = self.hasher.hash_bytes(key);
         let occ = self
             .entries
-            .find_entry(hash, |(k, _)| k.as_slice() == key)
+            .find_entry(hash, |(k, _)| k.eq_slice(key))
             .ok()?;
         let ((_, value), _) = occ.remove();
         self.bytes -= key.len() + value.len();
@@ -198,7 +198,7 @@ impl Dictionary {
     #[inline]
     fn erase_discard(&mut self, key: &[u8]) {
         let hash = self.hasher.hash_bytes(key);
-        if let Ok(occ) = self.entries.find_entry(hash, |(k, _)| k.as_slice() == key) {
+        if let Ok(occ) = self.entries.find_entry(hash, |(k, _)| k.eq_slice(key)) {
             let ((_, value), _) = occ.remove();
             self.bytes -= key.len() + value.len();
         }

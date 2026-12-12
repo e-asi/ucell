@@ -697,7 +697,7 @@ impl ZSetTable {
         let ord = OrderedScore::new(score)?;
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let hasher = guard.hasher;
-        let hash = hasher.hash_one(member);
+        let hash = hasher.hash_bytes(member);
         let max_entries = self.max_entries;
         let max_bytes = self.max_bytes;
         let ZSetInner {
@@ -712,8 +712,8 @@ impl ZSetTable {
         let cur_len = scores.len();
         match scores.entry(
             hash,
-            |&i| nodes[i as usize].member.as_slice() == member,
-            |&i| hasher.hash_one(nodes[i as usize].member.as_slice()),
+            |&i| nodes[i as usize].member.eq_slice(member),
+            |&i| hasher.hash_bytes(nodes[i as usize].member.as_slice()),
         ) {
             HashTableEntry::Occupied(occ) => {
                 let idx = *occ.get();
@@ -769,7 +769,7 @@ impl ZSetTable {
         }
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let hasher = guard.hasher;
-        let hash = hasher.hash_one(member);
+        let hash = hasher.hash_bytes(member);
         let max_entries = self.max_entries;
         let max_bytes = self.max_bytes;
         let ZSetInner {
@@ -784,8 +784,8 @@ impl ZSetTable {
         let cur_len = scores.len();
         match scores.entry(
             hash,
-            |&i| nodes[i as usize].member.as_slice() == member,
-            |&i| hasher.hash_one(nodes[i as usize].member.as_slice()),
+            |&i| nodes[i as usize].member.eq_slice(member),
+            |&i| hasher.hash_bytes(nodes[i as usize].member.as_slice()),
         ) {
             HashTableEntry::Occupied(occ) => {
                 let idx = *occ.get();
@@ -840,10 +840,10 @@ impl ZSetTable {
 
     pub fn zscore(&self, member: &[u8]) -> Option<f64> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let hash = guard.hasher.hash_one(member);
+        let hash = guard.hasher.hash_bytes(member);
         let &idx = guard
             .scores
-            .find(hash, |&i| guard.nodes[i as usize].member.as_slice() == member)?;
+            .find(hash, |&i| guard.nodes[i as usize].member.eq_slice(member))?;
         Some(guard.nodes[idx as usize].score.0)
     }
 
@@ -851,11 +851,11 @@ impl ZSetTable {
         let removed_member = {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             let hasher = guard.hasher;
-            let hash = hasher.hash_one(member);
+            let hash = hasher.hash_bytes(member);
             let idx = {
                 let ZSetInner { scores, nodes, .. } = &mut *guard;
                 let Ok(occ) =
-                    scores.find_entry(hash, |&i| nodes[i as usize].member.as_slice() == member)
+                    scores.find_entry(hash, |&i| nodes[i as usize].member.eq_slice(member))
                 else {
                     return false;
                 };
@@ -866,7 +866,7 @@ impl ZSetTable {
             let freed_member = guard.free_node(idx);
             if guard.scores.len() <= 256 && guard.scores.capacity() >= 8192 {
                 let ZSetInner { scores, nodes, .. } = &mut *guard;
-                scores.shrink_to_fit(|&i| hasher.hash_one(nodes[i as usize].member.as_slice()));
+                scores.shrink_to_fit(|&i| hasher.hash_bytes(nodes[i as usize].member.as_slice()));
             }
             let bytes_delta = freed_member.len().saturating_add(8);
             guard.payload_bytes -= bytes_delta;
@@ -885,10 +885,10 @@ impl ZSetTable {
     /// Expected O(log N) 0-based ascending rank.
     pub fn zrank(&self, member: &[u8]) -> Option<usize> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let hash = guard.hasher.hash_one(member);
+        let hash = guard.hasher.hash_bytes(member);
         let &idx = guard
             .scores
-            .find(hash, |&i| guard.nodes[i as usize].member.as_slice() == member)?;
+            .find(hash, |&i| guard.nodes[i as usize].member.eq_slice(member))?;
         let ord = guard.nodes[idx as usize].score;
         TreapNode::rank(&guard.nodes, guard.root, ord, member)
     }
@@ -896,10 +896,10 @@ impl ZSetTable {
     /// Expected O(log N) 0-based descending rank.
     pub fn zrevrank(&self, member: &[u8]) -> Option<usize> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let hash = guard.hasher.hash_one(member);
+        let hash = guard.hasher.hash_bytes(member);
         let &idx = guard
             .scores
-            .find(hash, |&i| guard.nodes[i as usize].member.as_slice() == member)?;
+            .find(hash, |&i| guard.nodes[i as usize].member.eq_slice(member))?;
         let ord = guard.nodes[idx as usize].score;
         let asc = TreapNode::rank(&guard.nodes, guard.root, ord, member)?;
         let total = TreapNode::subtree_size(&guard.nodes, guard.root) as usize;

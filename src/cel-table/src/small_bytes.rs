@@ -218,26 +218,68 @@ impl Borrow<[u8]> for SmallBytes {
     }
 }
 
+impl SmallBytes {
+    /// Fast equality against a byte slice with an inline 8-byte word path
+    /// avoiding glibc `bcmp`/`memcmp` PLT calls on 64-bit keys.
+    #[inline]
+    pub fn eq_slice(&self, other: &[u8]) -> bool {
+        let a = self.as_slice();
+        if a.len() != other.len() {
+            return false;
+        }
+        if a.len() == 8 {
+            return u64::from_ne_bytes(a.try_into().unwrap())
+                == u64::from_ne_bytes(other.try_into().unwrap());
+        }
+        a == other
+    }
+
+    /// Fast lexicographic comparison against a byte slice using big-endian
+    /// 64-bit word comparison for the first 8 bytes (avoiding `memcmp` PLT calls).
+    #[inline]
+    pub fn cmp_slice(&self, other: &[u8]) -> std::cmp::Ordering {
+        let a = self.as_slice();
+        if a.len() >= 8 && other.len() >= 8 {
+            let va = u64::from_be_bytes(a[..8].try_into().unwrap());
+            let vb = u64::from_be_bytes(other[..8].try_into().unwrap());
+            if va != vb {
+                return va.cmp(&vb);
+            }
+            if a.len() == 8 && other.len() == 8 {
+                return std::cmp::Ordering::Equal;
+            }
+            return a[8..].cmp(&other[8..]);
+        }
+        a.cmp(other)
+    }
+}
+
 impl Eq for SmallBytes {}
 
 impl PartialEq for SmallBytes {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
+        match (&self.0, &other.0) {
+            (Repr::Inline { len: 8, buf: a }, Repr::Inline { len: 8, buf: b }) => {
+                u64::from_ne_bytes(a[..8].try_into().unwrap())
+                    == u64::from_ne_bytes(b[..8].try_into().unwrap())
+            }
+            _ => self.eq_slice(other.as_slice()),
+        }
     }
 }
 
 impl PartialEq<[u8]> for SmallBytes {
     #[inline]
     fn eq(&self, other: &[u8]) -> bool {
-        self.as_slice() == other
+        self.eq_slice(other)
     }
 }
 
 impl PartialEq<&[u8]> for SmallBytes {
     #[inline]
     fn eq(&self, other: &&[u8]) -> bool {
-        self.as_slice() == *other
+        self.eq_slice(other)
     }
 }
 
@@ -251,7 +293,27 @@ impl PartialOrd for SmallBytes {
 impl Ord for SmallBytes {
     #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.as_slice().cmp(other.as_slice())
+        match (&self.0, &other.0) {
+            (Repr::Inline { len: 8, buf: a }, Repr::Inline { len: 8, buf: b }) => {
+                let va = u64::from_be_bytes(a[..8].try_into().unwrap());
+                let vb = u64::from_be_bytes(b[..8].try_into().unwrap());
+                va.cmp(&vb)
+            }
+            (Repr::Inline { len: la, buf: a }, Repr::Inline { len: lb, buf: b }) => {
+                let la = usize::from(*la);
+                let lb = usize::from(*lb);
+                if la >= 8 && lb >= 8 {
+                    let va = u64::from_be_bytes(a[..8].try_into().unwrap());
+                    let vb = u64::from_be_bytes(b[..8].try_into().unwrap());
+                    if va != vb {
+                        return va.cmp(&vb);
+                    }
+                    return a[8..la].cmp(&b[8..lb]);
+                }
+                a[..la].cmp(&b[..lb])
+            }
+            _ => self.cmp_slice(other.as_slice()),
+        }
     }
 }
 

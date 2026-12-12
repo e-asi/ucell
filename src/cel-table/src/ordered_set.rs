@@ -14,6 +14,26 @@ use std::sync::{
 };
 
 type Tree = BTreeMap<SmallBytes, Row>;
+
+#[inline(always)]
+fn tree_get<'a>(tree: &'a Tree, key: &[u8]) -> Option<&'a Row> {
+    if key.len() <= crate::small_bytes::INLINE_CAP {
+        let k = SmallBytes::from_slice(key);
+        tree.get(&k)
+    } else {
+        tree.get(key)
+    }
+}
+
+#[inline(always)]
+fn tree_remove_entry(tree: &mut Tree, key: &[u8]) -> Option<(SmallBytes, Row)> {
+    if key.len() <= crate::small_bytes::INLINE_CAP {
+        let k = SmallBytes::from_slice(key);
+        tree.remove_entry(&k)
+    } else {
+        tree.remove_entry(key)
+    }
+}
 // A split is structural, and infrequent. Small tables keep a single tree.
 const SPLIT_ROWS: usize = 16384;
 const VERSION_LEASE_CHUNK: u64 = 1024;
@@ -242,12 +262,12 @@ impl OrderedSetTable {
         if !self.has_split.load(Ordering::Acquire) {
             let pt = read(&self.root.state.0);
             if !self.has_split.load(Ordering::Acquire) {
-                return pt.tree.get(key).cloned();
+                return tree_get(&pt.tree, key).cloned();
             }
         }
         let idx = self.index.read();
         let pt = read(&idx[partition(&idx, key)].state.0);
-        pt.tree.get(key).cloned()
+        tree_get(&pt.tree, key).cloned()
     }
 
     /// Zero-clone point lookup returning the value byte length directly under the read lock.
@@ -256,12 +276,12 @@ impl OrderedSetTable {
         if !self.has_split.load(Ordering::Acquire) {
             let pt = read(&self.root.state.0);
             if !self.has_split.load(Ordering::Acquire) {
-                return pt.tree.get(key).map(|row| row.bytes.len());
+                return tree_get(&pt.tree, key).map(|row| row.bytes.len());
             }
         }
         let idx = self.index.read();
         let pt = read(&idx[partition(&idx, key)].state.0);
-        pt.tree.get(key).map(|row| row.bytes.len())
+        tree_get(&pt.tree, key).map(|row| row.bytes.len())
     }
 
     pub fn get_u64(&self, key: &[u8], little: bool) -> Option<(usize, u64)> {
@@ -278,12 +298,12 @@ impl OrderedSetTable {
         if !self.has_split.load(Ordering::Acquire) {
             let pt = read(&self.root.state.0);
             if !self.has_split.load(Ordering::Acquire) {
-                return pt.tree.get(key).map(decode);
+                return tree_get(&pt.tree, key).map(decode);
             }
         }
         let idx = self.index.read();
         let pt = read(&idx[partition(&idx, key)].state.0);
-        pt.tree.get(key).map(decode)
+        tree_get(&pt.tree, key).map(decode)
     }
     pub fn put(
         &self,
@@ -498,10 +518,10 @@ impl OrderedSetTable {
             page = &idx_ref[i];
             pt = write(&page.state.0);
         }
-        if version.is_some_and(|v| pt.tree.get(key).is_none_or(|r| r.version != v)) {
+        if version.is_some_and(|v| tree_get(&pt.tree, key).is_none_or(|r| r.version != v)) {
             return false;
         }
-        let Some(removed) = pt.tree.remove_entry(key) else {
+        let Some(removed) = tree_remove_entry(&mut pt.tree, key) else {
             return false;
         };
         self.bump_epoch();
