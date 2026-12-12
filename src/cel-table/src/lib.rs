@@ -234,9 +234,6 @@ impl<T> StripedRwLock<T> {
     }
 }
 
-#[repr(align(64))]
-pub(crate) struct StripedShard<T>(pub(crate) StripedRwLock<T>);
-
 
 pub(crate) const ROW_LEASE_CHUNK: usize = 64;
 pub(crate) const BYTE_LEASE_CHUNK: usize = 64 * 1024;

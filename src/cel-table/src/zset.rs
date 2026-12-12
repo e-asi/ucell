@@ -18,7 +18,7 @@ use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-const NONE: u32 = u32::MAX;
+const NONE: u32 = 0;
 const MAX_POOL_ENTRIES: usize = 4;
 const INLINE_STACK_CAP: usize = 64;
 
@@ -125,6 +125,19 @@ const _: () = assert!(std::mem::size_of::<TreapNode>() == 56);
 
 impl TreapNode {
     #[inline]
+    fn sentinel() -> Self {
+        Self {
+            score: OrderedScore(0.0),
+            member: SmallBytes::new(),
+            priority: 0,
+            size: 0,
+            left: NONE,
+            right: NONE,
+            parent: NONE,
+        }
+    }
+
+    #[inline]
     fn new(score: OrderedScore, member: SmallBytes, priority: u64) -> Self {
         Self {
             score,
@@ -139,11 +152,8 @@ impl TreapNode {
 
     #[inline(always)]
     fn subtree_size(nodes: &[Self], idx: u32) -> u32 {
-        if idx == NONE {
-            0
-        } else {
-            nodes[idx as usize].size
-        }
+        // nodes[0] is the permanent sentinel with size == 0, avoiding a branch.
+        nodes[idx as usize].size
     }
 
     #[inline(always)]
@@ -653,7 +663,7 @@ impl ZSetInner {
         Self {
             hasher: FastBuildHasher::new(),
             scores: HashTable::new(),
-            nodes: Vec::new(),
+            nodes: vec![TreapNode::sentinel()],
             free_list: Vec::new(),
             root: NONE,
             payload_bytes: 0,
@@ -713,7 +723,10 @@ impl Drop for ZSetTable {
             return;
         };
         guard.scores.clear();
-        guard.nodes.clear();
+        guard.nodes.truncate(1);
+        if guard.nodes.is_empty() {
+            guard.nodes.push(TreapNode::sentinel());
+        }
         guard.free_list.clear();
         guard.root = NONE;
         guard.payload_bytes = 0;
@@ -1120,7 +1133,11 @@ impl ZSetTable {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             let removed = guard.scores.len();
             let scores = std::mem::take(&mut guard.scores);
-            let nodes = std::mem::take(&mut guard.nodes);
+            let nodes = if guard.nodes.len() > 1 || guard.nodes.capacity() > 1 {
+                std::mem::replace(&mut guard.nodes, vec![TreapNode::sentinel()])
+            } else {
+                Vec::new()
+            };
             let free_list = std::mem::take(&mut guard.free_list);
             guard.root = NONE;
             guard.payload_bytes = 0;

@@ -1,8 +1,5 @@
 //! Per-key atomic, versioned byte snapshots for managed Actor tables.
-use super::{
-    ChunkedQuota, ShardLease, ShardLive, StripedRwLock, StripedShard, BYTE_LEASE_CHUNK,
-    ROW_LEASE_CHUNK,
-};
+use super::{ChunkedQuota, ShardLease, ShardLive, BYTE_LEASE_CHUNK, ROW_LEASE_CHUNK};
 use crate::fast_hash::FastBuildHasher;
 use crate::small_bytes::SmallBytes;
 use indexmap::map::raw_entry_v1::RawEntryMut;
@@ -11,8 +8,33 @@ use indexmap::IndexMap;
 use std::borrow::Cow;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Mutex, OnceLock,
+    Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
+
+#[repr(align(64))]
+struct AlignedSnapshotShard(RwLock<SnapshotShard>);
+
+impl AlignedSnapshotShard {
+    #[inline(always)]
+    fn new(shard: SnapshotShard) -> Self {
+        Self(RwLock::new(shard))
+    }
+
+    #[inline(always)]
+    fn read(&self) -> RwLockReadGuard<'_, SnapshotShard> {
+        self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline(always)]
+    fn write(&self) -> RwLockWriteGuard<'_, SnapshotShard> {
+        self.0.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self) -> &mut SnapshotShard {
+        self.0.get_mut().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// One owned key paired with its immutable row snapshot.
 pub type KeyedRow = (Box<[u8]>, Row);
@@ -84,7 +106,7 @@ impl SnapshotShard {
 pub struct RowPreview { pub key:Vec<u8>, pub key_len:usize, pub value:Vec<u8>, pub value_len:usize }
 
 pub struct SnapshotTable {
-    shards: Vec<StripedShard<SnapshotShard>>,
+    shards: Vec<AlignedSnapshotShard>,
     shard_hash: FastBuildHasher,
     shard_live: Vec<ShardLive>,
     row_quota: ChunkedQuota,
@@ -127,7 +149,7 @@ impl SnapshotTable {
         let shard_hash = FastBuildHasher::new();
         Self {
             shards: (0..shards)
-                .map(|_| StripedShard(StripedRwLock::new(SnapshotShard::new(shard_hash))))
+                .map(|_| AlignedSnapshotShard::new(SnapshotShard::new(shard_hash)))
                 .collect(),
             shard_hash,
             shard_live: (0..shards).map(|_| ShardLive::new()).collect(),
@@ -171,7 +193,7 @@ impl SnapshotTable {
             .shards
             .iter_mut()
             .map(|shard| {
-                let s = shard.0.get_mut();
+                let s = shard.get_mut();
                 s.entries.capacity()
             })
             .sum();
@@ -187,7 +209,7 @@ impl SnapshotTable {
     pub fn get(&self, key: &[u8]) -> Option<Row> {
         let hash = self.shard_hash.hash_bytes(key);
         let shard = self.shard_hash.shard_from_hash(hash, self.shards.len());
-        self.shards[shard].0.read()
+        self.shards[shard].read()
             .entries
             .raw_entry_v1()
             .from_hash(hash, |k| k.eq_slice(key))
@@ -199,7 +221,7 @@ impl SnapshotTable {
     pub fn get_len(&self, key: &[u8]) -> Option<usize> {
         let hash = self.shard_hash.hash_bytes(key);
         let shard = self.shard_hash.shard_from_hash(hash, self.shards.len());
-        self.shards[shard].0.read()
+        self.shards[shard].read()
             .entries
             .raw_entry_v1()
             .from_hash(hash, |k| k.eq_slice(key))
@@ -212,7 +234,7 @@ impl SnapshotTable {
     pub fn get_u64(&self, key: &[u8], little: bool) -> Option<(usize, u64)> {
         let hash = self.shard_hash.hash_bytes(key);
         let shard = self.shard_hash.shard_from_hash(hash, self.shards.len());
-        self.shards[shard].0.read()
+        self.shards[shard].read()
             .entries
             .raw_entry_v1()
             .from_hash(hash, |k| k.eq_slice(key))
@@ -247,7 +269,7 @@ impl SnapshotTable {
 
     fn reclaim_leases(&self) {
         for shard in &self.shards {
-            let mut guard = shard.0.write();
+            let mut guard = shard.write();
             self.row_quota.flush(&mut guard.row_lease);
             self.byte_quota.flush(&mut guard.byte_lease);
         }
@@ -280,7 +302,7 @@ impl SnapshotTable {
         let shard_idx = self.shard_hash.shard_from_hash(hash, self.shards.len());
         for attempt in 0..3 {
             let greedy = attempt == 0;
-            let mut guard = self.shards[shard_idx].0.write();
+            let mut guard = self.shards[shard_idx].write();
             let SnapshotShard {
                 entries,
                 payload_bytes,
@@ -395,7 +417,7 @@ impl SnapshotTable {
         let hash = self.shard_hash.hash_bytes(key);
         let shard_idx = self.shard_hash.shard_from_hash(hash, self.shards.len());
         let removed = {
-            let mut shard = self.shards[shard_idx].0.write();
+            let mut shard = self.shards[shard_idx].write();
             let RawEntryMut::Occupied(slot) = shard
                 .entries
                 .raw_entry_mut_v1()
@@ -447,7 +469,7 @@ impl SnapshotTable {
         let mut detached: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
         for (shard_idx, shard) in self.shards.iter().enumerate() {
             let old = {
-                let mut guard = shard.0.write();
+                let mut guard = shard.write();
                 let old = std::mem::replace(&mut *guard, SnapshotShard::new(self.shard_hash));
                 self.row_quota
                     .release_global(old.entries.len() + old.row_lease.credit);
@@ -488,7 +510,7 @@ impl SnapshotTable {
                 shard_idx += 1;
                 continue;
             }
-            let shard = self.shards[shard_idx].0.read();
+            let shard = self.shards[shard_idx].read();
             let total_in_shard = shard.entries.len();
             let mut consumed = 0usize;
             if let Some(page) = shard.entries.get_range(offset..) {
@@ -546,7 +568,7 @@ impl SnapshotTable {
                 shard_idx += 1;
                 continue;
             }
-            let shard = self.shards[shard_idx].0.read();
+            let shard = self.shards[shard_idx].read();
             let total_in_shard = shard.entries.len();
             let mut consumed = 0usize;
             if let Some(page) = shard.entries.get_range(offset..) {
@@ -605,7 +627,7 @@ impl SnapshotTable {
                 shard_idx += 1;
                 continue;
             }
-            let shard = self.shards[shard_idx].0.read();
+            let shard = self.shards[shard_idx].read();
             let total_in_shard = shard.entries.len();
             let mut consumed = 0usize;
             if let Some(page) = shard.entries.get_range(offset..) {
@@ -648,7 +670,7 @@ impl SnapshotTable {
         let stop = shard_id.saturating_add((2 * limit) as u64);
         while shard_id < count {
             if shard_id == stop { return Some((Some(shard_id), rows)); }
-            let shard = self.shards[shard_id as usize].0.try_read()?;
+            let shard = self.shards[shard_id as usize].0.try_read().ok()?;
             while let Some((key, row)) = shard.entries.get_index(offset) {
                 if rows.len() == limit {
                     return Some((Some((offset as u64).checked_mul(count)?.checked_add(shard_id)?), rows));
@@ -666,7 +688,7 @@ impl SnapshotTable {
     pub fn update_counter(&self, key: &[u8], delta: i64) -> Result<i64, Error> {
         let hash = self.shard_hash.hash_bytes(key);
         let shard_idx = self.shard_hash.shard_from_hash(hash, self.shards.len());
-        let mut shard = self.shards[shard_idx].0.write();
+        let mut shard = self.shards[shard_idx].write();
         let RawEntryMut::Occupied(mut entry) = shard
             .entries
             .raw_entry_mut_v1()
@@ -693,7 +715,7 @@ const MAX_POOLED_TABLES: usize = 256;
 const MAX_RETAINED_SHARD_CAP: usize = 4096;
 
 struct PooledShards {
-    shards: Vec<StripedShard<SnapshotShard>>,
+    shards: Vec<AlignedSnapshotShard>,
     shard_hash: FastBuildHasher,
     shard_live: Vec<ShardLive>,
     revisions: Vec<Revision>,
@@ -725,7 +747,7 @@ impl Drop for SnapshotTable {
         }
         drop(pool);
         for (i, shard) in self.shards.iter_mut().enumerate() {
-            let guard = shard.0.get_mut();
+            let guard = shard.get_mut();
             guard.entries.clear();
             if guard.entries.capacity() > MAX_RETAINED_SHARD_CAP {
                 guard.entries.shrink_to(0);
