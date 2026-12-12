@@ -5,6 +5,14 @@ use crate::Completed;
 
 impl Program {
     pub(super) fn prepare_resumable(&self, entry: &str) -> Result<(), Error> {
+        self.prepare_resumable_mode(entry, false)
+    }
+
+    pub fn prepare_resumable_one_shot(&self, entry: &str) -> Result<(), Error> {
+        self.prepare_resumable_mode(entry, true)
+    }
+
+    fn prepare_resumable_mode(&self, entry: &str, one_shot: bool) -> Result<(), Error> {
         let &root = self
             .function_ids
             .get(entry)
@@ -20,7 +28,11 @@ impl Program {
                     function
                         .compiled
                         .get_or_init(|| {
-                            Body::compile_with_plan(&function.function, function.vectors.as_deref())
+                            if one_shot {
+                                Body::compile_with_plan_one_shot(&function.function, function.vectors.as_deref())
+                            } else {
+                                Body::compile_with_plan(&function.function, function.vectors.as_deref())
+                            }
                         })
                         .as_ref()
                         .map_err(|message| {
@@ -376,6 +388,24 @@ impl CompiledHost<'_, '_> {
         args: &[Reg],
         dest: Option<Reg>,
     ) -> Result<Option<u32>, Fault> {
+        if self.runner.session.is_some() {
+            let callee = &self.runner.program.functions[index];
+            let has_compiled_jit = callee
+                .compiled
+                .get()
+                .and_then(|res| res.as_ref().ok())
+                .is_some_and(|body| body.has_jit());
+            if !has_compiled_jit {
+                let calls_fn = callee
+                    .calls
+                    .iter()
+                    .flat_map(|b| b.iter().flatten())
+                    .any(|t| matches!(t, CallTarget::Function(_)));
+                if !calls_fn {
+                    return Ok(None);
+                }
+            }
+        }
         let callee_name = self.runner.program.functions[index].function.name.as_str();
         let Ok(compiled) = self.runner.program.cranelift_program(callee_name) else {
             return Ok(None);

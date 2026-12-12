@@ -266,7 +266,7 @@ fn verified(candidate: &Candidate, allow_io: bool, allow_node: bool, pure_observ
     if pure_observer { check_observer_mir(&functions)?; }
     let program = cel_nested_vm::eval::Program::new(functions)
         .map_err(|error| vec![Diagnostic::new("verify", error.code(), error.to_string())])?;
-    program.prepare_jit(ENTRY)
+    program.prepare_resumable_one_shot(ENTRY)
         .map_err(|error| vec![Diagnostic::new("jit", error.code(), error.to_string())])?;
     Ok(None)
 }
@@ -693,11 +693,12 @@ impl Session {
         let mut imports=self.module_imports().to_vec();
         let old_count=imports.len();
         let candidates=celc_project::code_path::referenced(&parsed);
-        if !candidates.is_empty(){
+        if candidates.iter().any(|c|!imports.iter().any(|name|name==c)){
             let dirs = if self.pure_observer { Vec::new() } else {
                 self.config.code_path.directories(Some(&self.config.module_root)).map_err(|e|vec![Diagnostic::new("link","E_CODE_PATH",e.0)])?
             };
             for candidate in candidates {
+                if imports.iter().any(|name|name==&candidate){continue;}
                 let module=celc_project::code_path::resolve(&candidate,&dirs,false)
                     .map_err(|e|vec![Diagnostic::new("link","E_CODE_PATH",e.0)])?;
                 if imports.iter().any(|name|name==module){continue;}

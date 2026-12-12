@@ -1000,6 +1000,16 @@ impl Body {
     ) -> Result<Self, String> {
         Self::compile(function, plan, false, None)
     }
+    pub(crate) fn compile_with_plan_one_shot(
+        function: &Function,
+        plan: Option<&VectorPlan>,
+    ) -> Result<Self, String> {
+        Self::compile_with_mode(function, plan, false, None, true)
+    }
+    #[inline]
+    pub(crate) fn has_jit(&self) -> bool {
+        self.entry.is_some()
+    }
     fn compile(
         function: &Function,
         plan: Option<&VectorPlan>,
@@ -1058,7 +1068,7 @@ impl Body {
                     }
                 }
                 if let Some(site) = binary_word_site(op)
-                    .or_else(|| heap_codec_site(op, function, plan, block_id, index))
+                    .or_else(|| actor.then(|| heap_codec_site(op, function, plan, block_id, index)).flatten())
                     .or_else(|| heap_adapter_site(op, function, plan, helpers, block_id, index))
                     .or_else(|| std_list_site(op, function, plan, helpers, block_id, index))
                 {

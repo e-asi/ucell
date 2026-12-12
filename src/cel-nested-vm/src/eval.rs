@@ -169,7 +169,7 @@ impl SessionProgram{
   nested::session::verify(&plan).map_err(|error|Error::InvalidPlan(error.0))?;
   let returns=plan.returns.into_iter().map(|site|(site.block.0,site.values)).collect();
   let program=Program::prepare(plan.functions,Some((&plan.entry,&returns)))?;
-  program.prepare_resumable(&plan.entry)?;
+  program.prepare_resumable_one_shot(&plan.entry)?;
   Ok(Self{program,entry:plan.entry,bindings:plan.bindings,returns})
  }
  pub fn run(&self,parameters:&[Value],options:Options)->SessionOutcome{
