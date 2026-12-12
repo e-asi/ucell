@@ -105,9 +105,12 @@ pub struct HierarchicalWheel<T> {
     tails: [[u32; SLOTS]; LEVELS],
     overflow_head: u32,
     overflow_tail: u32,
+    overflow_min: AtomicU32,
     // Classify lazily when a query or cascade needs the bucket's order.
     // Shared readers can publish the same flags without changing any links.
     bucket_order: [[AtomicU8; SLOTS]; LEVELS],
+    // Cached earliest node index per bucket (or NONE if unknown/empty).
+    bucket_min: [[AtomicU32; SLOTS]; LEVELS],
 }
 
 impl<T> Default for HierarchicalWheel<T> {
@@ -133,7 +136,9 @@ impl<T> HierarchicalWheel<T> {
             tails: [[NONE; SLOTS]; LEVELS],
             overflow_head: NONE,
             overflow_tail: NONE,
+            overflow_min: AtomicU32::new(NONE),
             bucket_order: [const { [const { AtomicU8::new(UNKNOWN_ORDER) }; SLOTS] }; LEVELS],
+            bucket_min: [const { [const { AtomicU32::new(NONE) }; SLOTS] }; LEVELS],
         }
     }
 
@@ -207,8 +212,13 @@ impl<T> HierarchicalWheel<T> {
         if bucket == OVERFLOW_BUCKET {
             if tail == NONE {
                 self.overflow_head = id;
+                *self.overflow_min.get_mut() = id;
             } else {
                 self.nodes[tail as usize].next = id;
+                let min_slot = self.overflow_min.get_mut();
+                if *min_slot != NONE && key.0 < self.nodes[*min_slot as usize].at {
+                    *min_slot = id;
+                }
             }
             self.overflow_tail = id;
             return;
@@ -219,7 +229,8 @@ impl<T> HierarchicalWheel<T> {
         if tail == NONE {
             self.heads[level][slot] = id;
             self.bitmaps[level] |= bit;
-            *self.bucket_order[level][slot].get_mut() = UNKNOWN_ORDER;
+            *self.bucket_order[level][slot].get_mut() = ASCENDING | DESCENDING;
+            *self.bucket_min[level][slot].get_mut() = id;
         } else {
             let previous = &mut self.nodes[tail as usize];
             let flags = self.bucket_order[level][slot].get_mut();
@@ -227,6 +238,10 @@ impl<T> HierarchicalWheel<T> {
                 *flags &= Self::pair_order((previous.at, previous.order), key);
             }
             previous.next = id;
+            let min_slot = self.bucket_min[level][slot].get_mut();
+            if *min_slot != NONE && key.0 < self.nodes[*min_slot as usize].at {
+                *min_slot = id;
+            }
         }
         self.tails[level][slot] = id;
     }
@@ -277,6 +292,10 @@ impl<T> HierarchicalWheel<T> {
             } else {
                 self.overflow_tail = prev;
             }
+            let min_slot = self.overflow_min.get_mut();
+            if *min_slot == id {
+                *min_slot = NONE;
+            }
         } else {
             let level = (bucket as usize) / SLOTS;
             let slot = (bucket as usize) % SLOTS;
@@ -292,6 +311,12 @@ impl<T> HierarchicalWheel<T> {
             }
             if self.heads[level][slot] == NONE {
                 self.bitmaps[level] &= !(1u64 << slot);
+                *self.bucket_min[level][slot].get_mut() = NONE;
+            } else {
+                let min_slot = self.bucket_min[level][slot].get_mut();
+                if *min_slot == id {
+                    *min_slot = NONE;
+                }
             }
         }
     }
@@ -386,7 +411,7 @@ impl<T> HierarchicalWheel<T> {
     }
 
     pub fn insert(&mut self, at: Instant, payload: T) -> TimerHandle {
-        let origin = *self.origin.get_or_insert(at);
+        let origin = *self.origin.get_or_insert_with(|| Instant::now().min(at));
         let tick = Self::tick_of(origin, at);
         self.order = self.order.checked_add(1).expect("timer order exhausted");
         let order = self.order;
@@ -454,18 +479,30 @@ impl<T> HierarchicalWheel<T> {
             let bm = self.bitmaps[level];
             if bm != 0 {
                 let slot = bm.trailing_zeros() as usize;
+                let cached = self.bucket_min[level][slot].load(Ordering::Relaxed);
+                if cached != NONE {
+                    return cached;
+                }
                 let head = self.heads[level][slot];
                 let order = self.order_of_bucket(level, slot);
-                if order & ASCENDING != 0 {
-                    return head;
-                }
-                if order & DESCENDING != 0 {
-                    return self.tails[level][slot];
-                }
-                return self.earliest_in_chain(head);
+                let best = if order & ASCENDING != 0 {
+                    head
+                } else if order & DESCENDING != 0 {
+                    self.tails[level][slot]
+                } else {
+                    self.earliest_in_chain(head)
+                };
+                self.bucket_min[level][slot].store(best, Ordering::Relaxed);
+                return best;
             }
         }
-        self.earliest_in_chain(self.overflow_head)
+        let cached = self.overflow_min.load(Ordering::Relaxed);
+        if cached != NONE {
+            return cached;
+        }
+        let best = self.earliest_in_chain(self.overflow_head);
+        self.overflow_min.store(best, Ordering::Relaxed);
+        best
     }
 
     fn earliest_in_chain(&self, head: u32) -> u32 {
@@ -485,9 +522,11 @@ impl<T> HierarchicalWheel<T> {
         let tail = self.tails[level][slot];
         let bit = 1u64 << slot;
         let order = self.order_of_bucket(level, slot);
+        let prev_min = *self.bucket_min[level][slot].get_mut();
         self.heads[level][slot] = NONE;
         self.tails[level][slot] = NONE;
         self.bitmaps[level] &= !bit;
+        *self.bucket_min[level][slot].get_mut() = NONE;
         // For a monotone chain, equal destinations for both endpoints imply
         // that every timer goes to that bucket. Keep the existing links.
         if order != 0 {
@@ -503,6 +542,7 @@ impl<T> HierarchicalWheel<T> {
                 let dest_bit = 1u64 << dest_slot;
                 self.bitmaps[dest_level] |= dest_bit;
                 *self.bucket_order[dest_level][dest_slot].get_mut() = order;
+                *self.bucket_min[dest_level][dest_slot].get_mut() = prev_min;
                 while cur != NONE {
                     let node = &mut self.nodes[cur as usize];
                     node.bucket = bucket;
@@ -525,6 +565,7 @@ impl<T> HierarchicalWheel<T> {
         let mut cur = self.overflow_head;
         self.overflow_head = NONE;
         self.overflow_tail = NONE;
+        *self.overflow_min.get_mut() = NONE;
         while cur != NONE {
             let node = &self.nodes[cur as usize];
             let next = node.next;
@@ -571,8 +612,11 @@ impl<T> HierarchicalWheel<T> {
                     if next == NONE {
                         self.tails[0][slot] = NONE;
                         self.bitmaps[0] &= !(1u64 << slot);
+                        *self.bucket_min[0][slot].get_mut() = NONE;
                     } else {
                         self.nodes[next as usize].prev = NONE;
+                        // L0 slot is sorted ascending by ensure_l0_sorted, so next is the new min.
+                        *self.bucket_min[0][slot].get_mut() = next;
                     }
                     let payload = self.release_slot(head);
                     out.push(payload);
@@ -633,6 +677,7 @@ impl<T> HierarchicalWheel<T> {
                 let mut cur = self.heads[level][slot];
                 self.heads[level][slot] = NONE;
                 self.tails[level][slot] = NONE;
+                *self.bucket_min[level][slot].get_mut() = NONE;
                 while cur != NONE {
                     let next = self.nodes[cur as usize].next;
                     self.nodes[cur as usize].prev = NONE;
@@ -646,6 +691,7 @@ impl<T> HierarchicalWheel<T> {
         let mut cur = self.overflow_head;
         self.overflow_head = NONE;
         self.overflow_tail = NONE;
+        *self.overflow_min.get_mut() = NONE;
         while cur != NONE {
             let next = self.nodes[cur as usize].next;
             self.nodes[cur as usize].prev = NONE;
@@ -665,6 +711,7 @@ impl<T> HierarchicalWheel<T> {
                 let mut cur = self.heads[level][slot];
                 self.heads[level][slot] = NONE;
                 self.tails[level][slot] = NONE;
+                *self.bucket_min[level][slot].get_mut() = NONE;
                 while cur != NONE {
                     let next = self.nodes[cur as usize].next;
                     self.nodes[cur as usize].prev = NONE;
@@ -678,6 +725,7 @@ impl<T> HierarchicalWheel<T> {
         let mut cur = self.overflow_head;
         self.overflow_head = NONE;
         self.overflow_tail = NONE;
+        *self.overflow_min.get_mut() = NONE;
         while cur != NONE {
             let next = self.nodes[cur as usize].next;
             self.nodes[cur as usize].prev = NONE;

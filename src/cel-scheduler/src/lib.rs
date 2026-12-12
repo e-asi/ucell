@@ -119,7 +119,7 @@ impl Shared{
   std::sync::atomic::fence(Ordering::SeqCst);
   let word=&self.external_nonempty[shard_idx>>6];
   let bit=1u64<<(shard_idx&63);
-  if (word.load(Ordering::Relaxed)&bit)==0{
+  if (word.load(Ordering::SeqCst)&bit)==0{
    word.fetch_or(bit,Ordering::SeqCst);
   }
  }
@@ -218,7 +218,10 @@ impl SchedulerHandle{
    // SAFETY: `ptr` is valid for the entire duration of `task.run` on this thread
    // and `Worker::push` is called exclusively by the owning worker thread.
    unsafe{(*ptr).push(job);}
-   if self.shared.threads.get().is_some_and(|threads|threads.len()>1){self.shared.wake_idle();}
+   if self.shared.threads.get().is_some_and(|threads|threads.len()>1){
+    std::sync::atomic::fence(Ordering::SeqCst);
+    self.shared.wake_idle();
+   }
    return true;
   }
   // Fast reject post-shutdown traffic before touching per-shard admission,
@@ -348,10 +351,20 @@ impl Drop for Scheduler{fn drop(&mut self){self.shutdown();}}
 /// Work stealing is inherently contended. A single transient Retry does
 /// not mean the VM is idle: probe other workers and allow a small bounded
 /// retry round before parking. No spin loop is unbounded.
+enum StealOutcome{Job(Job),Empty,Contested}
 fn try_steal(
  current:usize,local:&Worker<Job>,peers:&[Stealer<Job>],shared:&Shared,
  poll_external:bool,donor:Option<usize>,
 )->Option<Job>{
+ match try_steal_outcome(current,local,peers,shared,poll_external,donor){
+  StealOutcome::Job(job)=>Some(job),
+  StealOutcome::Empty|StealOutcome::Contested=>None,
+ }
+}
+fn try_steal_outcome(
+ current:usize,local:&Worker<Job>,peers:&[Stealer<Job>],shared:&Shared,
+ poll_external:bool,donor:Option<usize>,
+)->StealOutcome{
  // A continuously yielding local job must not hide new admissions in the
  // external injector. Keep local FIFO throughput, but bound consecutive local slices.
  let ext_len=shared.external.len();
@@ -363,7 +376,7 @@ fn try_steal(
     continue;
    }
    for _ in 0..3{match shared.external[shard_idx].injector.steal_batch_and_pop(local){
-    Steal::Success(task)=>return Some(task),
+    Steal::Success(task)=>return StealOutcome::Job(task),
     Steal::Retry=>continue,
     Steal::Empty=>{shared.clear_external_if_empty(shard_idx);break;}
    }}
@@ -374,11 +387,12 @@ fn try_steal(
  // Sample one rotating peer, accounting for its currently executing job.
  if let Some(peer)=donor{
   if peers[peer].len()>local.len(){
-   if let Steal::Success(task)=peers[peer].steal(){return Some(task);}
+   if let Steal::Success(task)=peers[peer].steal(){return StealOutcome::Job(task);}
   }
  }
- if let Some(task)=local.pop(){return Some(task);}
+ if let Some(task)=local.pop(){return StealOutcome::Job(task);}
  const MAX_RETRY_ROUNDS:usize=3;
+ let mut last_contested=false;
  for round in 0..MAX_RETRY_ROUNDS{
   let mut contested=false;
   if shared.has_external_work(){
@@ -388,7 +402,7 @@ fn try_steal(
      continue;
     }
     match shared.external[shard_idx].injector.steal_batch_and_pop(local){
-     Steal::Success(task)=>return Some(task),
+     Steal::Success(task)=>return StealOutcome::Job(task),
      Steal::Retry=>contested=true,
      Steal::Empty=>shared.clear_external_if_empty(shard_idx),
     }
@@ -401,14 +415,15 @@ fn try_steal(
    let index=(current+round+offset)%peers.len();
    if index==current{continue;}
    match peers[index].steal_batch_and_pop(local){
-    Steal::Success(task)=>return Some(task),
+    Steal::Success(task)=>return StealOutcome::Job(task),
     Steal::Retry=>contested=true,
     Steal::Empty=>{},
    }
   }
+  last_contested=contested;
   if !contested{break;}
  }
- None
+ if last_contested{StealOutcome::Contested}else{StealOutcome::Empty}
 }
 fn worker_loop(
  index:usize,local:Worker<Job>,peers:Arc<Vec<Stealer<Job>>>,
@@ -452,8 +467,18 @@ fn worker_loop(
    idle.fetch_or(bit,Ordering::SeqCst);
    // A producer may have published work before it saw our idle bit.
    // Recheck after registering. An unpark during this check leaves a token.
-   let next=try_steal(index,&local,&peers,&shared,true,None);
-   if next.is_none()&&!shared.is_stopped(){thread::park_timeout(Duration::from_millis(10));}
+   let next=match try_steal_outcome(index,&local,&peers,&shared,true,None){
+    StealOutcome::Job(job)=>Some(job),
+    StealOutcome::Contested=>{
+     if (idle.load(Ordering::Relaxed)&bit)!=0{idle.fetch_and(!bit,Ordering::SeqCst);}
+     thread::yield_now();
+     return None;
+    }
+    StealOutcome::Empty=>{
+     if !shared.is_stopped(){thread::park_timeout(Duration::from_millis(10));}
+     None
+    }
+   };
    if (idle.load(Ordering::Relaxed)&bit)!=0{idle.fetch_and(!bit,Ordering::SeqCst);}
    next
   });
@@ -461,7 +486,10 @@ fn worker_loop(
    ran_last=true;
    // A batch steal can expose work just before this worker enters a long
    // handler. Let an idle peer claim that backlog while we are running.
-   if peers.len()>1&&!local.is_empty(){shared.wake_idle_preferred((index+1)%peers.len());}
+   if peers.len()>1&&!local.is_empty(){
+    std::sync::atomic::fence(Ordering::SeqCst);
+    shared.wake_idle_preferred((index+1)%peers.len());
+   }
    local_slices+=1;
    if peers.len()>1{balance_slices+=1;}
    // One bad native Runnable must not permanently kill a scheduler

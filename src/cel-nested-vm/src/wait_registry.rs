@@ -181,6 +181,8 @@ struct State{
 pub(crate) struct Sweep {
  fired: Vec<NonZeroU64>,
  jobs: Vec<Arc<dyn Runnable>>,
+ shard_fired: Vec<NonZeroU64>,
+ ordered: Vec<(u64, Arc<dyn Runnable>, NonZeroU64)>,
 }
 #[repr(align(64))]
 struct CachePadded<T>(T);
@@ -855,37 +857,34 @@ impl WaitRegistry{
     state.compact_timers();
    }
   }else{
-   let mut ordered:Vec<(u64,usize,NonZeroU64)>=Vec::new();
-   for (shard_idx,shard) in self.shards.iter().enumerate(){
+   sweep.ordered.clear();
+   for shard in self.shards.iter(){
     if remaining==0{break;}
-    let mut shard_fired=Vec::new();
+    sweep.shard_fired.clear();
     let mut state=lock(&shard.state);
-    state.wheel.expire_due(now,remaining,&mut shard_fired);
-    let added=shard_fired.len();
+    state.wheel.expire_due(now,remaining,&mut sweep.shard_fired);
+    let added=sweep.shard_fired.len();
     if added==0{continue;}
     state.local_wheel_timers.fetch_sub(added,Ordering::AcqRel);
-    for id in shard_fired{
+    for &id in &sweep.shard_fired{
      let entry=state.entries.get_mut(&WaitTicket(id.get())).expect("armed timer has a registration");
      debug_assert!(matches!(entry.phase,Phase::Pending));
      entry.wheel_handle=None;
-     ordered.push((entry.timer_seq,shard_idx,id));
+     if let Some(tid)=entry.sharded_timer.take(){cancelled_sharded.push(tid);}
+     let event=if entry.deadline_wins { WaitEvent::Deadline } else { WaitEvent::Timer };
+     entry.phase=Phase::Ready{event,notified:true};
+     sweep.ordered.push((entry.timer_seq,Arc::clone(&entry.runnable),id));
     }
+    state.ready+=added;
     state.compact_timers();
     remaining-=added;
    }
-   ordered.sort_unstable_by_key(|(seq,_,_)|*seq);
-   for (_,shard_idx,id) in ordered{
-    let mut state=lock(&self.shards[shard_idx].state);
-    if let Some(entry)=state.entries.get_mut(&WaitTicket(id.get())){
-     if matches!(entry.phase,Phase::Pending){
-      if let Some(tid)=entry.sharded_timer.take(){cancelled_sharded.push(tid);}
-      let event=if entry.deadline_wins { WaitEvent::Deadline } else { WaitEvent::Timer };
-      entry.phase=Phase::Ready{event,notified:true};
-      sweep.jobs.push(Arc::clone(&entry.runnable));
-      state.ready+=1;
-      sweep.fired.push(id);
-     }
-    }
+   if sweep.ordered.len()>1{
+    sweep.ordered.sort_unstable_by_key(|(seq,_,_)|*seq);
+   }
+   for (_,job,id) in sweep.ordered.drain(..){
+    sweep.jobs.push(job);
+    sweep.fired.push(id);
    }
   }
   for tid in cancelled_sharded{
