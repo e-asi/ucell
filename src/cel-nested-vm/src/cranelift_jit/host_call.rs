@@ -1046,8 +1046,8 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                         {
                             return Some(FAULT_MEMORY as u8);
                         }
-                        let kh = super::binary::push_slice_prechecked(ctx, ks);
-                        let vh = super::binary::push_slice_prechecked(ctx, vs);
+                        let kh = super::binary::push_small_bytes_ref_prechecked(ctx, k);
+                        let vh = super::binary::push_small_bytes_ref_prechecked(ctx, v);
                         data.push(kh);
                         data.push(vh);
                     }

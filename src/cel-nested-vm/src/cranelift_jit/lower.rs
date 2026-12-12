@@ -112,6 +112,8 @@ pub(super) struct RuntimeHelperIds {
     heap_pack: Option<FuncId>,
     cons_pack: Option<FuncId>,
     heap_rewind: Option<FuncId>,
+    binary_mark: Option<FuncId>,
+    binary_rewind: Option<FuncId>,
     host_heap: Option<FuncId>,
     host_call: Option<FuncId>,
     pdict_get_bytes: Option<FuncId>,
@@ -223,6 +225,8 @@ impl RuntimeHelperIds {
             heap_pack: None,
             cons_pack: None,
             heap_rewind: None,
+            binary_mark: None,
+            binary_rewind: None,
             host_heap: None,
             host_call: None,
             pdict_get_bytes: None,
@@ -546,6 +550,14 @@ impl RuntimeHelperIds {
         let ptr_ty = self.ptr_ty;
         *self.heap_rewind.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_heap_rewind", &[ptr_ty, types::I64, types::I64], &[]))
     }
+    fn id_binary_mark(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_mark.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_mark", &[ptr_ty], &[types::I64]))
+    }
+    fn id_binary_rewind(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_rewind.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_rewind", &[ptr_ty, types::I64], &[]))
+    }
     fn id_host_heap(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.host_heap.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_host_heap", &[ptr_ty, types::I32], &[types::I8]))
@@ -753,6 +765,8 @@ pub(super) struct RuntimeHelperRefs<'a> {
     heap_pack: Option<FuncRef>,
     cons_pack: Option<FuncRef>,
     heap_rewind: Option<FuncRef>,
+    binary_mark: Option<FuncRef>,
+    binary_rewind: Option<FuncRef>,
     host_heap: Option<FuncRef>,
     host_call: Option<FuncRef>,
     pdict_get_bytes: Option<FuncRef>,
@@ -864,6 +878,8 @@ impl<'a> RuntimeHelperRefs<'a> {
             heap_pack: None,
             cons_pack: None,
             heap_rewind: None,
+            binary_mark: None,
+            binary_rewind: None,
             host_heap: None,
             host_call: None,
             pdict_get_bytes: None,
@@ -1676,6 +1692,28 @@ impl<'a> RuntimeHelperRefs<'a> {
     }
     #[inline] pub(super) fn call_heap_rewind(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
         let fref = self.heap_rewind(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_mark(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_mark { return r; }
+        let id = self.ids.id_binary_mark(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_mark = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_mark(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_mark(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_rewind(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_rewind { return r; }
+        let id = self.ids.id_binary_rewind(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_rewind = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_rewind(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_rewind(builder.func);
         builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn host_heap(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
@@ -4423,6 +4461,101 @@ fn find_reverse_cons_loop(
     None
 }
 
+fn shape_forbids_binary_rewind(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::U64
+        | ValueShape::I64
+        | ValueShape::Bool
+        | ValueShape::Float(_)
+        | ValueShape::Narrow(_)
+        | ValueShape::Atom
+        | ValueShape::Text
+        | ValueShape::HeapText
+        | ValueShape::Wide(_) => false,
+        ValueShape::Option(e) | ValueShape::Array(e, _) | ValueShape::Slice(e) => {
+            shape_forbids_binary_rewind(e)
+        }
+        ValueShape::Result(ok, err) => {
+            shape_forbids_binary_rewind(ok) || shape_forbids_binary_rewind(err)
+        }
+        ValueShape::Struct { name, fields } => {
+            name.starts_with("__cel_owned_")
+                || name.starts_with("__cel_heap_")
+                || fields.iter().any(|(_, f)| shape_forbids_binary_rewind(f))
+        }
+        ValueShape::Enum { variants, .. } => variants
+            .iter()
+            .any(|(_, v)| v.as_ref().is_some_and(shape_forbids_binary_rewind)),
+        _ => true,
+    }
+}
+
+fn can_rewind_binaries(
+    func: &Function,
+    functions: &HashMap<&str, &Function>,
+    bridged_callees: &std::collections::HashSet<&str>,
+) -> bool {
+    if !func.captures.is_empty()
+        || func.signature.result.as_ref().is_some_and(shape_forbids_binary_rewind)
+        || func.parameters.iter().any(|r| shape_forbids_binary_rewind(&func.kinds[r.0]))
+    {
+        return false;
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![func];
+    let mut allocates_binaries = false;
+    while let Some(f) = stack.pop() {
+        if !visited.insert(f.name.as_str()) {
+            continue;
+        }
+        for block in &f.blocks {
+            match &block.exit {
+                Some(
+                    Exit::Return(_)
+                    | Exit::ReturnUnit
+                    | Exit::Jump(_)
+                    | Exit::Branch { .. }
+                    | Exit::Trap,
+                ) => {}
+                _ => return false,
+            }
+            for op in &block.operations {
+                match op {
+                    Op::BinaryNew { .. }
+                    | Op::BinaryPush { .. }
+                    | Op::BinaryConcat { .. }
+                    => {
+                        allocates_binaries = true;
+                    }
+                    Op::Const { value: celc_mir::sum_layout::Value::Bytes(_), .. } => {
+                        allocates_binaries = true;
+                    }
+                    Op::Slice { source, .. } if f.kinds[source.0] == ValueShape::Binary => {
+                        allocates_binaries = true;
+                    }
+                    Op::Call { name, .. } | Op::CallUnit { name, .. } => {
+                        if bridged_callees.contains(name.as_str()) {
+                            return false;
+                        }
+                        if super::host_call::recognizes(name) || super::codecs::operation(name).is_some() {
+                            allocates_binaries = true;
+                        } else if print_builtin_kind(name).is_some()
+                            || classify_heap_intrinsic(name).is_some()
+                        {
+                        } else if let Some(&callee) = functions.get(name.as_str()) {
+                            stack.push(callee);
+                        } else {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    allocates_binaries
+}
+
 fn can_rewind_heap_cells(func: &Function, functions: &HashMap<&str, &Function>) -> bool {
     if !func.captures.is_empty()
         || func.signature.result.as_ref().is_some_and(shape_contains_binary)
@@ -6452,6 +6585,15 @@ pub(super) fn compile_function(
         builder.def_var(v, saved);
         builder.def_var(v_cons, saved_cons);
         (v, v_cons)
+    });
+    let binary_rewind_var = can_rewind_binaries(func, functions, bridged_callees).then(|| {
+        let v = Variable::from_u32(next_inline_var);
+        next_inline_var += 1;
+        builder.declare_var(v, types::I64);
+        let call = helpers.call_binary_mark(&mut builder, &[ctx_ptr]);
+        let saved = builder.inst_results(call)[0];
+        builder.def_var(v, saved);
+        v
     });
     let has_binary_param = func.parameters.iter().any(|r| func.kinds[r.0] == ValueShape::Binary);
     let readonly_binaries = has_binary_param && func.blocks.iter().enumerate().all(|(bi, b)| {
@@ -9560,6 +9702,10 @@ pub(super) fn compile_function(
                     let saved_cons = builder.use_var(saved_cons_var);
                     helpers.call_heap_rewind(&mut builder, &[ctx_ptr, saved, saved_cons]);
                 }
+                if let Some(saved_bin_var) = binary_rewind_var {
+                    let saved_bin = builder.use_var(saved_bin_var);
+                    helpers.call_binary_rewind(&mut builder, &[ctx_ptr, saved_bin]);
+                }
                 if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = &local_scratch_vec {
                     let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
                     let s = builder.ins().iconst(types::I32, i64::from(*elem_slots));
@@ -9599,6 +9745,10 @@ pub(super) fn compile_function(
                     let saved = builder.use_var(saved_var);
                     let saved_cons = builder.use_var(saved_cons_var);
                     helpers.call_heap_rewind(&mut builder, &[ctx_ptr, saved, saved_cons]);
+                }
+                if let Some(saved_bin_var) = binary_rewind_var {
+                    let saved_bin = builder.use_var(saved_bin_var);
+                    helpers.call_binary_rewind(&mut builder, &[ctx_ptr, saved_bin]);
                 }
                 if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = &local_scratch_vec {
                     let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
