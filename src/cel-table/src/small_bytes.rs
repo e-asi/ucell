@@ -37,11 +37,16 @@ impl SmallBytes {
 
     #[inline]
     pub fn from_slice(bytes: &[u8]) -> Self {
-        if bytes.len() <= INLINE_CAP {
+        let len = bytes.len();
+        if len == 8 {
             let mut buf = [0u8; INLINE_CAP];
-            buf[..bytes.len()].copy_from_slice(bytes);
+            buf[..8].copy_from_slice(bytes);
+            Self(Repr::Inline { len: 8, buf })
+        } else if len <= INLINE_CAP {
+            let mut buf = [0u8; INLINE_CAP];
+            buf[..len].copy_from_slice(bytes);
             Self(Repr::Inline {
-                len: bytes.len() as u8,
+                len: len as u8,
                 buf,
             })
         } else {
@@ -155,8 +160,13 @@ impl SmallBytes {
     pub fn try_overwrite_in_place(&mut self, bytes: &[u8]) -> bool {
         match &mut self.0 {
             Repr::Inline { len, buf } if bytes.len() <= INLINE_CAP => {
-                buf[..bytes.len()].copy_from_slice(bytes);
-                *len = bytes.len() as u8;
+                if bytes.len() == 8 {
+                    buf[..8].copy_from_slice(bytes);
+                    *len = 8;
+                } else {
+                    buf[..bytes.len()].copy_from_slice(bytes);
+                    *len = bytes.len() as u8;
+                }
                 true
             }
             Repr::Heap(arc) if arc.len() == bytes.len() => {

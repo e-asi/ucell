@@ -8,6 +8,7 @@ pub mod ordered_set;
 pub mod small_bytes;
 pub mod snapshots;
 pub use fast_hash::FastBuildHasher;
+pub use hashbrown;
 pub use small_bytes::SmallBytes;
 
 thread_local! {

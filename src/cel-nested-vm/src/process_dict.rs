@@ -1,18 +1,20 @@
 //! Ephemeral, Actor-owned dictionary. Access runs under the Actor turn lock.
-use std::collections::HashMap;
-
+use cel_table::hashbrown::hash_table::{Entry, Iter};
+use cel_table::hashbrown::HashTable;
 use cel_table::{small_bytes::INLINE_CAP, FastBuildHasher, SmallBytes};
 use celc_mir::sum_layout::{SharedBytes, Value};
 
 pub(crate) struct Dictionary {
-    entries: HashMap<SmallBytes, SmallBytes, FastBuildHasher>,
+    hasher: FastBuildHasher,
+    entries: HashTable<(SmallBytes, SmallBytes)>,
     bytes: usize,
 }
 
 impl Default for Dictionary {
     fn default() -> Self {
         Self {
-            entries: HashMap::with_capacity_and_hasher(16, FastBuildHasher::new()),
+            hasher: FastBuildHasher::new(),
+            entries: HashTable::with_capacity(16),
             bytes: 0,
         }
     }
@@ -21,7 +23,10 @@ impl Default for Dictionary {
 impl Dictionary {
     #[inline]
     pub(crate) fn get_ref(&self, key: &[u8]) -> Option<&SmallBytes> {
-        self.entries.get(key)
+        let hash = self.hasher.hash_bytes(key);
+        self.entries
+            .find(hash, |(k, _)| k.as_slice() == key)
+            .map(|(_, v)| v)
     }
 
     #[inline]
@@ -30,7 +35,7 @@ impl Dictionary {
     }
 
     #[inline]
-    pub(crate) fn iter(&self) -> std::collections::hash_map::Iter<'_, SmallBytes, SmallBytes> {
+    pub(crate) fn iter(&self) -> Iter<'_, (SmallBytes, SmallBytes)> {
         self.entries.iter()
     }
 
@@ -92,25 +97,8 @@ fn vector(elements: Vec<Value>) -> Value {
 
 impl Dictionary {
     fn put(&mut self, key: &[u8], value: &mut Value, len: usize) -> Result<Value, String> {
-        if let Some(slot) = self.entries.get_mut(key) {
-            let without_old = self.bytes - slot.len();
-            let Value::Bytes(raw) = std::mem::replace(value, Value::None) else {
-                unreachable!("dictionary value was validated");
-            };
-            let bytes = if len <= INLINE_CAP {
-                SmallBytes::from_slice(raw.as_slice())
-            } else {
-                let mut vec = raw.into_vec();
-                if vec.capacity() != vec.len() {
-                    vec.shrink_to_fit();
-                }
-                SmallBytes::from_vec(vec)
-            };
-            let old = std::mem::replace(slot, bytes);
-            self.bytes = without_old + len;
-            return Ok(option(Some(&old)));
-        }
-        let without_old = self.bytes + key.len();
+        let hasher = self.hasher;
+        let hash = hasher.hash_bytes(key);
         let Value::Bytes(raw) = std::mem::replace(value, Value::None) else {
             unreachable!("dictionary value was validated");
         };
@@ -123,15 +111,97 @@ impl Dictionary {
             }
             SmallBytes::from_vec(vec)
         };
-        self.entries.insert(SmallBytes::from_slice(key), bytes);
-        self.bytes = without_old + len;
-        Ok(Value::None)
+        match self.entries.entry(
+            hash,
+            |(k, _)| k.as_slice() == key,
+            |(k, _)| hasher.hash_bytes(k.as_slice()),
+        ) {
+            Entry::Occupied(mut occ) => {
+                let slot = &mut occ.get_mut().1;
+                let without_old = self.bytes - slot.len();
+                let old = std::mem::replace(slot, bytes);
+                self.bytes = without_old + len;
+                Ok(option(Some(&old)))
+            }
+            Entry::Vacant(vac) => {
+                let without_old = self.bytes + key.len();
+                vac.insert((SmallBytes::from_slice(key), bytes));
+                self.bytes = without_old + len;
+                Ok(Value::None)
+            }
+        }
     }
 
+    #[inline]
+    fn put_bytes(&mut self, key: &[u8], value: &[u8]) -> Option<SmallBytes> {
+        let hasher = self.hasher;
+        let hash = hasher.hash_bytes(key);
+        let len = value.len();
+        match self.entries.entry(
+            hash,
+            |(k, _)| k.as_slice() == key,
+            |(k, _)| hasher.hash_bytes(k.as_slice()),
+        ) {
+            Entry::Occupied(mut occ) => {
+                let slot = &mut occ.get_mut().1;
+                let without_old = self.bytes - slot.len();
+                let old = std::mem::replace(slot, SmallBytes::from_slice(value));
+                self.bytes = without_old + len;
+                Some(old)
+            }
+            Entry::Vacant(vac) => {
+                let without_old = self.bytes + key.len();
+                vac.insert((SmallBytes::from_slice(key), SmallBytes::from_slice(value)));
+                self.bytes = without_old + len;
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn put_bytes_discard(&mut self, key: &[u8], value: &[u8]) {
+        let hasher = self.hasher;
+        let hash = hasher.hash_bytes(key);
+        let len = value.len();
+        match self.entries.entry(
+            hash,
+            |(k, _)| k.as_slice() == key,
+            |(k, _)| hasher.hash_bytes(k.as_slice()),
+        ) {
+            Entry::Occupied(mut occ) => {
+                let slot = &mut occ.get_mut().1;
+                let old_len = slot.len();
+                if !slot.try_overwrite_in_place(value) {
+                    *slot = SmallBytes::from_slice(value);
+                }
+                self.bytes = self.bytes - old_len + len;
+            }
+            Entry::Vacant(vac) => {
+                vac.insert((SmallBytes::from_slice(key), SmallBytes::from_slice(value)));
+                self.bytes += key.len() + len;
+            }
+        }
+    }
+
+    #[inline]
     fn erase(&mut self, key: &[u8]) -> Option<SmallBytes> {
-        let value = self.entries.remove(key)?;
+        let hash = self.hasher.hash_bytes(key);
+        let occ = self
+            .entries
+            .find_entry(hash, |(k, _)| k.as_slice() == key)
+            .ok()?;
+        let ((_, value), _) = occ.remove();
         self.bytes -= key.len() + value.len();
         Some(value)
+    }
+
+    #[inline]
+    fn erase_discard(&mut self, key: &[u8]) {
+        let hash = self.hasher.hash_bytes(key);
+        if let Ok(occ) = self.entries.find_entry(hash, |(k, _)| k.as_slice() == key) {
+            let ((_, value), _) = occ.remove();
+            self.bytes -= key.len() + value.len();
+        }
     }
 }
 
@@ -139,10 +209,7 @@ pub(crate) fn get_raw(
     dictionary: &Option<Box<Dictionary>>,
     key: &[u8],
 ) -> Result<Option<SmallBytes>, String> {
-    Ok(dictionary
-        .as_deref()
-        .and_then(|d| d.entries.get(key))
-        .cloned())
+    Ok(dictionary.as_deref().and_then(|d| d.get_ref(key)).cloned())
 }
 
 pub(crate) fn put_raw(
@@ -151,96 +218,32 @@ pub(crate) fn put_raw(
     value: &[u8],
 ) -> Result<Option<SmallBytes>, String> {
     let dict = dictionary.get_or_insert_with(|| Box::new(Dictionary::default()));
-    let len = value.len();
-    if key.len() <= INLINE_CAP {
-        use std::collections::hash_map::Entry;
-        match dict.entries.entry(SmallBytes::from_slice(key)) {
-            Entry::Occupied(mut occ) => {
-                let slot = occ.get_mut();
-                let without_old = dict.bytes - slot.len();
-                let bytes = SmallBytes::from_slice(value);
-                let old = std::mem::replace(slot, bytes);
-                dict.bytes = without_old + len;
-                return Ok(Some(old));
-            }
-            Entry::Vacant(vac) => {
-                let without_old = dict.bytes + key.len();
-                vac.insert(SmallBytes::from_slice(value));
-                dict.bytes = without_old + len;
-                return Ok(None);
-            }
-        }
-    }
-    if let Some(slot) = dict.entries.get_mut(key) {
-        let without_old = dict.bytes - slot.len();
-        let bytes = SmallBytes::from_slice(value);
-        let old = std::mem::replace(slot, bytes);
-        dict.bytes = without_old + len;
-        return Ok(Some(old));
-    }
-    let without_old = dict.bytes + key.len();
-    dict.entries
-        .insert(SmallBytes::from_slice(key), SmallBytes::from_slice(value));
-    dict.bytes = without_old + len;
-    Ok(None)
+    Ok(dict.put_bytes(key, value))
 }
 
 pub(crate) fn erase_raw(
     dictionary: &mut Option<Box<Dictionary>>,
     key: &[u8],
 ) -> Result<Option<SmallBytes>, String> {
-    let old = dictionary
-        .as_deref_mut()
-        .and_then(|d| d.erase(key));
+    let old = dictionary.as_deref_mut().and_then(|d| d.erase(key));
     Ok(old)
 }
 
+#[inline]
 pub(crate) fn put_raw_discard(
     dictionary: &mut Option<Box<Dictionary>>,
     key: &[u8],
     value: &[u8],
-) -> Result<(), String> {
+) {
     let dict = dictionary.get_or_insert_with(|| Box::new(Dictionary::default()));
-    let len = value.len();
-    if key.len() <= INLINE_CAP {
-        use std::collections::hash_map::Entry;
-        match dict.entries.entry(SmallBytes::from_slice(key)) {
-            Entry::Occupied(mut occ) => {
-                let slot = occ.get_mut();
-                let without_old = dict.bytes - slot.len();
-                *slot = SmallBytes::from_slice(value);
-                dict.bytes = without_old + len;
-                return Ok(());
-            }
-            Entry::Vacant(vac) => {
-                let without_old = dict.bytes + key.len();
-                vac.insert(SmallBytes::from_slice(value));
-                dict.bytes = without_old + len;
-                return Ok(());
-            }
-        }
-    }
-    if let Some(slot) = dict.entries.get_mut(key) {
-        let without_old = dict.bytes - slot.len();
-        *slot = SmallBytes::from_slice(value);
-        dict.bytes = without_old + len;
-        return Ok(());
-    }
-    let without_old = dict.bytes + key.len();
-    dict.entries
-        .insert(SmallBytes::from_slice(key), SmallBytes::from_slice(value));
-    dict.bytes = without_old + len;
-    Ok(())
+    dict.put_bytes_discard(key, value);
 }
 
-pub(crate) fn erase_raw_discard(
-    dictionary: &mut Option<Box<Dictionary>>,
-    key: &[u8],
-) -> Result<(), String> {
+#[inline]
+pub(crate) fn erase_raw_discard(dictionary: &mut Option<Box<Dictionary>>, key: &[u8]) {
     if let Some(d) = dictionary.as_deref_mut() {
-        let _ = d.erase(key);
+        d.erase_discard(key);
     }
-    Ok(())
 }
 
 pub(crate) fn entries_raw(
@@ -263,7 +266,7 @@ pub(crate) fn execute(
     match (op, args) {
         ("get", [key]) => {
             let key = binary(key)?;
-            Ok(option(dictionary.as_ref().and_then(|data| data.entries.get(key))))
+            Ok(option(dictionary.as_deref().and_then(|data| data.get_ref(key))))
         }
         ("put", [key, value]) => {
             let key = binary(key)?;
@@ -331,7 +334,10 @@ mod tests {
             Value::None
         );
         let d = dict.as_ref().unwrap();
-        let (stored_k, stored_v) = d.entries.get_key_value(k.as_slice()).unwrap();
+        let (stored_k, stored_v) = d
+            .entries
+            .find(d.hasher.hash_bytes(k.as_slice()), |(ek, _)| ek.as_slice() == k.as_slice())
+            .unwrap();
         assert!(stored_k.is_inline());
         assert!(stored_v.is_inline());
 

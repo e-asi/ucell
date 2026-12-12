@@ -2512,31 +2512,19 @@ pub(super) extern "C" fn jit_pdict_get_bytes(
     write_result_opt_small_bytes_unmetered(ctx, res)
 }
 
-pub(super) extern "C" fn jit_pdict_put_bytes(
-    raw: *mut JitContext,
-    kptr: *const u8,
-    klen: usize,
-    vptr: *const u8,
-    vlen: usize,
-    discard_ok: u8,
-) -> u8 {
-    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
-    let Some(val) = (unsafe { raw_bytes(vptr, vlen) }) else { return FAULT_INVALID_VALUE as u8; };
+#[cold]
+#[inline(never)]
+fn jit_pdict_put_slow(raw: *mut JitContext, key: &[u8], val: &[u8], discard_ok: u8) -> u8 {
     if discard_ok != 0 {
         let res = {
             let ctx_ro = unsafe { &*raw };
-            if let Some(cell) = ctx_ro.pdict_cell {
-                let Ok(mut guard) = cell.try_borrow_mut() else { return FAULT_HOST_CALL as u8; };
-                crate::process_dict::put_raw_discard(&mut guard, key, val)
-            } else {
-                let Some(host) = ctx_ro.table_point_host else {
-                    return FAULT_HOST_CALL as u8;
-                };
-                let Some(r) = host.pdict_put_raw(key, val) else {
-                    return FAULT_HOST_CALL as u8;
-                };
-                r.map(|_| ())
-            }
+            let Some(host) = ctx_ro.table_point_host else {
+                return FAULT_HOST_CALL as u8;
+            };
+            let Some(r) = host.pdict_put_raw(key, val) else {
+                return FAULT_HOST_CALL as u8;
+            };
+            r.map(|_| ())
         };
         let ctx = unsafe { &mut *raw };
         return write_result_unit_unmetered(ctx, res);
@@ -2560,28 +2548,42 @@ pub(super) extern "C" fn jit_pdict_put_bytes(
     write_result_opt_small_bytes_unmetered(ctx, res)
 }
 
-pub(super) extern "C" fn jit_pdict_erase_bytes(
+pub(super) extern "C" fn jit_pdict_put_bytes(
     raw: *mut JitContext,
     kptr: *const u8,
     klen: usize,
+    vptr: *const u8,
+    vlen: usize,
     discard_ok: u8,
 ) -> u8 {
     let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let Some(val) = (unsafe { raw_bytes(vptr, vlen) }) else { return FAULT_INVALID_VALUE as u8; };
+    if discard_ok != 0 {
+        let cell = unsafe { (*raw).pdict_cell };
+        if let Some(cell) = cell {
+            let Ok(mut guard) = cell.try_borrow_mut() else { return FAULT_HOST_CALL as u8; };
+            crate::process_dict::put_raw_discard(&mut guard, key, val);
+            drop(guard);
+            unsafe { &mut *raw }.ret_slots[0] = 0;
+            return 0;
+        }
+    }
+    jit_pdict_put_slow(raw, key, val, discard_ok)
+}
+
+#[cold]
+#[inline(never)]
+fn jit_pdict_erase_slow(raw: *mut JitContext, key: &[u8], discard_ok: u8) -> u8 {
     if discard_ok != 0 {
         let res = {
             let ctx_ro = unsafe { &*raw };
-            if let Some(cell) = ctx_ro.pdict_cell {
-                let Ok(mut guard) = cell.try_borrow_mut() else { return FAULT_HOST_CALL as u8; };
-                crate::process_dict::erase_raw_discard(&mut guard, key)
-            } else {
-                let Some(host) = ctx_ro.table_point_host else {
-                    return FAULT_HOST_CALL as u8;
-                };
-                let Some(r) = host.pdict_erase_raw(key) else {
-                    return FAULT_HOST_CALL as u8;
-                };
-                r.map(|_| ())
-            }
+            let Some(host) = ctx_ro.table_point_host else {
+                return FAULT_HOST_CALL as u8;
+            };
+            let Some(r) = host.pdict_erase_raw(key) else {
+                return FAULT_HOST_CALL as u8;
+            };
+            r.map(|_| ())
         };
         let ctx = unsafe { &mut *raw };
         return write_result_unit_unmetered(ctx, res);
@@ -2603,6 +2605,26 @@ pub(super) extern "C" fn jit_pdict_erase_bytes(
     };
     let ctx = unsafe { &mut *raw };
     write_result_opt_small_bytes_unmetered(ctx, res)
+}
+
+pub(super) extern "C" fn jit_pdict_erase_bytes(
+    raw: *mut JitContext,
+    kptr: *const u8,
+    klen: usize,
+    discard_ok: u8,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    if discard_ok != 0 {
+        let cell = unsafe { (*raw).pdict_cell };
+        if let Some(cell) = cell {
+            let Ok(mut guard) = cell.try_borrow_mut() else { return FAULT_HOST_CALL as u8; };
+            crate::process_dict::erase_raw_discard(&mut guard, key);
+            drop(guard);
+            unsafe { &mut *raw }.ret_slots[0] = 0;
+            return 0;
+        }
+    }
+    jit_pdict_erase_slow(raw, key, discard_ok)
 }
 
 pub(super) extern "C" fn jit_table_get_bytes(
@@ -3084,6 +3106,31 @@ fn write_result_opt_u64_unmetered(
     0
 }
 
+#[cold]
+#[inline(never)]
+fn jit_pdict_get_u64_slow(raw: *mut JitContext, key: &[u8], little: bool) -> u8 {
+    let res = {
+        let ctx_ro = unsafe { &*raw };
+        let Some(host) = ctx_ro.table_point_host else {
+            return FAULT_HOST_CALL as u8;
+        };
+        let Some(r) = host.pdict_get_raw(key) else {
+            return FAULT_HOST_CALL as u8;
+        };
+        r.map(|opt| opt.map(|b| {
+            let s = b.as_slice();
+            let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
+                if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
+            } else {
+                0
+            };
+            (s.len() as u64, val)
+        }))
+    };
+    let ctx = unsafe { &mut *raw };
+    write_result_opt_u64_unmetered(ctx, res)
+}
+
 pub(super) extern "C" fn jit_pdict_get_u64_bytes(
     raw: *mut JitContext,
     kptr: *const u8,
@@ -3092,39 +3139,32 @@ pub(super) extern "C" fn jit_pdict_get_u64_bytes(
 ) -> u8 {
     let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
     let little = little != 0;
-    let res = {
-        let ctx_ro = unsafe { &*raw };
-        if let Some(cell) = ctx_ro.pdict_cell {
-            let Ok(dict_ref) = cell.try_borrow() else { return FAULT_HOST_CALL as u8; };
-            Ok(dict_ref.as_deref().and_then(|d| d.get_ref(key)).map(|b| {
-                let s = b.as_slice();
-                let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
-                    if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
-                } else {
-                    0
-                };
-                (s.len() as u64, val)
-            }))
+    if let Some(cell) = unsafe { (*raw).pdict_cell } {
+        let Ok(dict_ref) = cell.try_borrow() else { return FAULT_HOST_CALL as u8; };
+        let found = dict_ref.as_deref().and_then(|d| d.get_ref(key)).map(|b| {
+            let s = b.as_slice();
+            let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
+                if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
+            } else {
+                0
+            };
+            (s.len() as u64, val)
+        });
+        drop(dict_ref);
+        let ctx = unsafe { &mut *raw };
+        ctx.ret_slots[0] = 0;
+        if let Some((len, val)) = found {
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = val;
+            ctx.ret_slots[3] = len;
         } else {
-            let Some(host) = ctx_ro.table_point_host else {
-                return FAULT_HOST_CALL as u8;
-            };
-            let Some(r) = host.pdict_get_raw(key) else {
-                return FAULT_HOST_CALL as u8;
-            };
-            r.map(|opt| opt.map(|b| {
-                let s = b.as_slice();
-                let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
-                    if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
-                } else {
-                    0
-                };
-                (s.len() as u64, val)
-            }))
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[3] = 0;
         }
-    };
-    let ctx = unsafe { &mut *raw };
-    write_result_opt_u64_unmetered(ctx, res)
+        return 0;
+    }
+    jit_pdict_get_u64_slow(raw, key, little)
 }
 
 pub(super) extern "C" fn jit_table_get_len_bytes(

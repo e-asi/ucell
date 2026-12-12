@@ -50,6 +50,15 @@ impl FastBuildHasher {
         self.shard_from_hash(self.hash_one(key), shards)
     }
 
+    /// Direct byte-slice hash bypassing `std::hash::Hash`'s redundant
+    /// length-prefix `write_usize` round (`FastHasher::write` already mixes `len`).
+    #[inline(always)]
+    pub fn hash_bytes(&self, bytes: &[u8]) -> u64 {
+        let mut h = self.build_hasher();
+        h.write(bytes);
+        h.finish()
+    }
+
     #[inline(always)]
     pub(crate) fn shard_from_hash(&self, hash: u64, shards: usize) -> usize {
         let mixed = wymix(hash ^ self.seed1, K1) as usize;
