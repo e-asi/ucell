@@ -14,15 +14,19 @@ use crate::snapshots::Error;
 use crate::{
     AlignedShard, ChunkedQuota, ShardLease, ShardLive, BYTE_LEASE_CHUNK, ROW_LEASE_CHUNK,
 };
+use hashbrown::hash_table::Entry as HashTableEntry;
+use hashbrown::HashTable;
 use indexmap::IndexSet;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 const DEDUP_PROMOTE_THRESHOLD: usize = 16;
 /// Approximate per-entry Arc/Vec pointer metadata overhead for accurate reclamation sizing (P1-04).
 const PER_OBJECT_RECLAIM_BYTES: usize = 32;
+const MAX_POOLED_SHARDS: usize = 32;
+const MAX_POOL_ENTRIES: usize = 4;
 
 /// Split memory usage breakdown for accurate attribution (`AUD-03`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,22 +48,32 @@ pub struct LookupBudget {
 
 const DEFAULT_LOOKUP_MAX_ITEMS: usize = 65_536;
 
-// Small buckets and duplicate bags keep a flat vector. Large unique bags use
-// one dense index for membership, pagination and constant-time object removal.
+// Single-value keys stay inline without heap allocation; small multi-value
+// buckets and duplicate bags keep a flat vector; large unique bags promote to
+// one dense index for membership, pagination, and constant-time removal.
 enum BagItems {
+    One(SmallBytes),
     List(Vec<SmallBytes>),
     Indexed(Box<IndexSet<SmallBytes, FastBuildHasher>>),
 }
 
 impl BagItems {
+    #[inline]
     fn len(&self) -> usize {
         match self {
+            Self::One(_) => 1,
             Self::List(v) => v.len(),
             Self::Indexed(set) => set.len(),
         }
     }
+
+    #[inline]
     fn at(&self, index: usize) -> &SmallBytes {
         match self {
+            Self::One(v) => {
+                debug_assert_eq!(index, 0);
+                v
+            }
             Self::List(v) => &v[index],
             Self::Indexed(set) => &set[index],
         }
@@ -74,27 +88,47 @@ struct BagBucket {
 }
 
 impl BagBucket {
+    #[inline]
     fn with_first(value: SmallBytes) -> Self {
         Self {
             value_bytes: value.len(),
-            items: BagItems::List(vec![value]),
+            items: BagItems::One(value),
             page_base: AtomicU64::new(0),
             cached_arcs: OnceLock::new(),
         }
     }
 
+    #[inline]
     fn contains(&self, value: &[u8]) -> bool {
         match &self.items {
+            BagItems::One(v) => v.as_slice() == value,
             BagItems::List(items) => items.iter().any(|v| v.as_slice() == value),
             BagItems::Indexed(set) => set.contains(value),
         }
     }
 
-    fn push(&mut self, value: SmallBytes, allow_duplicates: bool, hasher: FastBuildHasher) -> Option<Vec<Arc<[u8]>>> {
+    fn push(
+        &mut self,
+        value: SmallBytes,
+        allow_duplicates: bool,
+        hasher: FastBuildHasher,
+    ) -> Option<Vec<Arc<[u8]>>> {
         self.value_bytes += value.len();
         *self.page_base.get_mut() = 0;
         let retired_cache = self.cached_arcs.take();
         match &mut self.items {
+            BagItems::One(_) => {
+                let BagItems::One(first) =
+                    std::mem::replace(&mut self.items, BagItems::List(Vec::with_capacity(4)))
+                else {
+                    unreachable!();
+                };
+                let BagItems::List(items) = &mut self.items else {
+                    unreachable!();
+                };
+                items.push(first);
+                items.push(value);
+            }
             BagItems::List(items)
                 if !allow_duplicates && items.len() >= DEDUP_PROMOTE_THRESHOLD =>
             {
@@ -111,9 +145,23 @@ impl BagBucket {
         retired_cache
     }
 
-    fn remove_matching(&mut self, value: &[u8], evicted: &mut Vec<SmallBytes>) -> Option<Vec<Arc<[u8]>>> {
+    fn remove_matching(
+        &mut self,
+        value: &[u8],
+        evicted: &mut Vec<SmallBytes>,
+    ) -> Option<Vec<Arc<[u8]>>> {
         let start = evicted.len();
         match &mut self.items {
+            BagItems::One(v) => {
+                if v.as_slice() == value {
+                    let BagItems::One(removed) =
+                        std::mem::replace(&mut self.items, BagItems::List(Vec::new()))
+                    else {
+                        unreachable!();
+                    };
+                    evicted.push(removed);
+                }
+            }
             BagItems::Indexed(set) => {
                 let removed = set.swap_take(value)?;
                 evicted.push(removed);
@@ -147,17 +195,23 @@ impl BagBucket {
     }
 }
 
+struct BagEntry {
+    key: SmallBytes,
+    bucket: BagBucket,
+}
+
 struct BagShard {
-    buckets: HashMap<SmallBytes, BagBucket, FastBuildHasher>,
+    buckets: HashTable<BagEntry>,
     objects: usize,
     bytes: usize,
     row_lease: ShardLease,
     byte_lease: ShardLease,
 }
+
 impl BagShard {
-    fn new(hasher: FastBuildHasher) -> Self {
+    fn new() -> Self {
         Self {
-            buckets: HashMap::with_hasher(hasher),
+            buckets: HashTable::new(),
             objects: 0,
             bytes: 0,
             row_lease: ShardLease::default(),
@@ -165,13 +219,25 @@ impl BagShard {
         }
     }
 
-    fn removed(&mut self, count: usize, bytes: usize) {
+    fn removed(&mut self, count: usize, bytes: usize, hasher: FastBuildHasher) {
         self.objects -= count;
         self.bytes -= bytes;
         if self.buckets.len() <= 256 && self.buckets.capacity() >= 8192 {
-            self.buckets.shrink_to_fit();
+            self.buckets
+                .shrink_to_fit(|entry| hasher.hash_one(entry.key.as_slice()));
         }
     }
+}
+
+struct PooledBagShards {
+    shards: Vec<AlignedShard<BagShard>>,
+    shard_live: Vec<ShardLive>,
+    hasher: FastBuildHasher,
+}
+
+fn bag_shard_pool() -> &'static Mutex<Vec<PooledBagShards>> {
+    static POOL: OnceLock<Mutex<Vec<PooledBagShards>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 /// Bounded sharded multi-value table supporting ETS `bag` and `duplicate_bag`.
@@ -187,6 +253,39 @@ pub struct BagTable {
     max_bytes: usize,
 }
 
+impl Drop for BagTable {
+    fn drop(&mut self) {
+        if self.shards.is_empty() || self.shards.len() > MAX_POOLED_SHARDS {
+            return;
+        }
+        let mut shards = std::mem::take(&mut self.shards);
+        let mut shard_live = std::mem::take(&mut self.shard_live);
+        for (shard, live) in shards.iter_mut().zip(shard_live.iter_mut()) {
+            let Ok(guard) = shard.0.get_mut() else {
+                return;
+            };
+            guard.buckets.clear();
+            if guard.buckets.capacity() >= 8192 {
+                guard.buckets.shrink_to_fit(|_| 0);
+            }
+            guard.objects = 0;
+            guard.bytes = 0;
+            guard.row_lease = ShardLease::default();
+            guard.byte_lease = ShardLease::default();
+            *live.rows.get_mut() = 0;
+            *live.bytes.get_mut() = 0;
+        }
+        let mut pool = bag_shard_pool().lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < MAX_POOL_ENTRIES {
+            pool.push(PooledBagShards {
+                shards,
+                shard_live,
+                hasher: self.shard_hash,
+            });
+        }
+    }
+}
+
 impl BagTable {
     pub fn new(
         shards: usize,
@@ -195,15 +294,30 @@ impl BagTable {
         allow_duplicates: bool,
     ) -> Self {
         assert!(shards > 0);
-        let hasher = FastBuildHasher::new();
+        let pooled = if shards <= MAX_POOLED_SHARDS {
+            let mut pool = bag_shard_pool().lock().unwrap_or_else(|e| e.into_inner());
+            pool.iter()
+                .rposition(|entry| entry.shards.len() == shards)
+                .map(|idx| pool.swap_remove(idx))
+        } else {
+            None
+        };
+        let (shards_vec, shard_live, hasher) = match pooled {
+            Some(p) => (p.shards, p.shard_live, p.hasher),
+            None => (
+                (0..shards)
+                    .map(|_| AlignedShard(RwLock::new(BagShard::new())))
+                    .collect(),
+                (0..shards).map(|_| ShardLive::new()).collect(),
+                FastBuildHasher::new(),
+            ),
+        };
         Self {
-            shards: (0..shards)
-                .map(|_| AlignedShard(RwLock::new(BagShard::new(hasher))))
-                .collect(),
+            shards: shards_vec,
             shard_hash: hasher,
             allow_duplicates,
             next_page_base: AtomicU64::new(1),
-            shard_live: (0..shards).map(|_| ShardLive::new()).collect(),
+            shard_live,
             row_quota: ChunkedQuota::new(max_entries, shards, ROW_LEASE_CHUNK),
             byte_quota: ChunkedQuota::new(max_bytes, shards, BYTE_LEASE_CHUNK),
             max_entries,
@@ -284,8 +398,10 @@ impl BagTable {
     }
 
     #[inline(always)]
-    fn shard(&self, key: &[u8]) -> usize {
-        self.shard_hash.shard_index(key, self.shards.len())
+    fn hash_and_shard(&self, key: &[u8]) -> (u64, usize) {
+        let hash = self.shard_hash.hash_one(key);
+        let shard = self.shard_hash.shard_from_hash(hash, self.shards.len());
+        (hash, shard)
     }
 
     fn reclaim_leases(&self) {
@@ -311,7 +427,8 @@ impl BagTable {
         if value.len() > self.max_bytes {
             return Err(Error::ByteLimit);
         }
-        let shard_idx = self.shard(key.as_ref());
+        let (hash, shard_idx) = self.hash_and_shard(key.as_ref());
+        let hasher = self.shard_hash;
         let mut owned_key = Some(key);
         for attempt in 0..3 {
             let greedy = attempt == 0;
@@ -320,22 +437,6 @@ impl BagTable {
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             let key_ref = owned_key.as_deref().unwrap();
-            let exists = map.buckets.contains_key(key_ref);
-            let add_bytes = if exists {
-                let bucket = map.buckets.get(key_ref).unwrap();
-                if !self.allow_duplicates && bucket.contains(value) {
-                    return Ok(false);
-                }
-                value.len()
-            } else {
-                key_ref
-                    .len()
-                    .checked_add(value.len())
-                    .ok_or(Error::ByteLimit)?
-            };
-            if add_bytes > self.max_bytes {
-                return Err(Error::ByteLimit);
-            }
             let BagShard {
                 buckets,
                 objects,
@@ -343,35 +444,71 @@ impl BagTable {
                 row_lease,
                 byte_lease,
             } = &mut *map;
-            if self.row_quota.try_take(row_lease, 1, greedy).is_err() {
-                drop(map);
-                if attempt < 2 {
-                    self.reclaim_leases();
-                    continue;
+            let (add_bytes, retired_cache) = match buckets.entry(
+                hash,
+                |entry| entry.key.as_slice() == key_ref,
+                |entry| hasher.hash_one(entry.key.as_slice()),
+            ) {
+                HashTableEntry::Occupied(mut occ) => {
+                    if !self.allow_duplicates && occ.get().bucket.contains(value) {
+                        return Ok(false);
+                    }
+                    let add_bytes = value.len();
+                    if self.row_quota.try_take(row_lease, 1, greedy).is_err() {
+                        drop(map);
+                        if attempt < 2 {
+                            self.reclaim_leases();
+                            continue;
+                        }
+                        return Err(Error::Full);
+                    }
+                    if self.byte_quota.try_take(byte_lease, add_bytes, greedy).is_err() {
+                        self.row_quota.release(row_lease, 1);
+                        drop(map);
+                        if attempt < 2 {
+                            self.reclaim_leases();
+                            continue;
+                        }
+                        return Err(Error::ByteLimit);
+                    }
+                    let retired = occ.get_mut().bucket.push(
+                        SmallBytes::from_slice(value),
+                        self.allow_duplicates,
+                        hasher,
+                    );
+                    (add_bytes, retired)
                 }
-                return Err(Error::Full);
-            }
-            if self.byte_quota.try_take(byte_lease, add_bytes, greedy).is_err() {
-                self.row_quota.release(row_lease, 1);
-                drop(map);
-                if attempt < 2 {
-                    self.reclaim_leases();
-                    continue;
+                HashTableEntry::Vacant(vac) => {
+                    let add_bytes = key_ref
+                        .len()
+                        .checked_add(value.len())
+                        .ok_or(Error::ByteLimit)?;
+                    if add_bytes > self.max_bytes {
+                        return Err(Error::ByteLimit);
+                    }
+                    if self.row_quota.try_take(row_lease, 1, greedy).is_err() {
+                        drop(map);
+                        if attempt < 2 {
+                            self.reclaim_leases();
+                            continue;
+                        }
+                        return Err(Error::Full);
+                    }
+                    if self.byte_quota.try_take(byte_lease, add_bytes, greedy).is_err() {
+                        self.row_quota.release(row_lease, 1);
+                        drop(map);
+                        if attempt < 2 {
+                            self.reclaim_leases();
+                            continue;
+                        }
+                        return Err(Error::ByteLimit);
+                    }
+                    vac.insert(BagEntry {
+                        key: SmallBytes::from_cow(owned_key.take().unwrap()),
+                        bucket: BagBucket::with_first(SmallBytes::from_slice(value)),
+                    });
+                    (add_bytes, None)
                 }
-                return Err(Error::ByteLimit);
-            }
-            let small_val = SmallBytes::from_slice(value);
-            let retired_cache = if exists {
-                buckets
-                    .get_mut(owned_key.as_deref().unwrap())
-                    .unwrap()
-                    .push(small_val, self.allow_duplicates, self.shard_hash)
-            } else {
-                buckets.insert(
-                    SmallBytes::from_cow(owned_key.take().unwrap()),
-                    BagBucket::with_first(small_val),
-                );
-                None
             };
             *objects += 1;
             *bytes += add_bytes;
@@ -390,14 +527,28 @@ impl BagTable {
 
     /// Return all values stored under `key` (bounded by `max_bytes` total payload
     /// and `DEFAULT_LOOKUP_MAX_ITEMS` item cap checked BEFORE allocating output `Vec`).
-    pub fn preview_key(&self,key:&[u8],cursor:u64,limit:usize)->Option<(Option<u64>,Vec<crate::snapshots::RowPreview>)>{
-        let map=self.shards[self.shard(key)].0.try_read().ok()?;
-        let Some(bucket)=map.buckets.get(key) else{return Some((None,Vec::new()))};
-        let start=usize::try_from(cursor).ok()?.min(bucket.items.len());
-        let end=start.saturating_add(limit.clamp(1,64)).min(bucket.items.len());
-        let rows=(start..end).map(|i|crate::snapshots::RowPreview::from_slices(key,bucket.items.at(i))).collect();
-        Some(((end<bucket.items.len()).then_some(end as u64),rows))
+    pub fn preview_key(
+        &self,
+        key: &[u8],
+        cursor: u64,
+        limit: usize,
+    ) -> Option<(Option<u64>, Vec<crate::snapshots::RowPreview>)> {
+        let (hash, shard_idx) = self.hash_and_shard(key);
+        let map = self.shards[shard_idx].0.try_read().ok()?;
+        let Some(entry) = map.buckets.find(hash, |e| e.key.as_slice() == key) else {
+            return Some((None, Vec::new()));
+        };
+        let bucket = &entry.bucket;
+        let start = usize::try_from(cursor).ok()?.min(bucket.items.len());
+        let end = start
+            .saturating_add(limit.clamp(1, 64))
+            .min(bucket.items.len());
+        let rows = (start..end)
+            .map(|i| crate::snapshots::RowPreview::from_slices(key, bucket.items.at(i)))
+            .collect();
+        Some(((end < bucket.items.len()).then_some(end as u64), rows))
     }
+
     pub fn lookup(&self, key: &[u8], max_bytes: usize) -> Result<Vec<Arc<[u8]>>, Error> {
         self.lookup_budgeted(
             key,
@@ -414,13 +565,15 @@ impl BagTable {
         key: &[u8],
         budget: LookupBudget,
     ) -> Result<Vec<Arc<[u8]>>, Error> {
-        let map = self.shards[self.shard(key)]
+        let (hash, shard_idx) = self.hash_and_shard(key);
+        let map = self.shards[shard_idx]
             .0
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(bucket) = map.buckets.get(key) else {
+        let Some(entry) = map.buckets.find(hash, |e| e.key.as_slice() == key) else {
             return Ok(Vec::new());
         };
+        let bucket = &entry.bucket;
         if bucket.items.len() > budget.max_items {
             return Err(Error::Full);
         }
@@ -441,13 +594,15 @@ impl BagTable {
         max_bytes: usize,
         mut f: impl FnMut(&SmallBytes) -> Result<(), E>,
     ) -> Result<usize, Result<Error, E>> {
-        let map = self.shards[self.shard(key)]
+        let (hash, shard_idx) = self.hash_and_shard(key);
+        let map = self.shards[shard_idx]
             .0
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(bucket) = map.buckets.get(key) else {
+        let Some(entry) = map.buckets.find(hash, |e| e.key.as_slice() == key) else {
             return Ok(0);
         };
+        let bucket = &entry.bucket;
         let len = bucket.items.len();
         if len > DEFAULT_LOOKUP_MAX_ITEMS {
             return Err(Ok(Error::Full));
@@ -455,8 +610,20 @@ impl BagTable {
         if bucket.value_bytes > max_bytes {
             return Err(Ok(Error::ByteLimit));
         }
-        for i in 0..len {
-            f(bucket.items.at(i)).map_err(Err)?;
+        match &bucket.items {
+            BagItems::One(v) => {
+                f(v).map_err(Err)?;
+            }
+            BagItems::List(items) => {
+                for v in items {
+                    f(v).map_err(Err)?;
+                }
+            }
+            BagItems::Indexed(set) => {
+                for v in set.iter() {
+                    f(v).map_err(Err)?;
+                }
+            }
         }
         Ok(len)
     }
@@ -474,17 +641,19 @@ impl BagTable {
         if limit == 0 {
             return Ok((cursor, Vec::new()));
         }
-        let map = self.shards[self.shard(key)]
+        let (hash, shard_idx) = self.hash_and_shard(key);
+        let map = self.shards[shard_idx]
             .0
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(bucket) = map.buckets.get(key) else {
+        let Some(entry) = map.buckets.find(hash, |e| e.key.as_slice() == key) else {
             return if cursor == 0 {
                 Ok((0, Vec::new()))
             } else {
                 Err(Error::VersionExhausted)
             };
         };
+        let bucket = &entry.bucket;
         let mut base = bucket.page_base.load(Ordering::Relaxed);
         let offset = if cursor == 0 {
             0
@@ -538,37 +707,42 @@ impl BagTable {
     }
 
     pub fn contains(&self, key: &[u8], value: &[u8]) -> bool {
-        let map = self.shards[self.shard(key)]
+        let (hash, shard_idx) = self.hash_and_shard(key);
+        let map = self.shards[shard_idx]
             .0
             .read()
             .unwrap_or_else(|e| e.into_inner());
         map.buckets
-            .get(key)
-            .is_some_and(|bucket| bucket.contains(value))
+            .find(hash, |e| e.key.as_slice() == key)
+            .is_some_and(|entry| entry.bucket.contains(value))
     }
 
     pub fn count(&self, key: &[u8]) -> usize {
-        let map = self.shards[self.shard(key)]
+        let (hash, shard_idx) = self.hash_and_shard(key);
+        let map = self.shards[shard_idx]
             .0
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        map.buckets.get(key).map_or(0, |b| b.items.len())
+        map.buckets
+            .find(hash, |e| e.key.as_slice() == key)
+            .map_or(0, |entry| entry.bucket.items.len())
     }
 
     /// Delete `key` and all of its associated values. Returns number of removed values.
     pub fn delete_key(&self, key: &[u8]) -> usize {
-        let shard_idx = self.shard(key);
+        let (hash, shard_idx) = self.hash_and_shard(key);
         let removed = {
             let mut map = self.shards[shard_idx]
                 .0
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            let Some((owned_key, values)) = map.buckets.remove_entry(key) else {
+            let Ok(occ) = map.buckets.find_entry(hash, |e| e.key.as_slice() == key) else {
                 return 0;
             };
-            let count = values.items.len();
-            let freed = owned_key.len() + values.value_bytes;
-            map.removed(count, freed);
+            let (entry, _) = occ.remove();
+            let count = entry.bucket.items.len();
+            let freed = entry.key.len() + entry.bucket.value_bytes;
+            map.removed(count, freed, self.shard_hash);
             let live_objects = map.objects;
             let live_bytes = map.bytes;
             let BagShard {
@@ -584,18 +758,18 @@ impl BagTable {
             self.shard_live[shard_idx]
                 .bytes
                 .store(live_bytes, Ordering::Release);
-            (count, owned_key, values)
+            (count, entry)
         };
-        let (count, key, values) = removed;
-        drop((key, values));
+        let (count, entry) = removed;
+        drop(entry);
         count
     }
 
     /// Delete all occurrences of `(key, value)` (matching Erlang `ets:delete_object/2`).
     /// Returns number of removed occurrences.
     pub fn delete_object(&self, key: &[u8], value: &[u8]) -> usize {
-        let shard_idx = self.shard(key);
-        let mut removed_key: Option<SmallBytes> = None;
+        let (hash, shard_idx) = self.hash_and_shard(key);
+        let mut removed_entry: Option<BagEntry> = None;
         let mut removed_vals: Vec<SmallBytes> = Vec::new();
         let mut retired_cache: Option<Vec<Arc<[u8]>>> = None;
         {
@@ -603,21 +777,21 @@ impl BagTable {
                 .0
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            let mut empty = false;
-            if let Some(bucket) = map.buckets.get_mut(key) {
-                retired_cache = bucket.remove_matching(value, &mut removed_vals);
-                empty = bucket.items.len() == 0;
-            }
-            if empty {
-                if let Some((owned_key, _)) = map.buckets.remove_entry(key) {
-                    removed_key = Some(owned_key);
+            if let Ok(mut occ) = map.buckets.find_entry(hash, |e| e.key.as_slice() == key) {
+                retired_cache = occ
+                    .get_mut()
+                    .bucket
+                    .remove_matching(value, &mut removed_vals);
+                if occ.get().bucket.items.len() == 0 {
+                    let (entry, _) = occ.remove();
+                    removed_entry = Some(entry);
                 }
             }
-            drop(retired_cache);
-        let count = removed_vals.len();
+            let count = removed_vals.len();
             if count > 0 {
-                let freed = removed_key.as_ref().map_or(0, |key| key.len()) + count * value.len();
-                map.removed(count, freed);
+                let freed =
+                    removed_entry.as_ref().map_or(0, |e| e.key.len()) + count * value.len();
+                map.removed(count, freed, self.shard_hash);
                 let live_objects = map.objects;
                 let live_bytes = map.bytes;
                 let BagShard {
@@ -636,7 +810,8 @@ impl BagTable {
             }
         }
         let count = removed_vals.len();
-        drop(removed_key);
+        drop(retired_cache);
+        drop(removed_entry);
         drop(removed_vals);
         count
     }
@@ -654,7 +829,7 @@ impl BagTable {
         for (shard_idx, shard) in self.shards.iter().enumerate() {
             let old = {
                 let mut map = shard.0.write().unwrap_or_else(|e| e.into_inner());
-                let old = std::mem::replace(&mut *map, BagShard::new(self.shard_hash));
+                let old = std::mem::replace(&mut *map, BagShard::new());
                 self.row_quota
                     .release_global(old.objects + old.row_lease.credit);
                 self.byte_quota
