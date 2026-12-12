@@ -3647,6 +3647,10 @@ fn is_readonly_param(func: &Function, param_idx: usize) -> bool {
                 | Op::TextQuery { .. }
                 | Op::MapGet { .. }
                 | Op::Index { .. } => {}
+                Op::Call { dest, name, .. }
+                    if (matches!(super::codecs::operation(name), Some(super::codecs::Codec::Value(_)))
+                        && func.kinds[dest.0].is_copy_value())
+                        || super::host_call::direct_table_op(name).is_some() => {}
                 Op::Extract { dest, .. } => {
                     if !func.kinds[dest.0].is_copy_value()
                         && celc_mir::nested::operand_iter(op).any(|r| tainted.contains(&r))
@@ -3710,8 +3714,12 @@ fn find_elided_clones(
             | Op::MapGet { .. }
             | Op::Index { .. } => true,
             Op::Extract { dest, .. } => func.kinds[dest.0].is_copy_value(),
-            Op::Call { name, args, .. } => {
-                if let Some(callee) = functions.get(name.as_str()) {
+            Op::Call { dest, name, args } => {
+                if (matches!(super::codecs::operation(name), Some(super::codecs::Codec::Value(_))) && func.kinds[dest.0].is_copy_value())
+                    || super::host_call::direct_table_op(name).is_some()
+                {
+                    true
+                } else if let Some(callee) = functions.get(name.as_str()) {
                     args.iter().enumerate().all(|(idx, a)| {
                         !set.contains(a) || is_readonly_param(callee, idx)
                     })

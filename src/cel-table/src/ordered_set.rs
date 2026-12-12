@@ -583,6 +583,70 @@ impl OrderedSetTable {
         self.neighbor_small(None, false)
     }
     pub fn next_small(&self, key: &[u8]) -> Option<(SmallBytes, SmallBytes)> {
+        let epoch = self.mutation_epoch.load(Ordering::Acquire);
+        let hit = NEXT_WALK_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.table_id == self.table_id
+                && cache.epoch == epoch
+                && cache.pos + 1 < cache.entries.len()
+                && cache.entries[cache.pos].0.as_slice() == key
+            {
+                cache.pos += 1;
+                let (ref k, ref v) = cache.entries[cache.pos];
+                Some((k.clone(), v.bytes.clone()))
+            } else {
+                None
+            }
+        });
+        if hit.is_some() {
+            return hit;
+        }
+        self.next_refill_small(key)
+    }
+
+    fn next_refill_small(&self, key: &[u8]) -> Option<(SmallBytes, SmallBytes)> {
+        if !self.walk_cache_used.load(Ordering::Relaxed) {
+            self.walk_cache_used.store(true, Ordering::SeqCst);
+        }
+        let fill_from_tree = |tree: &Tree, epoch: u64| -> Option<(SmallBytes, SmallBytes)> {
+            let mut iter = tree.range::<[u8], _>((Bound::Excluded(key), Bound::Unbounded));
+            let first = iter.next()?;
+            let result = (first.0.clone(), first.1.bytes.clone());
+            if first.0.len() + first.1.bytes.len() <= WALK_MAX_CACHED_ROW_BYTES {
+                NEXT_WALK_CACHE.with(|cell| {
+                    let mut cache = cell.borrow_mut();
+                    cache.table_id = self.table_id;
+                    cache.epoch = epoch;
+                    cache.pos = 0;
+                    cache.entries.clear();
+                    cache.entries.push((first.0.clone(), first.1.clone()));
+                    for (k, v) in iter.take(WALK_PREFETCH - 1) {
+                        if k.len() + v.bytes.len() > WALK_MAX_CACHED_ROW_BYTES {
+                            break;
+                        }
+                        cache.entries.push((k.clone(), v.clone()));
+                    }
+                });
+            }
+            Some(result)
+        };
+        if !self.has_split.load(Ordering::Acquire) {
+            let pt = read(&self.root.state.0);
+            if !self.has_split.load(Ordering::Acquire) {
+                let epoch = self.mutation_epoch.load(Ordering::Acquire);
+                return fill_from_tree(&pt.tree, epoch);
+            }
+        }
+        {
+            let idx = self.index.read();
+            let i = partition(&idx, key);
+            let pt = read(&idx[i].state.0);
+            let epoch = self.mutation_epoch.load(Ordering::Acquire);
+            let found = fill_from_tree(&pt.tree, epoch);
+            if found.is_some() || i + 1 == idx.len() {
+                return found;
+            }
+        }
         self.neighbor_small(Some(key), false)
     }
     fn neighbor_small(&self, key: Option<&[u8]>, reverse: bool) -> Option<(SmallBytes, SmallBytes)> {
