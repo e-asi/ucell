@@ -720,15 +720,15 @@ impl Registry {
         ordered: bool,
         key: &[u8],
         little: bool,
-    ) -> Result<Option<Option<u64>>, String> {
+    ) -> Result<Option<(u64, u64)>, String> {
         let Resource::Table(entry) = slot_entry.value() else {
             return Err("closed, foreign or incorrect shared resource handle".into());
         };
         let creator = slot_entry.owner.load(Ordering::Acquire);
         entry.check_access(owner, creator, false)?;
         let out = match (&entry.table, ordered) {
-            (reclaim::ManagedTable::Set(t), false) => t.get_u64(key, little),
-            (reclaim::ManagedTable::OrderedSet(t), true) => t.get_u64(key, little),
+            (reclaim::ManagedTable::Set(t), false) => t.get_u64(key, little).map(|(n, v)| (n as u64, v)),
+            (reclaim::ManagedTable::OrderedSet(t), true) => t.get_u64(key, little).map(|(n, v)| (n as u64, v)),
             _ => return Err("closed, foreign or incorrect shared resource handle".into()),
         };
         Ok(out)

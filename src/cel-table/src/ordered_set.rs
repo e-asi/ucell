@@ -263,15 +263,16 @@ impl OrderedSetTable {
         pt.tree.get(key).map(|row| row.bytes.len())
     }
 
-    pub fn get_u64(&self, key: &[u8], little: bool) -> Option<Option<u64>> {
-        let decode = |row: &Row| -> Option<u64> {
+    pub fn get_u64(&self, key: &[u8], little: bool) -> Option<(usize, u64)> {
+        let decode = |row: &Row| -> (usize, u64) {
             let bytes = row.bytes.as_slice();
-            if bytes.len() == 8 {
+            let val = if bytes.len() == 8 {
                 let arr: [u8; 8] = bytes.try_into().unwrap();
-                Some(if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) })
+                if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
             } else {
-                None
-            }
+                0
+            };
+            (bytes.len(), val)
         };
         if !self.has_split.load(Ordering::Acquire) {
             let pt = read(&self.root.state.0);

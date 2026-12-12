@@ -2181,7 +2181,7 @@ pub(super) extern "C" fn jit_atomic_u64(
 #[inline]
 fn write_result_opt_u64_unmetered(
     ctx: &mut JitContext,
-    res: Result<Option<Option<u64>>, String>,
+    res: Result<Option<(u64, u64)>, String>,
 ) -> u8 {
     match res {
         Ok(None) => {
@@ -2190,17 +2190,11 @@ fn write_result_opt_u64_unmetered(
             ctx.ret_slots[2] = 0;
             ctx.ret_slots[3] = 0;
         }
-        Ok(Some(Some(val))) => {
+        Ok(Some((len, val))) => {
             ctx.ret_slots[0] = 0;
             ctx.ret_slots[1] = 1;
             ctx.ret_slots[2] = val;
-            ctx.ret_slots[3] = 1;
-        }
-        Ok(Some(None)) => {
-            ctx.ret_slots[0] = 0;
-            ctx.ret_slots[1] = 1;
-            ctx.ret_slots[2] = 0;
-            ctx.ret_slots[3] = 0;
+            ctx.ret_slots[3] = len;
         }
         Err(msg) => {
             if !super::map::check_mem(ctx, msg.capacity()) {
@@ -2230,11 +2224,12 @@ pub(super) extern "C" fn jit_pdict_get_u64_bytes(
             let Ok(dict_ref) = cell.try_borrow() else { return FAULT_HOST_CALL as u8; };
             Ok(dict_ref.as_deref().and_then(|d| d.get_ref(key)).map(|b| {
                 let s = b.as_slice();
-                if let Ok(arr) = <[u8; 8]>::try_from(s) {
-                    Some(if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) })
+                let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
+                    if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
                 } else {
-                    None
-                }
+                    0
+                };
+                (s.len() as u64, val)
             }))
         } else {
             let Some(host) = ctx_ro.table_point_host else {
@@ -2245,11 +2240,12 @@ pub(super) extern "C" fn jit_pdict_get_u64_bytes(
             };
             r.map(|opt| opt.map(|b| {
                 let s = b.as_slice();
-                if let Ok(arr) = <[u8; 8]>::try_from(s) {
-                    Some(if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) })
+                let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
+                    if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
                 } else {
-                    None
-                }
+                    0
+                };
+                (s.len() as u64, val)
             }))
         }
     };
@@ -2358,11 +2354,12 @@ pub(super) extern "C" fn jit_table_get_u64_bytes(
             };
             r.map(|opt| opt.map(|b| {
                 let s = b.as_slice();
-                if let Ok(arr) = <[u8; 8]>::try_from(s) {
-                    Some(if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) })
+                let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
+                    if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
                 } else {
-                    None
-                }
+                    0
+                };
+                (s.len() as u64, val)
             }))
         }
     };

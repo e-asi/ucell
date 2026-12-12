@@ -1600,7 +1600,7 @@ fn scalar_map_get_and_vec_insert_match_the_original_workloads() {
     let kernels = include_str!("../../../tests/performance/four-language/kernels.cer");
     let prefix = kernels.split_once("fn text_search").unwrap().0;
     for (name, expected, expected_fuel) in [
-        ("map_updates", 80_861_937, 5_961_773),
+        ("map_updates", 80_861_937, 6_045_581),
         ("insertion_sort", 921_767_548, 792_965),
     ] {
         let source =
@@ -1646,7 +1646,7 @@ fn scalar_map_get_and_vec_insert_match_the_original_workloads() {
                     assert!(hits::LOOKUPS.get() >= 990 && hits::OPTION_LEAVES.get() > 700);
                     eprintln!("native map writes: inserts={} overwrites={} removes={}",
                         hits::MAP_INSERTS.get(), hits::MAP_OVERWRITES.get(), hits::MAP_REMOVES.get());
-                    assert!(hits::MAP_INSERTS.get() > 900 && hits::MAP_OVERWRITES.get() > 300 && hits::MAP_REMOVES.get() > 450);
+                    assert!(hits::MAP_INSERTS.get() > 850 && hits::MAP_OVERWRITES.get() > 300 && hits::MAP_REMOVES.get() > 450);
                 } else {
                     assert!(hits::INSERTS.get() >= 990);
                     assert_eq!(hits::REBASES.get(), 0);

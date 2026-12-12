@@ -4299,30 +4299,38 @@ fn find_fused_get_unpack_u64(
 ) -> (
     std::collections::HashMap<usize, (usize, u8)>,
     std::collections::HashMap<usize, usize>,
+    std::collections::HashSet<usize>,
 ) {
     use super::host_call::DirectTableOp;
     let n = func.kinds.len();
-    // Collect integer constants (for `little` argument of BinaryUnpackU64).
+    // Collect integer constants (for `little` argument of BinaryUnpackU64) and binary clones.
     let mut c_int: Vec<Option<u64>> = vec![None; n];
+    let mut clone_src: Vec<Option<usize>> = vec![None; n];
+    let mut bin_clones: Vec<Vec<usize>> = vec![Vec::new(); n];
     for block in &func.blocks {
         for op in &block.operations {
-            if let Op::Const { dest, value } = op {
-                match value {
+            match op {
+                Op::Const { dest, value } => match value {
                     super::Value::I64(v) => c_int[dest.0] = Some(*v as u64),
                     super::Value::U64(v) => c_int[dest.0] = Some(*v),
                     super::Value::Bool(b) => c_int[dest.0] = Some(u64::from(*b)),
                     _ => {}
+                },
+                Op::Clone { dest, source } if func.kinds[source.0] == ValueShape::Binary => {
+                    clone_src[dest.0] = Some(source.0);
+                    bin_clones[source.0].push(dest.0);
                 }
+                _ => {}
             }
         }
     }
-    // Count all uses of each reg + track specific extract/unpack chains.
-    let mut use_count: Vec<u32> = vec![0; n];
+    // Track specific extract/len/clone/unpack chains.
     let mut ok_extract: Vec<Option<usize>> = vec![None; n];
     let mut ok_extract_bad: Vec<bool> = vec![false; n];
     let mut some_extract: Vec<Option<usize>> = vec![None; n];
     let mut some_extract_bad: Vec<bool> = vec![false; n];
     let mut bin_unpack: Vec<Option<(usize, u8)>> = vec![None; n]; // bin_reg -> (unpack_dest, little)
+    let mut valid_clone: Vec<bool> = vec![false; n];
     let mut bin_bad: Vec<bool> = vec![false; n];
     let mut get_sites: Vec<usize> = Vec::new();
 
@@ -4335,9 +4343,6 @@ fn find_fused_get_unpack_u64(
                 ) {
                     get_sites.push(dest.0);
                 }
-            }
-            for r in celc_mir::nested::operand_iter(op) {
-                use_count[r.0] = use_count[r.0].saturating_add(1);
             }
             match op {
                 Op::Test { .. } => {}
@@ -4365,6 +4370,14 @@ fn find_fused_get_unpack_u64(
                     }
                     bin_bad[source.0] = true;
                 }
+                Op::Len { source, .. } if func.kinds[source.0] == ValueShape::Binary => {
+                    ok_extract_bad[source.0] = true;
+                    some_extract_bad[source.0] = true;
+                }
+                Op::Clone { source, .. } if func.kinds[source.0] == ValueShape::Binary => {
+                    ok_extract_bad[source.0] = true;
+                    some_extract_bad[source.0] = true;
+                }
                 Op::Call { dest, name, args }
                     if args.len() == 2
                         && matches!(
@@ -4374,18 +4387,22 @@ fn find_fused_get_unpack_u64(
                             ))
                         ) =>
                 {
-                    let bin_r = args[0].0;
+                    let arg_r = args[0].0;
+                    let root = clone_src[arg_r].unwrap_or(arg_r);
                     if let Some(lv) = c_int[args[1].0] {
-                        if bin_unpack[bin_r].is_some() {
-                            bin_bad[bin_r] = true;
+                        if bin_unpack[root].is_some() {
+                            bin_bad[root] = true;
                         } else {
-                            bin_unpack[bin_r] = Some((dest.0, u8::from(lv != 0)));
+                            bin_unpack[root] = Some((dest.0, u8::from(lv != 0)));
+                            if arg_r != root {
+                                valid_clone[arg_r] = true;
+                            }
                         }
                     } else {
-                        bin_bad[bin_r] = true;
+                        bin_bad[root] = true;
                     }
-                    ok_extract_bad[bin_r] = true;
-                    some_extract_bad[bin_r] = true;
+                    ok_extract_bad[arg_r] = true;
+                    some_extract_bad[arg_r] = true;
                 }
                 _ => {
                     for r in celc_mir::nested::operand_iter(op) {
@@ -4415,6 +4432,7 @@ fn find_fused_get_unpack_u64(
 
     let mut get_map = std::collections::HashMap::new();
     let mut unpack_map = std::collections::HashMap::new();
+    let mut unpack_clones = std::collections::HashSet::new();
     for res_r in get_sites {
         if ok_extract_bad[res_r] {
             continue;
@@ -4424,14 +4442,18 @@ fn find_fused_get_unpack_u64(
             continue;
         }
         let Some(bin_r) = some_extract[opt_r] else { continue };
-        if bin_bad[bin_r] || use_count[bin_r] != 1 {
+        if bin_bad[bin_r] {
             continue;
         }
         let Some((unpack_dest, little)) = bin_unpack[bin_r] else { continue };
+        if bin_clones[bin_r].iter().any(|&c| bin_bad[c] || !valid_clone[c]) {
+            continue;
+        }
         get_map.insert(res_r, (bin_r, little));
         unpack_map.insert(unpack_dest, bin_r);
+        unpack_clones.extend(bin_clones[bin_r].iter().copied());
     }
-    (get_map, unpack_map)
+    (get_map, unpack_map, unpack_clones)
 }
 
 fn find_dead_ok_results(func: &Function, live_regs: &[bool]) -> Vec<bool> {
@@ -5379,9 +5401,9 @@ pub(super) fn compile_function(
     }
 
     let dead_ok_results = find_dead_ok_results(func, &live_regs);
-    let (fused_get_map, fused_unpack_map) = find_fused_get_unpack_u64(func);
+    let (fused_get_map, fused_unpack_map, fused_unpack_clones) = find_fused_get_unpack_u64(func);
     let (fused_get_len_sites, fused_get_len_bins) = find_fused_get_len(func);
-    let mut fused_get_is8: std::collections::HashMap<usize, ClifVal> = std::collections::HashMap::new();
+    let mut fused_get_actual_len: std::collections::HashMap<usize, ClifVal> = std::collections::HashMap::new();
     let (skip_div_rems, div_cmps) = find_divisibility_rems(func);
     let ephemeral_pack_u64 = find_ephemeral_pack_u64(func);
     const INLINE_BUDGET_LIMIT: usize = 640;
@@ -6795,9 +6817,8 @@ pub(super) fn compile_function(
                         builder.switch_to_block(next);
                         if let Some(dest) = dest {
                             if let Some(&(bin_r, _)) = fused_get_map.get(&dest.0) {
-                                let raw_is8 = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 24);
-                                let is8 = builder.ins().ireduce(types::I8, raw_is8);
-                                fused_get_is8.insert(bin_r, is8);
+                                let actual_len = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 24);
+                                fused_get_actual_len.insert(bin_r, actual_len);
                             }
                             let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported host result")?;
                             let discard = matches!(dop, DirectTableOp::PdictPut | DirectTableOp::PdictErase)
@@ -7614,9 +7635,11 @@ pub(super) fn compile_function(
                             celc_parser::value_builtins::ValueBuiltin::BinaryUnpackU64,
                         )) => {
                             if let Some(&bin_r) = fused_unpack_map.get(&dest.0) {
-                                if let Some(&is8) = fused_get_is8.get(&bin_r) {
+                                if let Some(&actual_len) = fused_get_actual_len.get(&bin_r) {
+                                    let not_8 = builder.ins().icmp_imm(IntCC::NotEqual, actual_len, 8);
+                                    super::ops::trap_if(&mut builder, not_8, fault_block, super::FAULT_INVALID_VALUE);
                                     let val = regs[args[0].0][0];
-                                    regs[dest.0] = vec![is8, val];
+                                    regs[dest.0] = vec![val];
                                     continue;
                                 }
                             }
@@ -7760,7 +7783,7 @@ pub(super) fn compile_function(
                     builder.ins().brif(failed, fault_block, &[st], cont, &[]);
                     builder.switch_to_block(cont);
                 }
-                Op::Clone { dest, source } if elided_clones.contains(dest) => {
+                Op::Clone { dest, source } if elided_clones.contains(dest) || fused_unpack_clones.contains(&dest.0) => {
                     const_ints[dest.0] = const_ints[source.0];
                     regs[dest.0] = regs[source.0].clone();
                     if let Some(&pair) = entry_bin_hdrs.get(source) {
@@ -7817,6 +7840,10 @@ pub(super) fn compile_function(
                     if let Op::Len { dest, source } = other {
                         if fused_get_len_bins.contains(&source.0) {
                             regs[dest.0] = vec![regs[source.0][0]];
+                            continue;
+                        }
+                        if let Some(&actual_len) = fused_get_actual_len.get(&source.0) {
+                            regs[dest.0] = vec![actual_len];
                             continue;
                         }
                         if let Some(&(_, sub_len)) = ephemeral_bin_slices.get(source) {

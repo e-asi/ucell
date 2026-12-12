@@ -206,9 +206,9 @@ impl SnapshotTable {
     }
 
     /// Zero-clone point lookup decoding an 8-byte integer value directly under the shard read lock.
-    /// Returns `None` if key is missing, `Some(None)` if value length != 8, `Some(Some(v))` otherwise.
+    /// Returns `None` if key is missing, or `Some((byte_len, decoded_if_8))`.
     #[inline]
-    pub fn get_u64(&self, key: &[u8], little: bool) -> Option<Option<u64>> {
+    pub fn get_u64(&self, key: &[u8], little: bool) -> Option<(usize, u64)> {
         let hash = self.shard_hash.hash_one(key);
         let shard = self.shard_hash.shard_from_hash(hash, self.shards.len());
         self.shards[shard].0.read()
@@ -217,12 +217,13 @@ impl SnapshotTable {
             .from_key_hashed_nocheck(hash, key)
             .map(|(_, row)| {
                 let bytes = row.bytes.as_slice();
-                if bytes.len() == 8 {
+                let val = if bytes.len() == 8 {
                     let arr: [u8; 8] = bytes.try_into().unwrap();
-                    Some(if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) })
+                    if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
                 } else {
-                    None
-                }
+                    0
+                };
+                (bytes.len(), val)
             })
     }
 

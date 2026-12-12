@@ -137,8 +137,10 @@ fn eligible_callee(f: &Function) -> Option<CalleePlan> {
             return None;
         }
         for op in &block.operations {
-            if matches!(op, Op::Call { .. } | Op::CallUnit { .. }) {
-                return None;
+            match op {
+                Op::Call { name, .. } if crate::codecs::is_builtin(name) => {}
+                Op::Call { .. } | Op::CallUnit { .. } => return None,
+                _ => {}
             }
         }
         match block.exit {
