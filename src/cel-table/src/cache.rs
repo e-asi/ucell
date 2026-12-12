@@ -385,6 +385,69 @@ impl CacheTable {
         None
     }
 
+    /// Zero-clone 8-byte u64 fast path for JIT fused `cache_table:get` + `unpack_u64`.
+    pub fn get_u64(&self, key: &[u8], little: bool) -> Option<(usize, u64)> {
+        let idx = self.shard_index(key);
+        let expired = {
+            let guard = self.shards[idx]
+                .0
+                .lock
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = self.now_ms();
+            match guard.entries.get(key) {
+                None => {
+                    self.shards[idx].0.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                Some(entry) => {
+                    if !entry.is_expired(now) {
+                        if entry.last_access_ms.load(Ordering::Relaxed) < now {
+                            entry.last_access_ms.fetch_max(now, Ordering::Relaxed);
+                        }
+                        self.shards[idx].0.hits.fetch_add(1, Ordering::Relaxed);
+                        let bytes = entry.value.as_slice();
+                        let val = if let Ok(arr) = <[u8; 8]>::try_from(bytes) {
+                            if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
+                        } else {
+                            0
+                        };
+                        return Some((bytes.len(), val));
+                    }
+                    true
+                }
+            }
+        };
+        if expired {
+            let dropped = {
+                let mut guard = self.shards[idx]
+                    .0
+                    .lock
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .entries
+                    .get(key)
+                    .is_some_and(|e| e.is_expired(self.now_ms()))
+                {
+                    if let Some((freed, val)) = guard.remove_key_entry(key) {
+                        self.used_bytes.0.fetch_sub(freed, Ordering::Release);
+                        self.entry_count.0.fetch_sub(1, Ordering::Release);
+                        self.expirations.0.fetch_add(1, Ordering::Relaxed);
+                        Some(val)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            drop(dropped);
+        }
+        self.shards[idx].0.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
     /// Insert or update an entry with optional millisecond TTL (`0` = no expiration).
     /// Strictly enforces `max_entries` and `max_bytes` via atomic CAS reservation
     /// and O(1) sampled LRU eviction across shards, dropping evicted values off-lock.

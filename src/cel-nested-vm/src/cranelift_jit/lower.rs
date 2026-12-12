@@ -131,6 +131,13 @@ pub(super) struct RuntimeHelperIds {
     ets_member_u64: Option<FuncId>,
     pdict_get_u64_bytes: Option<FuncId>,
     table_get_u64_bytes: Option<FuncId>,
+    cache_get_bytes: Option<FuncId>,
+    cache_get_u64_bytes: Option<FuncId>,
+    cache_put_bytes: Option<FuncId>,
+    cache_key_op_bytes: Option<FuncId>,
+    bag_kv_bytes: Option<FuncId>,
+    zset_score_bytes: Option<FuncId>,
+    zset_member_bytes: Option<FuncId>,
     table_get_len_bytes: Option<FuncId>,
     heap_unpack: Option<FuncId>,
     deep_clone: Option<FuncId>,
@@ -235,6 +242,13 @@ impl RuntimeHelperIds {
             ets_member_u64: None,
             pdict_get_u64_bytes: None,
             table_get_u64_bytes: None,
+            cache_get_bytes: None,
+            cache_get_u64_bytes: None,
+            cache_put_bytes: None,
+            cache_key_op_bytes: None,
+            bag_kv_bytes: None,
+            zset_score_bytes: None,
+            zset_member_bytes: None,
             table_get_len_bytes: None,
             heap_unpack: None,
             deep_clone: None,
@@ -612,6 +626,34 @@ impl RuntimeHelperIds {
         let ptr_ty = self.ptr_ty;
         *self.table_get_u64_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_table_get_u64_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8]))
     }
+    fn id_cache_get_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.cache_get_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_cache_get_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty], &[types::I8]))
+    }
+    fn id_cache_get_u64_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.cache_get_u64_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_cache_get_u64_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8]))
+    }
+    fn id_cache_put_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.cache_put_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_cache_put_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, ptr_ty, ptr_ty, types::I64, types::I8], &[types::I8]))
+    }
+    fn id_cache_key_op_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.cache_key_op_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_cache_key_op_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8]))
+    }
+    fn id_bag_kv_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.bag_kv_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_bag_kv_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8]))
+    }
+    fn id_zset_score_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.zset_score_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_zset_score_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I64, types::I8], &[types::I8]))
+    }
+    fn id_zset_member_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.zset_member_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_zset_member_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8]))
+    }
     fn id_heap_unpack(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.heap_unpack.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_heap_unpack", &[ptr_ty, types::I64, types::I8, types::I32], &[types::I8]))
@@ -730,6 +772,13 @@ pub(super) struct RuntimeHelperRefs<'a> {
     ets_member_u64: Option<FuncRef>,
     pdict_get_u64_bytes: Option<FuncRef>,
     table_get_u64_bytes: Option<FuncRef>,
+    cache_get_bytes: Option<FuncRef>,
+    cache_get_u64_bytes: Option<FuncRef>,
+    cache_put_bytes: Option<FuncRef>,
+    cache_key_op_bytes: Option<FuncRef>,
+    bag_kv_bytes: Option<FuncRef>,
+    zset_score_bytes: Option<FuncRef>,
+    zset_member_bytes: Option<FuncRef>,
     table_get_len_bytes: Option<FuncRef>,
     heap_unpack: Option<FuncRef>,
     deep_clone: Option<FuncRef>,
@@ -834,6 +883,13 @@ impl<'a> RuntimeHelperRefs<'a> {
             ets_member_u64: None,
             pdict_get_u64_bytes: None,
             table_get_u64_bytes: None,
+            cache_get_bytes: None,
+            cache_get_u64_bytes: None,
+            cache_put_bytes: None,
+            cache_key_op_bytes: None,
+            bag_kv_bytes: None,
+            zset_score_bytes: None,
+            zset_member_bytes: None,
             table_get_len_bytes: None,
             heap_unpack: None,
             deep_clone: None,
@@ -1832,6 +1888,83 @@ impl<'a> RuntimeHelperRefs<'a> {
     }
     #[inline] pub(super) fn call_table_get_u64_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
         let fref = self.table_get_u64_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn cache_get_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.cache_get_bytes { return r; }
+        let id = self.ids.id_cache_get_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.cache_get_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_cache_get_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.cache_get_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn cache_get_u64_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.cache_get_u64_bytes { return r; }
+        let id = self.ids.id_cache_get_u64_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.cache_get_u64_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_cache_get_u64_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.cache_get_u64_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn cache_put_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.cache_put_bytes { return r; }
+        let id = self.ids.id_cache_put_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.cache_put_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_cache_put_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.cache_put_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn cache_key_op_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.cache_key_op_bytes { return r; }
+        let id = self.ids.id_cache_key_op_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.cache_key_op_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_cache_key_op_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.cache_key_op_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn bag_kv_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.bag_kv_bytes { return r; }
+        let id = self.ids.id_bag_kv_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.bag_kv_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_bag_kv_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.bag_kv_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn zset_score_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.zset_score_bytes { return r; }
+        let id = self.ids.id_zset_score_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.zset_score_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_zset_score_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.zset_score_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn zset_member_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.zset_member_bytes { return r; }
+        let id = self.ids.id_zset_member_bytes(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.zset_member_bytes = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_zset_member_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.zset_member_bytes(builder.func);
         builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn heap_unpack(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
@@ -4482,7 +4615,7 @@ fn find_fused_get_unpack_u64(
             if let Op::Call { dest, name, .. } = op {
                 if matches!(
                     super::host_call::direct_table_op(name),
-                    Some(DirectTableOp::PdictGet | DirectTableOp::TableGet { .. })
+                    Some(DirectTableOp::PdictGet | DirectTableOp::TableGet { .. } | DirectTableOp::CacheGet)
                 ) {
                     get_sites.push(dest.0);
                 }
@@ -5206,8 +5339,14 @@ fn find_ephemeral_pack_u64(func: &Function) -> std::collections::HashMap<usize, 
                         DirectTableOp::TableGet { .. }
                         | DirectTableOp::TableRemove { .. }
                         | DirectTableOp::OrderedNext
-                        | DirectTableOp::OrderedPrev => &[1],
-                        DirectTableOp::TablePut { .. } => &[1, 2],
+                        | DirectTableOp::OrderedPrev
+                        | DirectTableOp::CacheGet
+                        | DirectTableOp::CacheKeyOp { .. }
+                        | DirectTableOp::ZSetScoreOp { .. }
+                        | DirectTableOp::ZSetMemberOp { .. } => &[1],
+                        DirectTableOp::TablePut { .. }
+                        | DirectTableOp::CachePut { .. }
+                        | DirectTableOp::BagKvOp { .. } => &[1, 2],
                         DirectTableOp::OrderedFirst
                         | DirectTableOp::OrderedLast
                         | DirectTableOp::AtomicLoadU64
@@ -5740,8 +5879,14 @@ fn find_fused_const_binary_concats(
                             DirectTableOp::TableGet { .. }
                             | DirectTableOp::TableRemove { .. }
                             | DirectTableOp::OrderedNext
-                            | DirectTableOp::OrderedPrev => &[1],
-                            DirectTableOp::TablePut { .. } => &[1, 2],
+                            | DirectTableOp::OrderedPrev
+                            | DirectTableOp::CacheGet
+                            | DirectTableOp::CacheKeyOp { .. }
+                            | DirectTableOp::ZSetScoreOp { .. }
+                            | DirectTableOp::ZSetMemberOp { .. } => &[1],
+                            DirectTableOp::TablePut { .. }
+                            | DirectTableOp::CachePut { .. }
+                            | DirectTableOp::BagKvOp { .. } => &[1, 2],
                             _ => &[],
                         };
                         for (idx, r) in args.iter().enumerate() {
@@ -7568,6 +7713,53 @@ pub(super) fn compile_function(
                                 let id = regs[args[0].0][0];
                                 let key = regs[args[1].0][0];
                                 (helpers.call_ets_member_u64(&mut builder, &[ctx_ptr, id, key]), 1i64)
+                            }
+                            DirectTableOp::CacheGet => {
+                                let id = regs[args[0].0][0];
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                if let Some(&(_, little)) = dest.and_then(|d| fused_get_map.get(&d.0)) {
+                                    let lflag = builder.ins().iconst(types::I8, i64::from(little));
+                                    (helpers.call_cache_get_u64_bytes(&mut builder, &[ctx_ptr, id, kp, kl, lflag]), 2i64)
+                                } else {
+                                    (helpers.call_cache_get_bytes(&mut builder, &[ctx_ptr, id, kp, kl]), 2i64)
+                                }
+                            }
+                            DirectTableOp::CachePut { with_ttl } => {
+                                let id = regs[args[0].0][0];
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                let (vp, vl) = emit_binary_slice_args(&mut builder, args[2], ephemeral_bin_slot1, 1, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                let ttl = if with_ttl { regs[args[3].0][0] } else { builder.ins().iconst(types::I64, 0) };
+                                let wflag = builder.ins().iconst(types::I8, i64::from(with_ttl));
+                                (helpers.call_cache_put_bytes(&mut builder, &[ctx_ptr, id, kp, kl, vp, vl, ttl, wflag]), 2i64)
+                            }
+                            DirectTableOp::CacheKeyOp { op } => {
+                                let id = regs[args[0].0][0];
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                let opv = builder.ins().iconst(types::I8, i64::from(op));
+                                (helpers.call_cache_key_op_bytes(&mut builder, &[ctx_ptr, id, kp, kl, opv]), 2i64)
+                            }
+                            DirectTableOp::BagKvOp { duplicate, op } => {
+                                let id = regs[args[0].0][0];
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                let (vp, vl) = emit_binary_slice_args(&mut builder, args[2], ephemeral_bin_slot1, 1, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                let flags = u8::from(duplicate) | (op << 1);
+                                let fval = builder.ins().iconst(types::I8, i64::from(flags));
+                                (helpers.call_bag_kv_bytes(&mut builder, &[ctx_ptr, id, kp, kl, vp, vl, fval]), 2i64)
+                            }
+                            DirectTableOp::ZSetScoreOp { incr } => {
+                                let id = regs[args[0].0][0];
+                                let (mp, ml) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                let raw_score = regs[args[2].0][0];
+                                let score_ty = builder.func.dfg.value_type(raw_score);
+                                let score_bits = pack_slot_to_i64(&mut builder, raw_score, score_ty);
+                                let iflag = builder.ins().iconst(types::I8, i64::from(incr));
+                                (helpers.call_zset_score_bytes(&mut builder, &[ctx_ptr, id, mp, ml, score_bits, iflag]), 2i64)
+                            }
+                            DirectTableOp::ZSetMemberOp { op } => {
+                                let id = regs[args[0].0][0];
+                                let (mp, ml) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                let opv = builder.ins().iconst(types::I8, i64::from(op));
+                                (helpers.call_zset_member_bytes(&mut builder, &[ctx_ptr, id, mp, ml, opv]), 2i64)
                             }
                         };
                         let cur_f = fuel.get(&mut builder);

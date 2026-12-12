@@ -783,8 +783,12 @@ impl PersistentScalarTable {
     }
 
     fn remove(&mut self, key: &u64) -> Option<(u64, usize)> {
-        let pos = self.index.get(key).copied()?;
-        Arc::make_mut(&mut self.index).remove(key)?;
+        let pos = if Arc::strong_count(&self.index) == 1 {
+            Arc::make_mut(&mut self.index).remove(key)?
+        } else {
+            self.index.get(key).copied()?;
+            Arc::make_mut(&mut self.index).remove(key)?
+        };
         self.ordinal_cursor.store(0, Ordering::Relaxed);
         let (_, val) = self.entries.get_mut(pos)?.take()?;
         let compact_work = if self.entries.len() > 64 && self.index.len() < self.entries.len().div_ceil(2) {

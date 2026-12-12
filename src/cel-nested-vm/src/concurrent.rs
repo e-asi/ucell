@@ -1465,6 +1465,23 @@ impl Registry {
         Ok(t.get_small(key))
     }
     #[inline]
+    pub(crate) fn cache_get_u64_on_slot(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        key: &[u8],
+        little: bool,
+    ) -> Result<Option<(u64, u64)>, String> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false)?;
+        let reclaim::ManagedTable::Cache(t) = &entry.table else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        Ok(t.get_u64(key, little).map(|(len, val)| (len as u64, val)))
+    }
+    #[inline]
     pub(crate) fn cache_put_on_slot(
         slot_entry: &slot_dir::SlotEntry<Resource>,
         owner: u64,
