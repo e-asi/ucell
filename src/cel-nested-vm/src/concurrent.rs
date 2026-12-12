@@ -740,7 +740,7 @@ impl Registry {
         owner: u64,
         cursor: u64,
         limit: u64,
-        visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+        visit: impl FnMut(&cel_table::SmallBytes, &cel_table::SmallBytes) -> Result<(), E>,
     ) -> Result<Result<(u64, usize), String>, E> {
         let Resource::Table(entry) = slot_entry.value() else {
             return Ok(Err("closed, foreign or incorrect shared resource handle".into()));
@@ -1185,7 +1185,7 @@ impl Registry {
         start: &[u8],
         end: &[u8],
         limit: u64,
-        f: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+        f: impl FnMut(&cel_table::SmallBytes, &cel_table::SmallBytes) -> Result<(), E>,
     ) -> Result<usize, Result<String, E>> {
         let Resource::Table(entry) = slot_entry.value() else {
             return Err(Ok("closed, foreign or incorrect shared resource handle".into()));
@@ -1197,6 +1197,30 @@ impl Registry {
         entry.check_access(owner, creator, false).map_err(Ok)?;
         let cap = usize::try_from(limit).unwrap_or(usize::MAX);
         t.range_for_each(start, end, cap, usize::MAX, f)
+            .map_err(|e| match e {
+                Ok(err) => Ok(table::message(err)),
+                Err(cb) => Err(cb),
+            })
+    }
+
+    #[inline]
+    pub(crate) fn ordered_prefix_for_each_on_slot<E>(
+        slot_entry: &slot_dir::SlotEntry<Resource>,
+        owner: u64,
+        prefix: &[u8],
+        limit: u64,
+        f: impl FnMut(&cel_table::SmallBytes, &cel_table::SmallBytes) -> Result<(), E>,
+    ) -> Result<usize, Result<String, E>> {
+        let Resource::Table(entry) = slot_entry.value() else {
+            return Err(Ok("closed, foreign or incorrect shared resource handle".into()));
+        };
+        let reclaim::ManagedTable::OrderedSet(t) = &entry.table else {
+            return Err(Ok("closed, foreign or incorrect shared resource handle".into()));
+        };
+        let creator = slot_entry.owner.load(Ordering::Acquire);
+        entry.check_access(owner, creator, false).map_err(Ok)?;
+        let cap = usize::try_from(limit).unwrap_or(usize::MAX);
+        t.prefix_for_each(prefix, cap, usize::MAX, f)
             .map_err(|e| match e {
                 Ok(err) => Ok(table::message(err)),
                 Err(cb) => Err(cb),

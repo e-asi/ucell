@@ -39,6 +39,15 @@ const DEFAULT_CASES = [
     checkRatios: false,
     phaseAliases: { read: 'fwd_walk', update: 'range_256', traverse: 'rev_walk' },
   },
+  // Ordered prefix scan: 8B prefix_256 (read) and 128B blob prefix_256 (traverse).
+  {
+    label: 'ordered_table_prefix@1k',
+    kind: 'ordered_table_prefix',
+    rounds: 32,
+    size: 1024,
+    checkRatios: false,
+    phaseAliases: { read: 'prefix_256', update: 'put_blob128', traverse: 'prefix_blob128' },
+  },
   // Persistent OrderedMap CoW fork + 10% updates.
   {
     label: 'map_cow@1k',

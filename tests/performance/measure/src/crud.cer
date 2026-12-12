@@ -811,6 +811,64 @@ fn ordered_table_nav(size: u64) -> Result<Batch, String> {
         traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
 }
 
+
+fn scan_ordered_table_prefix(table: u64, size: u64) -> Result<u64, String> {
+    p: u64 = 0;
+    max_p = size / 256;
+    sum: u64 = 0;
+    while p <= max_p {
+        rows = std_ordered_set_table:prefix(table, <<0:32/big, (p / 256):16/big, (p % 256):8>>, 256)?;
+        sum += sum_rows(rows)?;
+        p += 1;
+    }
+    return Ok(sum);
+}
+
+fn scan_ordered_table_prefix_blob(table: u64, size: u64) -> Result<u64, String> {
+    p: u64 = 0;
+    max_p = size / 256;
+    sum: u64 = 0;
+    while p <= max_p {
+        rows = std_ordered_set_table:prefix(table, <<0:32/big, (p / 256):16/big, (p % 256):8>>, 256)?;
+        sum += sum_blob_rows(rows)?;
+        p += 1;
+    }
+    return Ok(sum);
+}
+
+fn ordered_table_prefix(size: u64) -> Result<Batch, String> {
+    table = std_ordered_set_table:new()?;
+    defer { _ = std_ordered_set_table:close(table); }
+    i: u64 = 1;
+    start = std_time:monotonic_ns();
+    while i <= size { std_ordered_set_table:put(table, <<i:64/big>>, <<i:64/big>>)?; i += 1; }
+    insert_ns = std_time:monotonic_ns() - start;
+
+    start = std_time:monotonic_ns();
+    pref_sum = scan_ordered_table_prefix(table, size)?;
+    read_ns = std_time:monotonic_ns() - start;
+    assert(pref_sum == sum_keys(size));
+
+    i = 1;
+    start = std_time:monotonic_ns();
+    while i <= size { std_ordered_set_table:put(table, <<i:64/big>>, make_blob_128(i + 1))?; i += 1; }
+    update_ns = std_time:monotonic_ns() - start;
+    assert(std_ordered_set_table:size(table)? == size);
+
+    start = std_time:monotonic_ns();
+    blob_sum = scan_ordered_table_prefix_blob(table, size)?;
+    traverse_ns = std_time:monotonic_ns() - start;
+    assert(blob_sum == sum_keys(size) + size);
+
+    i = 1;
+    start = std_time:monotonic_ns();
+    while i <= size { std_ordered_set_table:remove(table, <<i:64/big>>)?; i += 1; }
+    delete_ns = std_time:monotonic_ns() - start;
+    assert(std_ordered_set_table:size(table)? == 0);
+    return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
+}
+
 fn map_cow_fork_update(entries: Map<u64, u64>, size: u64) -> Map<u64, u64> {
     out = clone(entries);
     i: u64 = 1;
@@ -872,6 +930,7 @@ fn sample(kind: String, size: u64) -> Result<Batch, String> {
         "table_blob" -> hash_table_blob(size);
         "ordered_table_blob" -> ordered_table_blob(size);
         "ordered_table_nav" -> ordered_table_nav(size);
+        "ordered_table_prefix" -> ordered_table_prefix(size);
         "map_cow" -> map_cow(size);
         _ -> Err("unknown data structure")
     end;

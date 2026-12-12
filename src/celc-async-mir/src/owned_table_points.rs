@@ -45,6 +45,7 @@ const POINTS: &[TablePoint] = &[
     TablePoint { name: "std::ordered_set_table::next", stub: "__cel_owned_async_ord_next", module: "ordered_set_table", operation: "next", arguments: 2, output: "Option<{Binary, Binary}>" },
     TablePoint { name: "std::ordered_set_table::prev", stub: "__cel_owned_async_ord_prev", module: "ordered_set_table", operation: "prev", arguments: 2, output: "Option<{Binary, Binary}>" },
     TablePoint { name: "std::ordered_set_table::range", stub: "__cel_owned_async_ord_range", module: "ordered_set_table", operation: "range", arguments: 4, output: "Vec<{Binary, Binary}>" },
+    TablePoint { name: "std::ordered_set_table::prefix", stub: "__cel_owned_async_ord_prefix", module: "ordered_set_table", operation: "prefix", arguments: 3, output: "Vec<{Binary, Binary}>" },
     TablePoint { name: "std::ordered_set_table::init_counter", stub: "__cel_owned_async_ord_init_counter", module: "ordered_set_table", operation: "init_counter", arguments: 3, output: "bool" },
     TablePoint { name: "std::ordered_set_table::get_counter", stub: "__cel_owned_async_ord_get_counter", module: "ordered_set_table", operation: "get_counter", arguments: 2, output: "Option<i64>" },
     TablePoint { name: "std::ordered_set_table::update_counter", stub: "__cel_owned_async_ord_update_counter", module: "ordered_set_table", operation: "update_counter", arguments: 3, output: "i64" },

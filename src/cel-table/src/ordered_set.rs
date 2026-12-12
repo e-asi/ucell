@@ -1114,7 +1114,7 @@ impl OrderedSetTable {
         end: &[u8],
         limit: usize,
         mut remaining: usize,
-        mut f: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+        mut f: impl FnMut(&SmallBytes, &SmallBytes) -> Result<(), E>,
     ) -> Result<usize, Result<Error, E>> {
         if start > end || limit == 0 {
             return Ok(0);
@@ -1127,7 +1127,7 @@ impl OrderedSetTable {
                     remaining = remaining
                         .checked_sub(k.len() + v.bytes.len())
                         .ok_or(Ok(Error::ByteLimit))?;
-                    f(k.as_slice(), v.bytes.as_slice()).map_err(Err)?;
+                    f(k, &v.bytes).map_err(Err)?;
                     count += 1;
                     if count == limit {
                         break;
@@ -1146,7 +1146,60 @@ impl OrderedSetTable {
                 remaining = remaining
                     .checked_sub(k.len() + v.bytes.len())
                     .ok_or(Ok(Error::ByteLimit))?;
-                f(k.as_slice(), v.bytes.as_slice()).map_err(Err)?;
+                f(k, &v.bytes).map_err(Err)?;
+                count += 1;
+                if count == limit {
+                    return Ok(count);
+                }
+            }
+            held.push(pt);
+        }
+        Ok(count)
+    }
+
+    pub fn prefix_for_each<E>(
+        &self,
+        prefix: &[u8],
+        limit: usize,
+        mut remaining: usize,
+        mut f: impl FnMut(&SmallBytes, &SmallBytes) -> Result<(), E>,
+    ) -> Result<usize, Result<Error, E>> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let mut count = 0usize;
+        if !self.has_split.load(Ordering::Acquire) {
+            let pt = read(&self.root.state.0);
+            if !self.has_split.load(Ordering::Acquire) {
+                for (k, v) in pt.tree.range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded)) {
+                    if !k.starts_with(prefix) {
+                        break;
+                    }
+                    remaining = remaining
+                        .checked_sub(k.len() + v.bytes.len())
+                        .ok_or(Ok(Error::ByteLimit))?;
+                    f(k, &v.bytes).map_err(Err)?;
+                    count += 1;
+                    if count == limit {
+                        break;
+                    }
+                }
+                return Ok(count);
+            }
+        }
+        let idx = self.index.read();
+        let begin = partition(&idx, prefix);
+        let mut held = Vec::new();
+        for p in &idx[begin..] {
+            let pt = read(&p.state.0);
+            for (k, v) in pt.tree.range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded)) {
+                if !k.starts_with(prefix) {
+                    return Ok(count);
+                }
+                remaining = remaining
+                    .checked_sub(k.len() + v.bytes.len())
+                    .ok_or(Ok(Error::ByteLimit))?;
+                f(k, &v.bytes).map_err(Err)?;
                 count += 1;
                 if count == limit {
                     return Ok(count);
@@ -1438,8 +1491,8 @@ mod tests {
                 1024 * 1024,
                 |k, v| {
                     streamed.push((
-                        u64::from_be_bytes(k.try_into().unwrap()),
-                        u64::from_be_bytes(v.try_into().unwrap()),
+                        u64::from_be_bytes(k.as_slice().try_into().unwrap()),
+                        u64::from_be_bytes(v.as_slice().try_into().unwrap()),
                     ));
                     Ok(())
                 },
@@ -1448,5 +1501,23 @@ mod tests {
         assert_eq!(got, 201);
         assert_eq!(streamed.first(), Some(&(16_300, 16_300)));
         assert_eq!(streamed.last(), Some(&(16_500, 16_500)));
+
+        // prefix_for_each across partition boundary (0x4000 = 16384 ..= 0x40ff = 16639)
+        let pref = [0u8, 0, 0, 0, 0, 0, 0x40];
+        let expected_prefix = t.prefix(&pref, 512, 1024 * 1024).unwrap();
+        let mut streamed_prefix = Vec::new();
+        let got_pref = t
+            .prefix_for_each::<()>(&pref, 512, 1024 * 1024, |k, v| {
+                streamed_prefix.push((k.as_slice().to_vec(), v.as_slice().to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(got_pref, expected_prefix.len());
+        assert_eq!(got_pref, 256);
+        let expected_pairs: Vec<(Vec<u8>, Vec<u8>)> = expected_prefix
+            .into_iter()
+            .map(|(k, r)| (k.to_vec(), r.bytes.as_slice().to_vec()))
+            .collect();
+        assert_eq!(streamed_prefix, expected_pairs);
     }
 }

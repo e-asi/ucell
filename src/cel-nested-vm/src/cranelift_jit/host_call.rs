@@ -259,6 +259,7 @@ enum FastTableOp {
     OrderedNext,
     OrderedPrev,
     OrderedRange,
+    OrderedPrefix,
     AtomicLoadU64,
     AtomicStoreU64,
     AtomicFetchAddU64,
@@ -323,6 +324,7 @@ impl FastTableOp {
             "std::ordered_set_table::next" => Self::OrderedNext,
             "std::ordered_set_table::prev" => Self::OrderedPrev,
             "std::ordered_set_table::range" => Self::OrderedRange,
+            "std::ordered_set_table::prefix" => Self::OrderedPrefix,
             "std::atomic::load_u64" => Self::AtomicLoadU64,
             "std::atomic::store_u64" => Self::AtomicStoreU64,
             "std::atomic::fetch_add_u64" => Self::AtomicFetchAddU64,
@@ -1192,8 +1194,8 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                             {
                                 super::binary::reserve_additional(ctx, 64);
                             }
-                            let kh = super::binary::push_slice_prechecked(ctx, ks);
-                            let vh = super::binary::push_slice_prechecked(ctx, vs);
+                            let kh = super::binary::push_small_bytes_ref_prechecked(ctx, ks);
+                            let vh = super::binary::push_small_bytes_ref_prechecked(ctx, vs);
                             data.push(kh);
                             data.push(vh);
                             Ok(())
@@ -1366,8 +1368,8 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                             {
                                 super::binary::reserve_additional(ctx, 64);
                             }
-                            let kh = super::binary::push_slice_prechecked(ctx, ks);
-                            let vh = super::binary::push_slice_prechecked(ctx, vs);
+                            let kh = super::binary::push_small_bytes_ref_prechecked(ctx, ks);
+                            let vh = super::binary::push_small_bytes_ref_prechecked(ctx, vs);
                             data.push(kh);
                             data.push(vh);
                             Ok(())
@@ -1440,6 +1442,105 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                 }
             }
             Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
+        }
+        FastTableOp::OrderedPrefix => {
+            let id = ctx.arg_slots[0];
+            let limit = ctx.arg_slots[2];
+            if let Some((owner, reg)) = ctx.table_registry {
+                let slot_opt = {
+                    let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+                    if !hit {
+                        ctx.cached_table = reg.clone_table_slot(id);
+                    }
+                    ctx.cached_table.clone()
+                };
+                if let Some(slot) = slot_opt {
+                    let prefix_buf = {
+                        let pre = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                        cel_table::SmallBytes::from_slice(pre)
+                    };
+                    let cap_hint = (limit.min(256) as usize).saturating_mul(2);
+                    let mut data = super::arena::ArenaVec::new_in(super::arena::Arena);
+                    let mut mem_fault = false;
+                    let prefix_res = crate::concurrent::Registry::ordered_prefix_for_each_on_slot(
+                        &slot,
+                        owner,
+                        prefix_buf.as_slice(),
+                        limit,
+                        |ks, vs| -> Result<(), u8> {
+                            if data.is_empty() {
+                                if !super::map::check_mem(ctx, cap_hint.saturating_mul(8)) {
+                                    mem_fault = true;
+                                    return Err(FAULT_MEMORY as u8);
+                                }
+                                data.reserve(cap_hint);
+                                super::binary::reserve_additional(ctx, cap_hint);
+                            }
+                            let need = 2 * size_of::<super::vec::VecHeader<u8>>()
+                                + (if ks.len() > 23 { ks.len() } else { 0 })
+                                + (if vs.len() > 23 { vs.len() } else { 0 });
+                            if !super::map::check_mem(ctx, need) {
+                                mem_fault = true;
+                                return Err(FAULT_MEMORY as u8);
+                            }
+                            if ctx.binaries.len() + 2 > ctx.binaries.capacity()
+                                || ctx.binary_headers.len() + 2 > ctx.binary_headers.capacity()
+                                || ctx.binary_caps.len() + 2 > ctx.binary_caps.capacity()
+                            {
+                                super::binary::reserve_additional(ctx, 64);
+                            }
+                            let kh = super::binary::push_small_bytes_ref_prechecked(ctx, ks);
+                            let vh = super::binary::push_small_bytes_ref_prechecked(ctx, vs);
+                            data.push(kh);
+                            data.push(vh);
+                            Ok(())
+                        },
+                    );
+                    if mem_fault {
+                        return Some(FAULT_MEMORY as u8);
+                    }
+                    match prefix_res {
+                        Ok(count) => {
+                            let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                            let vh = super::vec::push_vec(
+                                ctx,
+                                super::vec::JitVec {
+                                    elem_slots: 2,
+                                    elem_shape_id: super::BINARY_PAIR_PLAN_ID,
+                                    max_len,
+                                    capacity: count,
+                                    data,
+                                },
+                            );
+                            ctx.ret_slots[0] = 0;
+                            ctx.ret_slots[1] = vh;
+                            ctx.slice_fuel -= 2 + count as i64;
+                        }
+                        Err(Ok(msg)) => {
+                            if !super::map::check_mem(ctx, msg.capacity()) {
+                                return Some(FAULT_MEMORY as u8);
+                            }
+                            ctx.ret_slots[0] = 1;
+                            ctx.ret_slots[1] = ctx.texts.len() as u64;
+                            ctx.texts.push(msg);
+                            ctx.slice_fuel -= 2;
+                        }
+                        Err(Err(code)) => return Some(code),
+                    }
+                } else {
+                    let msg: String = "closed, foreign or incorrect shared resource handle".into();
+                    if !super::map::check_mem(ctx, msg.capacity()) {
+                        return Some(FAULT_MEMORY as u8);
+                    }
+                    ctx.ret_slots[0] = 1;
+                    ctx.ret_slots[1] = ctx.texts.len() as u64;
+                    ctx.texts.push(msg);
+                    ctx.slice_fuel -= 2;
+                }
+                Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
+            } else {
+                None
+            }
         }
         FastTableOp::AtomicLoadU64 => {
             let res = ctx.table_registry.map(|(_, r)| r).or_else(|| host.atomic_registry())?.atomic_u64(crate::concurrent::AtomicU64Op::Load, ctx.arg_slots[0], 0);

@@ -335,7 +335,7 @@ fn is_read_only_table_point(callee:&str)->bool{
  let Some(point)=celc_async_mir::owned::table_point(callee) else{return false;};
  match point.module{
   "table"=>matches!(point.operation,"get"|"len"|"whereis"|"get_counter"|"scan"),
-  "ordered_set_table"=>matches!(point.operation,"get"|"len"|"whereis"|"get_counter"|"first"|"last"|"next"|"prev"|"range"),
+  "ordered_set_table"=>matches!(point.operation,"get"|"len"|"whereis"|"get_counter"|"first"|"last"|"next"|"prev"|"range"|"prefix"),
   "bag_table"|"duplicate_bag_table"=>matches!(point.operation,"contains"|"count"|"len"|"whereis"),
   "zset_table"=>matches!(point.operation,"zscore"|"zcard"|"len"|"zrank"|"zrange"|"whereis"),
   "ets"=>matches!(point.operation,"lookup_element_u64"|"member_u64"|"info"|"size"|"whereis"),

@@ -582,7 +582,7 @@ impl SnapshotTable {
         cursor: u64,
         limit: usize,
         max_bytes: usize,
-        mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+        mut visit: impl FnMut(&SmallBytes, &SmallBytes) -> Result<(), E>,
     ) -> Result<Result<(u64, usize), Error>, E> {
         if limit == 0 {
             return Ok(Ok((cursor, 0)));
@@ -608,9 +608,7 @@ impl SnapshotTable {
             let mut consumed = 0usize;
             if let Some(page) = shard.entries.get_range(offset..) {
                 for (key, row) in page.iter().take(limit - count) {
-                    let ks = key.as_slice();
-                    let vs = row.bytes.as_slice();
-                    let entry_bytes = ks.len() + vs.len();
+                    let entry_bytes = key.len() + row.bytes.len();
                     if entry_bytes > remaining {
                         if count == 0 {
                             return Ok(Err(Error::ByteLimit));
@@ -618,7 +616,7 @@ impl SnapshotTable {
                         return Ok(encode(shard_idx, offset + consumed).map(|n| (n, count)));
                     }
                     remaining -= entry_bytes;
-                    visit(ks, vs)?;
+                    visit(key, &row.bytes)?;
                     count += 1;
                     consumed += 1;
                 }

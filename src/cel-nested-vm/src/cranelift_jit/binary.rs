@@ -575,6 +575,36 @@ pub(super) fn push_slice_prechecked(ctx: &mut JitContext, bytes: &[u8]) -> u64 {
     id as u64
 }
 
+/// Pushes a `&cel_table::SmallBytes` when caller has already reserved `ctx.binaries` /
+/// `ctx.binary_headers` / `ctx.binary_caps` and pre-checked `ctx.heap_bytes`.
+/// For >23-byte heap values, shares the underlying `Arc<[u8]>` via `CowBinary::ArcSlice`
+/// with zero heap allocation and zero byte copy.
+#[inline(always)]
+pub(super) fn push_small_bytes_ref_prechecked(
+    ctx: &mut JitContext,
+    bytes: &cel_table::SmallBytes,
+) -> u64 {
+    if let Some(arc) = bytes.as_heap_arc() {
+        let len = arc.len();
+        if len > INLINE_BIN_CAP {
+            let id = ctx.binaries.len();
+            let ptr = arc.as_ptr();
+            ctx.binaries.push(CowBinary::ArcSlice {
+                data: Arc::clone(arc),
+                start: 0,
+                end: len,
+            });
+            ctx.binary_headers.push(super::vec::VecHeader {
+                ptr,
+                len: len as u64,
+            });
+            ctx.binary_caps.push(0);
+            return id as u64;
+        }
+    }
+    push_slice_prechecked(ctx, bytes.as_slice())
+}
+
 #[inline]
 pub(super) extern "C" fn jit_binary_pack_u64(
     ctx: *mut JitContext,
