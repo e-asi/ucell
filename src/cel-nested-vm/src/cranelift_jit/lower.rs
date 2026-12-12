@@ -536,11 +536,11 @@ impl RuntimeHelperIds {
     }
     fn id_ordered_first_bytes(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
-        *self.ordered_first_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ordered_first_bytes", &[ptr_ty, types::I64], &[types::I8]))
+        *self.ordered_first_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ordered_first_bytes", &[ptr_ty, types::I64, types::I8], &[types::I8]))
     }
     fn id_ordered_next_bytes(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
-        *self.ordered_next_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ordered_next_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty], &[types::I8]))
+        *self.ordered_next_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ordered_next_bytes", &[ptr_ty, types::I64, ptr_ty, ptr_ty, types::I8], &[types::I8]))
     }
     fn id_ordered_walk_u64_bytes(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -4534,7 +4534,7 @@ fn find_fused_ordered_walk_u64(func: &Function) -> FusedOrderedWalkPlan {
                 Op::Call { dest, name, .. }
                     if matches!(
                         super::host_call::direct_table_op(name),
-                        Some(DirectTableOp::OrderedFirst | DirectTableOp::OrderedNext)
+                        Some(DirectTableOp::OrderedFirst | DirectTableOp::OrderedLast | DirectTableOp::OrderedNext | DirectTableOp::OrderedPrev)
                     ) =>
                 {
                     walk_sites.insert(dest.0);
@@ -5108,9 +5108,11 @@ fn find_ephemeral_pack_u64(func: &Function) -> std::collections::HashMap<usize, 
                         DirectTableOp::PdictPut => &[0, 1],
                         DirectTableOp::TableGet { .. }
                         | DirectTableOp::TableRemove { .. }
-                        | DirectTableOp::OrderedNext => &[1],
+                        | DirectTableOp::OrderedNext
+                        | DirectTableOp::OrderedPrev => &[1],
                         DirectTableOp::TablePut { .. } => &[1, 2],
                         DirectTableOp::OrderedFirst
+                        | DirectTableOp::OrderedLast
                         | DirectTableOp::AtomicLoadU64
                         | DirectTableOp::AtomicStoreU64
                         | DirectTableOp::AtomicFetchAddU64
@@ -7096,7 +7098,19 @@ pub(super) fn compile_function(
                                     let fl = builder.ins().iconst(types::I8, i64::from(little | 2));
                                     (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, zp, zp, fl]), 2i64)
                                 } else {
-                                    (helpers.call_ordered_first_bytes(&mut builder, &[ctx_ptr, id]), 2i64)
+                                    let rev = builder.ins().iconst(types::I8, 0);
+                                    (helpers.call_ordered_first_bytes(&mut builder, &[ctx_ptr, id, rev]), 2i64)
+                                }
+                            }
+                            DirectTableOp::OrderedLast => {
+                                let id = regs[args[0].0][0];
+                                if let Some(&(_, little)) = dest.and_then(|d| fused_walk.call_map.get(&d.0)) {
+                                    let zp = builder.ins().iconst(ptr_ty, 0);
+                                    let fl = builder.ins().iconst(types::I8, i64::from(little | 2 | 4));
+                                    (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, zp, zp, fl]), 2i64)
+                                } else {
+                                    let rev = builder.ins().iconst(types::I8, 1);
+                                    (helpers.call_ordered_first_bytes(&mut builder, &[ctx_ptr, id, rev]), 2i64)
                                 }
                             }
                             DirectTableOp::OrderedNext => {
@@ -7106,7 +7120,19 @@ pub(super) fn compile_function(
                                     let fl = builder.ins().iconst(types::I8, i64::from(little));
                                     (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, kp, kl, fl]), 2i64)
                                 } else {
-                                    (helpers.call_ordered_next_bytes(&mut builder, &[ctx_ptr, id, kp, kl]), 2i64)
+                                    let rev = builder.ins().iconst(types::I8, 0);
+                                    (helpers.call_ordered_next_bytes(&mut builder, &[ctx_ptr, id, kp, kl, rev]), 2i64)
+                                }
+                            }
+                            DirectTableOp::OrderedPrev => {
+                                let id = regs[args[0].0][0];
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot0, &regs, &const_ints, &ephemeral_pack_u64, ctx_ptr, ptr_ty);
+                                if let Some(&(_, little)) = dest.and_then(|d| fused_walk.call_map.get(&d.0)) {
+                                    let fl = builder.ins().iconst(types::I8, i64::from(little | 4));
+                                    (helpers.call_ordered_walk_u64_bytes(&mut builder, &[ctx_ptr, id, kp, kl, fl]), 2i64)
+                                } else {
+                                    let rev = builder.ins().iconst(types::I8, 1);
+                                    (helpers.call_ordered_next_bytes(&mut builder, &[ctx_ptr, id, kp, kl, rev]), 2i64)
                                 }
                             }
                             DirectTableOp::AtomicLoadU64 => {
@@ -9316,6 +9342,37 @@ mod fusion_regression_tests {
         assert_eq!(plan.call_map.len(), 2, "expected both OrderedFirst and OrderedNext fused");
         assert_eq!(plan.len_map.len(), 1, "expected value length fused");
         assert_eq!(plan.unpack_map.len(), 1, "expected value BinaryUnpackU64 fused");
+    }
+
+    #[test]
+    fn ordered_walk_phi_fuses_last_and_prev_u64() {
+        let src = r#"
+            fn __cel_mod_bench__decode_value(bytes: Binary) -> Result<u64, String> {
+                return case bytes of <<value:64/big>> -> Ok(value); _ -> Err("bad") end;
+            }
+            async fn entry(table: u64) -> Result<u64, String> {
+                row = (await std::ordered_set_table::last(table))?;
+                sum: u64 = 0;
+                while true {
+                    case row of
+                        Some(entry) -> begin
+                            {key, bytes} = entry;
+                            sum += __cel_mod_bench__decode_value(bytes)?;
+                            row = (await std::ordered_set_table::prev(table, key))?;
+                        end;
+                        None -> begin return Ok(sum); end
+                    end;
+                }
+                return Ok(sum);
+            }
+        "#;
+        let prog = lower_entry_plan(src, "entry");
+        let entry_fn = &prog.entry().segments()[0].function;
+        let plan = find_fused_ordered_walk_u64(entry_fn);
+        assert_eq!(plan.group_count, 1, "expected 1 fused reverse ordered walk group");
+        assert_eq!(plan.call_map.len(), 2, "expected both OrderedLast and OrderedPrev fused");
+        assert_eq!(plan.len_map.len(), 1, "expected reverse walk value length fused");
+        assert_eq!(plan.unpack_map.len(), 1, "expected reverse walk BinaryUnpackU64 fused");
     }
 
     #[test]

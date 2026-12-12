@@ -187,6 +187,8 @@ pub(crate) trait DirectSendHost{
  #[allow(clippy::type_complexity)]
  fn table_scan_raw(&self,_id:u64,_cursor:u64,_limit:u64)->Option<Result<(u64,Vec<(cel_table::SmallBytes,cel_table::SmallBytes)>),String>>{None}
  fn ordered_table_first_raw(&self,_id:u64)->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{None}
+ fn ordered_table_last_raw(&self,_id:u64)->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{None}
+ fn ordered_table_prev_raw(&self,_id:u64,_key:&[u8])->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{None}
  fn ordered_table_next_raw(&self,_id:u64,_key:&[u8])->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{None}
  fn ordered_table_range_raw(&self,_id:u64,_start:&[u8],_end:&[u8],_limit:u64)->Option<Result<Vec<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{None}
  fn atomic_registry(&self)->Option<&crate::concurrent::Registry>{None}

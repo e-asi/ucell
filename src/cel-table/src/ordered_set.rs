@@ -109,6 +109,7 @@ impl WalkCache {
 
 thread_local! {
     static NEXT_WALK_CACHE: std::cell::RefCell<WalkCache> = const { std::cell::RefCell::new(WalkCache::new()) };
+    static PREV_WALK_CACHE: std::cell::RefCell<WalkCache> = const { std::cell::RefCell::new(WalkCache::new()) };
 }
 
 pub struct OrderedSetTable {
@@ -693,6 +694,113 @@ impl OrderedSetTable {
         }
         self.neighbor_small(Some(key), false)
     }
+
+    pub fn last_small(&self) -> Option<(SmallBytes, SmallBytes)> {
+        self.neighbor_small(None, true)
+    }
+
+    pub fn last_small_u64(&self, little: bool) -> Option<(SmallBytes, usize, u64)> {
+        self.neighbor_small(None, true).map(|(k, v)| {
+            let (len, val) = Self::decode_u64_len(v.as_slice(), little);
+            (k, len, val)
+        })
+    }
+
+    pub fn prev_small_u64(&self, key: &[u8], little: bool) -> Option<(SmallBytes, usize, u64)> {
+        let epoch = self.mutation_epoch.load(Ordering::Acquire);
+        let hit = PREV_WALK_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.table_id == self.table_id
+                && cache.epoch == epoch
+                && cache.pos + 1 < cache.entries.len()
+                && cache.entries[cache.pos].0.as_slice() == key
+            {
+                cache.pos += 1;
+                let (ref k, ref v) = cache.entries[cache.pos];
+                let (len, val) = Self::decode_u64_len(v.bytes.as_slice(), little);
+                Some((k.clone(), len, val))
+            } else {
+                None
+            }
+        });
+        if hit.is_some() {
+            return hit;
+        }
+        self.prev_refill_small(key).map(|(k, v)| {
+            let (len, val) = Self::decode_u64_len(v.as_slice(), little);
+            (k, len, val)
+        })
+    }
+
+    pub fn prev_small(&self, key: &[u8]) -> Option<(SmallBytes, SmallBytes)> {
+        let epoch = self.mutation_epoch.load(Ordering::Acquire);
+        let hit = PREV_WALK_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.table_id == self.table_id
+                && cache.epoch == epoch
+                && cache.pos + 1 < cache.entries.len()
+                && cache.entries[cache.pos].0.as_slice() == key
+            {
+                cache.pos += 1;
+                let (ref k, ref v) = cache.entries[cache.pos];
+                Some((k.clone(), v.bytes.clone()))
+            } else {
+                None
+            }
+        });
+        if hit.is_some() {
+            return hit;
+        }
+        self.prev_refill_small(key)
+    }
+
+    fn prev_refill_small(&self, key: &[u8]) -> Option<(SmallBytes, SmallBytes)> {
+        if !self.walk_cache_used.load(Ordering::Relaxed) {
+            self.walk_cache_used.store(true, Ordering::SeqCst);
+        }
+        let fill_from_tree = |tree: &Tree, epoch: u64| -> Option<(SmallBytes, SmallBytes)> {
+            let mut iter = tree
+                .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key)))
+                .rev();
+            let first = iter.next()?;
+            let result = (first.0.clone(), first.1.bytes.clone());
+            if first.0.len() + first.1.bytes.len() <= WALK_MAX_CACHED_ROW_BYTES {
+                PREV_WALK_CACHE.with(|cell| {
+                    let mut cache = cell.borrow_mut();
+                    cache.table_id = self.table_id;
+                    cache.epoch = epoch;
+                    cache.pos = 0;
+                    cache.entries.clear();
+                    cache.entries.push((first.0.clone(), first.1.clone()));
+                    for (k, v) in iter.take(WALK_PREFETCH - 1) {
+                        if k.len() + v.bytes.len() > WALK_MAX_CACHED_ROW_BYTES {
+                            break;
+                        }
+                        cache.entries.push((k.clone(), v.clone()));
+                    }
+                });
+            }
+            Some(result)
+        };
+        if !self.has_split.load(Ordering::Acquire) {
+            let pt = read(&self.root.state.0);
+            if !self.has_split.load(Ordering::Acquire) {
+                let epoch = self.mutation_epoch.load(Ordering::Acquire);
+                return fill_from_tree(&pt.tree, epoch);
+            }
+        }
+        {
+            let idx = self.index.read();
+            let i = partition(&idx, key);
+            let pt = read(&idx[i].state.0);
+            let epoch = self.mutation_epoch.load(Ordering::Acquire);
+            let found = fill_from_tree(&pt.tree, epoch);
+            if found.is_some() || i == 0 {
+                return found;
+            }
+        }
+        self.neighbor_small(Some(key), true)
+    }
     fn neighbor_small(&self, key: Option<&[u8]>, reverse: bool) -> Option<(SmallBytes, SmallBytes)> {
         fn candidate(tree: &Tree, key: Option<&[u8]>, reverse: bool) -> Option<(SmallBytes, SmallBytes)> {
             let pair = match (key, reverse) {
@@ -816,6 +924,72 @@ impl OrderedSetTable {
         self.neighbor(Some(key), false)
     }
     pub fn prev(&self, key: &[u8]) -> Option<KeyedRow> {
+        let epoch = self.mutation_epoch.load(Ordering::Acquire);
+        let hit = PREV_WALK_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.table_id == self.table_id
+                && cache.epoch == epoch
+                && cache.pos + 1 < cache.entries.len()
+                && cache.entries[cache.pos].0.as_slice() == key
+            {
+                cache.pos += 1;
+                let (ref k, ref v) = cache.entries[cache.pos];
+                Some((k.to_boxed(), v.clone()))
+            } else {
+                None
+            }
+        });
+        if hit.is_some() {
+            return hit;
+        }
+        self.prev_refill(key)
+    }
+
+    fn prev_refill(&self, key: &[u8]) -> Option<KeyedRow> {
+        if !self.walk_cache_used.load(Ordering::Relaxed) {
+            self.walk_cache_used.store(true, Ordering::SeqCst);
+        }
+        let fill_from_tree = |tree: &Tree, epoch: u64| -> Option<KeyedRow> {
+            let mut iter = tree
+                .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key)))
+                .rev();
+            let first = iter.next()?;
+            let result = (first.0.to_boxed(), first.1.clone());
+            if first.0.len() + first.1.bytes.len() <= WALK_MAX_CACHED_ROW_BYTES {
+                PREV_WALK_CACHE.with(|cell| {
+                    let mut cache = cell.borrow_mut();
+                    cache.table_id = self.table_id;
+                    cache.epoch = epoch;
+                    cache.pos = 0;
+                    cache.entries.clear();
+                    cache.entries.push((first.0.clone(), first.1.clone()));
+                    for (k, v) in iter.take(WALK_PREFETCH - 1) {
+                        if k.len() + v.bytes.len() > WALK_MAX_CACHED_ROW_BYTES {
+                            break;
+                        }
+                        cache.entries.push((k.clone(), v.clone()));
+                    }
+                });
+            }
+            Some(result)
+        };
+        if !self.has_split.load(Ordering::Acquire) {
+            let pt = read(&self.root.state.0);
+            if !self.has_split.load(Ordering::Acquire) {
+                let epoch = self.mutation_epoch.load(Ordering::Acquire);
+                return fill_from_tree(&pt.tree, epoch);
+            }
+        }
+        {
+            let idx = self.index.read();
+            let i = partition(&idx, key);
+            let pt = read(&idx[i].state.0);
+            let epoch = self.mutation_epoch.load(Ordering::Acquire);
+            let found = fill_from_tree(&pt.tree, epoch);
+            if found.is_some() || i == 0 {
+                return found;
+            }
+        }
         self.neighbor(Some(key), true)
     }
 
@@ -932,6 +1106,55 @@ impl OrderedSetTable {
             return Ok(Vec::new());
         }
         self.scan(start, Some(end), None, limit, max_bytes)
+    }
+
+    pub fn range_for_each<E>(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        mut remaining: usize,
+        mut f: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<usize, Result<Error, E>> {
+        if start > end || limit == 0 {
+            return Ok(0);
+        }
+        let mut count = 0usize;
+        if !self.has_split.load(Ordering::Acquire) {
+            let pt = read(&self.root.state.0);
+            if !self.has_split.load(Ordering::Acquire) {
+                for (k, v) in pt.tree.range::<[u8], _>((Bound::Included(start), Bound::Included(end))) {
+                    remaining = remaining
+                        .checked_sub(k.len() + v.bytes.len())
+                        .ok_or(Ok(Error::ByteLimit))?;
+                    f(k.as_slice(), v.bytes.as_slice()).map_err(Err)?;
+                    count += 1;
+                    if count == limit {
+                        break;
+                    }
+                }
+                return Ok(count);
+            }
+        }
+        let idx = self.index.read();
+        let begin = partition(&idx, start);
+        let last = partition(&idx, end);
+        let mut held = Vec::new();
+        for p in &idx[begin..=last] {
+            let pt = read(&p.state.0);
+            for (k, v) in pt.tree.range::<[u8], _>((Bound::Included(start), Bound::Included(end))) {
+                remaining = remaining
+                    .checked_sub(k.len() + v.bytes.len())
+                    .ok_or(Ok(Error::ByteLimit))?;
+                f(k.as_slice(), v.bytes.as_slice()).map_err(Err)?;
+                count += 1;
+                if count == limit {
+                    return Ok(count);
+                }
+            }
+            held.push(pt);
+        }
+        Ok(count)
     }
     /// Collect consecutive rows whose keys start with the supplied prefix.
     pub fn prefix(
@@ -1174,5 +1397,56 @@ mod tests {
             .unwrap());
         assert_eq!(t.update_counter(b"c", 5).unwrap(), 15);
         assert_eq!(t.get(b"c").unwrap().counter().unwrap(), 15);
+    }
+
+    #[test]
+    fn prev_walk_cache_and_range_for_each_match_across_mutations_and_splits() {
+        let t = OrderedSetTable::new(100_000, 64 * 1024 * 1024);
+        let n: u64 = 20_000; // exceeds SPLIT_ROWS (16384)
+        for i in 1..=n {
+            t.put(Box::from(i.to_be_bytes()), Box::from(i.to_be_bytes()), Condition::Any).unwrap();
+        }
+        // Full reverse walk via last_small_u64 + prev_small_u64
+        let mut cur = t.last_small_u64(false);
+        let mut count = 0u64;
+        let mut sum = 0u64;
+        let mut expected = n;
+        while let Some((k, len, v)) = cur {
+            assert_eq!(len, 8);
+            assert_eq!(v, expected);
+            sum += v;
+            count += 1;
+            expected -= 1;
+            cur = t.prev_small_u64(k.as_slice(), false);
+        }
+        assert_eq!(count, n);
+        assert_eq!(sum, n * (n + 1) / 2);
+
+        // Mutate middle key and ensure PREV_WALK_CACHE invalidates cleanly
+        let mid = 10_000u64;
+        t.put(Box::from(mid.to_be_bytes()), Box::from((mid + 7).to_be_bytes()), Condition::Any).unwrap();
+        let (_, _, v_after) = t.prev_small_u64(&(mid + 1).to_be_bytes(), false).unwrap();
+        assert_eq!(v_after, mid + 7);
+
+        // range_for_each across partition boundary
+        let mut streamed = Vec::new();
+        let got = t
+            .range_for_each::<()>(
+                &16_300u64.to_be_bytes(),
+                &16_500u64.to_be_bytes(),
+                256,
+                1024 * 1024,
+                |k, v| {
+                    streamed.push((
+                        u64::from_be_bytes(k.try_into().unwrap()),
+                        u64::from_be_bytes(v.try_into().unwrap()),
+                    ));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(got, 201);
+        assert_eq!(streamed.first(), Some(&(16_300, 16_300)));
+        assert_eq!(streamed.last(), Some(&(16_500, 16_500)));
     }
 }

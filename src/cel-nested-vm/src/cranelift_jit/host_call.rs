@@ -255,7 +255,9 @@ enum FastTableOp {
     TableWhereis { module: &'static str },
     TableScan,
     OrderedFirst,
+    OrderedLast,
     OrderedNext,
+    OrderedPrev,
     OrderedRange,
     AtomicLoadU64,
     AtomicStoreU64,
@@ -317,7 +319,9 @@ impl FastTableOp {
             "std::ets::whereis" => Self::TableWhereis { module: "ets" },
             "std::table::scan" => Self::TableScan,
             "std::ordered_set_table::first" => Self::OrderedFirst,
+            "std::ordered_set_table::last" => Self::OrderedLast,
             "std::ordered_set_table::next" => Self::OrderedNext,
+            "std::ordered_set_table::prev" => Self::OrderedPrev,
             "std::ordered_set_table::range" => Self::OrderedRange,
             "std::atomic::load_u64" => Self::AtomicLoadU64,
             "std::atomic::store_u64" => Self::AtomicStoreU64,
@@ -1285,23 +1289,123 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
             };
             Some(finish_result_opt_pair(ctx, res))
         }
+        FastTableOp::OrderedLast => {
+            let id = ctx.arg_slots[0];
+            let res = if let Some((owner, reg)) = ctx.table_registry {
+                if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                    crate::concurrent::Registry::ordered_last_on_slot(slot, owner)
+                } else {
+                    Err("closed, foreign or incorrect shared resource handle".into())
+                }
+            } else {
+                host.ordered_table_last_raw(id)?
+            };
+            Some(finish_result_opt_pair(ctx, res))
+        }
+        FastTableOp::OrderedPrev => {
+            let id = ctx.arg_slots[0];
+            let res = if let Some((owner, reg)) = ctx.table_registry {
+                if let Some(slot) = get_or_cache_table_slot(&mut ctx.cached_table, reg, id) {
+                    let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                    crate::concurrent::Registry::ordered_prev_on_slot(slot, owner, key)
+                } else {
+                    Err("closed, foreign or incorrect shared resource handle".into())
+                }
+            } else {
+                let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                host.ordered_table_prev_raw(id, key)?
+            };
+            Some(finish_result_opt_pair(ctx, res))
+        }
         FastTableOp::OrderedRange => {
             let id = ctx.arg_slots[0];
-            let start = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
-            let end = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
             let limit = ctx.arg_slots[3];
-            let res = host.ordered_table_range_raw(id, start, end, limit)?;
-            match res {
-                Ok(pairs) => {
-                    let count = pairs.len() as i64;
-                    let Some(vh) = push_pair_vec(ctx, pairs) else {
-                        return Some(FAULT_MEMORY as u8);
+            if let Some((owner, reg)) = ctx.table_registry {
+                let slot_opt = {
+                    let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+                    if !hit {
+                        ctx.cached_table = reg.clone_table_slot(id);
+                    }
+                    ctx.cached_table.clone()
+                };
+                if let Some(slot) = slot_opt {
+                    // Copy short start/end bounds onto the stack so ctx.binary_headers can grow freely while streaming.
+                    let (start_buf, end_buf) = {
+                        let st = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                        let en = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                        (cel_table::SmallBytes::from_slice(st), cel_table::SmallBytes::from_slice(en))
                     };
-                    ctx.ret_slots[0] = 0;
-                    ctx.ret_slots[1] = vh;
-                    ctx.slice_fuel -= 2 + count;
-                }
-                Err(msg) => {
+                    let cap_hint = (limit.min(256) as usize).saturating_mul(2);
+                    let mut data = super::arena::ArenaVec::new_in(super::arena::Arena);
+                    let mut mem_fault = false;
+                    let range_res = crate::concurrent::Registry::ordered_range_for_each_on_slot(
+                        &slot,
+                        owner,
+                        start_buf.as_slice(),
+                        end_buf.as_slice(),
+                        limit,
+                        |ks, vs| -> Result<(), u8> {
+                            if data.is_empty() {
+                                if !super::map::check_mem(ctx, cap_hint.saturating_mul(8)) {
+                                    mem_fault = true;
+                                    return Err(FAULT_MEMORY as u8);
+                                }
+                                data.reserve(cap_hint);
+                                super::binary::reserve_additional(ctx, cap_hint);
+                            }
+                            let need = 2 * size_of::<super::vec::VecHeader<u8>>()
+                                + (if ks.len() > 23 { ks.len() } else { 0 })
+                                + (if vs.len() > 23 { vs.len() } else { 0 });
+                            if !super::map::check_mem(ctx, need) {
+                                mem_fault = true;
+                                return Err(FAULT_MEMORY as u8);
+                            }
+                            if ctx.binaries.len() + 2 > ctx.binaries.capacity()
+                                || ctx.binary_headers.len() + 2 > ctx.binary_headers.capacity()
+                                || ctx.binary_caps.len() + 2 > ctx.binary_caps.capacity()
+                            {
+                                super::binary::reserve_additional(ctx, 64);
+                            }
+                            let kh = super::binary::push_slice_prechecked(ctx, ks);
+                            let vh = super::binary::push_slice_prechecked(ctx, vs);
+                            data.push(kh);
+                            data.push(vh);
+                            Ok(())
+                        },
+                    );
+                    if mem_fault {
+                        return Some(FAULT_MEMORY as u8);
+                    }
+                    match range_res {
+                        Ok(count) => {
+                            let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                            let vh = super::vec::push_vec(
+                                ctx,
+                                super::vec::JitVec {
+                                    elem_slots: 2,
+                                    elem_shape_id: super::BINARY_PAIR_PLAN_ID,
+                                    max_len,
+                                    capacity: count,
+                                    data,
+                                },
+                            );
+                            ctx.ret_slots[0] = 0;
+                            ctx.ret_slots[1] = vh;
+                            ctx.slice_fuel -= 2 + count as i64;
+                        }
+                        Err(Ok(msg)) => {
+                            if !super::map::check_mem(ctx, msg.capacity()) {
+                                return Some(FAULT_MEMORY as u8);
+                            }
+                            ctx.ret_slots[0] = 1;
+                            ctx.ret_slots[1] = ctx.texts.len() as u64;
+                            ctx.texts.push(msg);
+                            ctx.slice_fuel -= 2;
+                        }
+                        Err(Err(code)) => return Some(code),
+                    }
+                } else {
+                    let msg: String = "closed, foreign or incorrect shared resource handle".into();
                     if !super::map::check_mem(ctx, msg.capacity()) {
                         return Some(FAULT_MEMORY as u8);
                     }
@@ -1309,6 +1413,30 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                     ctx.ret_slots[1] = ctx.texts.len() as u64;
                     ctx.texts.push(msg);
                     ctx.slice_fuel -= 2;
+                }
+            } else {
+                let start = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
+                let end = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[2] as usize)?;
+                let res = host.ordered_table_range_raw(id, start, end, limit)?;
+                match res {
+                    Ok(pairs) => {
+                        let count = pairs.len() as i64;
+                        let Some(vh) = push_pair_vec(ctx, pairs) else {
+                            return Some(FAULT_MEMORY as u8);
+                        };
+                        ctx.ret_slots[0] = 0;
+                        ctx.ret_slots[1] = vh;
+                        ctx.slice_fuel -= 2 + count;
+                    }
+                    Err(msg) => {
+                        if !super::map::check_mem(ctx, msg.capacity()) {
+                            return Some(FAULT_MEMORY as u8);
+                        }
+                        ctx.ret_slots[0] = 1;
+                        ctx.ret_slots[1] = ctx.texts.len() as u64;
+                        ctx.texts.push(msg);
+                        ctx.slice_fuel -= 2;
+                    }
                 }
             }
             Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
@@ -1690,7 +1818,9 @@ pub(super) enum DirectTableOp {
     TablePut { ordered: bool, if_absent: bool },
     TableRemove { ordered: bool },
     OrderedFirst,
+    OrderedLast,
     OrderedNext,
+    OrderedPrev,
     AtomicLoadU64,
     AtomicStoreU64,
     AtomicFetchAddU64,
@@ -1716,7 +1846,9 @@ pub(super) fn direct_table_op(name: &str) -> Option<DirectTableOp> {
         "std::table::remove" => DirectTableOp::TableRemove { ordered: false },
         "std::ordered_set_table::remove" => DirectTableOp::TableRemove { ordered: true },
         "std::ordered_set_table::first" => DirectTableOp::OrderedFirst,
+        "std::ordered_set_table::last" => DirectTableOp::OrderedLast,
         "std::ordered_set_table::next" => DirectTableOp::OrderedNext,
+        "std::ordered_set_table::prev" => DirectTableOp::OrderedPrev,
         "std::atomic::load_u64" => DirectTableOp::AtomicLoadU64,
         "std::atomic::store_u64" => DirectTableOp::AtomicStoreU64,
         "std::atomic::fetch_add_u64" => DirectTableOp::AtomicFetchAddU64,
@@ -2116,8 +2248,10 @@ pub(super) extern "C" fn jit_ordered_next_bytes(
     id: u64,
     kptr: *const u8,
     klen: usize,
+    reverse: u8,
 ) -> u8 {
     let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
+    let is_rev = reverse != 0;
     let res = {
         let ctx_ro = unsafe { &*raw };
         if let Some((owner, reg)) = ctx_ro.table_registry {
@@ -2126,11 +2260,19 @@ pub(super) extern "C" fn jit_ordered_next_bytes(
                 .as_ref()
                 .filter(|s| s.id == id && !s.is_closed());
             if let Some(slot) = cached_hit {
-                crate::concurrent::Registry::ordered_next_on_slot(slot, owner, key)
+                if is_rev {
+                    crate::concurrent::Registry::ordered_prev_on_slot(slot, owner, key)
+                } else {
+                    crate::concurrent::Registry::ordered_next_on_slot(slot, owner, key)
+                }
             } else {
                 let slot_opt = reg.clone_table_slot(id);
                 let r = if let Some(ref slot) = slot_opt {
-                    crate::concurrent::Registry::ordered_next_on_slot(slot, owner, key)
+                    if is_rev {
+                        crate::concurrent::Registry::ordered_prev_on_slot(slot, owner, key)
+                    } else {
+                        crate::concurrent::Registry::ordered_next_on_slot(slot, owner, key)
+                    }
                 } else {
                     Err("closed, foreign or incorrect shared resource handle".into())
                 };
@@ -2141,7 +2283,11 @@ pub(super) extern "C" fn jit_ordered_next_bytes(
             let Some(host) = ctx_ro.table_point_host else {
                 return FAULT_HOST_CALL as u8;
             };
-            let Some(r) = host.ordered_table_next_raw(id, key) else {
+            let Some(r) = (if is_rev {
+                host.ordered_table_prev_raw(id, key)
+            } else {
+                host.ordered_table_next_raw(id, key)
+            }) else {
                 return FAULT_HOST_CALL as u8;
             };
             r
@@ -2210,7 +2356,9 @@ fn write_result_opt_key_u64_unmetered(
 pub(super) extern "C" fn jit_ordered_first_bytes(
     raw: *mut JitContext,
     id: u64,
+    reverse: u8,
 ) -> u8 {
+    let is_rev = reverse != 0;
     let res = {
         let ctx_ro = unsafe { &*raw };
         if let Some((owner, reg)) = ctx_ro.table_registry {
@@ -2219,11 +2367,19 @@ pub(super) extern "C" fn jit_ordered_first_bytes(
                 .as_ref()
                 .filter(|s| s.id == id && !s.is_closed());
             if let Some(slot) = cached_hit {
-                crate::concurrent::Registry::ordered_first_on_slot(slot, owner)
+                if is_rev {
+                    crate::concurrent::Registry::ordered_last_on_slot(slot, owner)
+                } else {
+                    crate::concurrent::Registry::ordered_first_on_slot(slot, owner)
+                }
             } else {
                 let slot_opt = reg.clone_table_slot(id);
                 let r = if let Some(ref slot) = slot_opt {
-                    crate::concurrent::Registry::ordered_first_on_slot(slot, owner)
+                    if is_rev {
+                        crate::concurrent::Registry::ordered_last_on_slot(slot, owner)
+                    } else {
+                        crate::concurrent::Registry::ordered_first_on_slot(slot, owner)
+                    }
                 } else {
                     Err("closed, foreign or incorrect shared resource handle".into())
                 };
@@ -2234,7 +2390,11 @@ pub(super) extern "C" fn jit_ordered_first_bytes(
             let Some(host) = ctx_ro.table_point_host else {
                 return FAULT_HOST_CALL as u8;
             };
-            let Some(r) = host.ordered_table_first_raw(id) else {
+            let Some(r) = (if is_rev {
+                host.ordered_table_last_raw(id)
+            } else {
+                host.ordered_table_first_raw(id)
+            }) else {
                 return FAULT_HOST_CALL as u8;
             };
             r
@@ -2244,7 +2404,7 @@ pub(super) extern "C" fn jit_ordered_first_bytes(
     write_result_opt_pair_unmetered(ctx, res)
 }
 
-/// Fused ordered-table walk helper (`flags & 1 = little`, `flags & 2 = is_first`).
+/// Fused ordered-table walk helper (`flags & 1 = little`, `flags & 2 = is_edge(first/last)`, `flags & 4 = is_reverse(last/prev)`).
 /// Returns `Ok(Some((key_handle, decoded_u64)))` in `ret_slots[0..4]` and actual value length in `wide_tmp[0]`.
 pub(super) extern "C" fn jit_ordered_walk_u64_bytes(
     raw: *mut JitContext,
@@ -2254,8 +2414,9 @@ pub(super) extern "C" fn jit_ordered_walk_u64_bytes(
     flags: u8,
 ) -> u8 {
     let little = (flags & 1) != 0;
-    let is_first = (flags & 2) != 0;
-    let key = if is_first {
+    let is_edge = (flags & 2) != 0;
+    let is_rev = (flags & 4) != 0;
+    let key = if is_edge {
         &[][..]
     } else {
         let Some(k) = (unsafe { raw_bytes(kptr, klen) }) else { return FAULT_INVALID_VALUE as u8; };
@@ -2269,18 +2430,20 @@ pub(super) extern "C" fn jit_ordered_walk_u64_bytes(
                 .as_ref()
                 .filter(|s| s.id == id && !s.is_closed());
             if let Some(slot) = cached_hit {
-                if is_first {
-                    crate::concurrent::Registry::ordered_first_u64_on_slot(slot, owner, little)
-                } else {
-                    crate::concurrent::Registry::ordered_next_u64_on_slot(slot, owner, key, little)
+                match (is_edge, is_rev) {
+                    (true, false) => crate::concurrent::Registry::ordered_first_u64_on_slot(slot, owner, little),
+                    (false, false) => crate::concurrent::Registry::ordered_next_u64_on_slot(slot, owner, key, little),
+                    (true, true) => crate::concurrent::Registry::ordered_last_u64_on_slot(slot, owner, little),
+                    (false, true) => crate::concurrent::Registry::ordered_prev_u64_on_slot(slot, owner, key, little),
                 }
             } else {
                 let slot_opt = reg.clone_table_slot(id);
                 let r = if let Some(ref slot) = slot_opt {
-                    if is_first {
-                        crate::concurrent::Registry::ordered_first_u64_on_slot(slot, owner, little)
-                    } else {
-                        crate::concurrent::Registry::ordered_next_u64_on_slot(slot, owner, key, little)
+                    match (is_edge, is_rev) {
+                        (true, false) => crate::concurrent::Registry::ordered_first_u64_on_slot(slot, owner, little),
+                        (false, false) => crate::concurrent::Registry::ordered_next_u64_on_slot(slot, owner, key, little),
+                        (true, true) => crate::concurrent::Registry::ordered_last_u64_on_slot(slot, owner, little),
+                        (false, true) => crate::concurrent::Registry::ordered_prev_u64_on_slot(slot, owner, key, little),
                     }
                 } else {
                     Err("closed, foreign or incorrect shared resource handle".into())
@@ -2292,12 +2455,23 @@ pub(super) extern "C" fn jit_ordered_walk_u64_bytes(
             let Some(host) = ctx_ro.table_point_host else {
                 return FAULT_HOST_CALL as u8;
             };
-            let raw_pair = if is_first {
-                let Some(r) = host.ordered_table_first_raw(id) else { return FAULT_HOST_CALL as u8; };
-                r
-            } else {
-                let Some(r) = host.ordered_table_next_raw(id, key) else { return FAULT_HOST_CALL as u8; };
-                r
+            let raw_pair = match (is_edge, is_rev) {
+                (true, false) => {
+                    let Some(r) = host.ordered_table_first_raw(id) else { return FAULT_HOST_CALL as u8; };
+                    r
+                }
+                (false, false) => {
+                    let Some(r) = host.ordered_table_next_raw(id, key) else { return FAULT_HOST_CALL as u8; };
+                    r
+                }
+                (true, true) => {
+                    let Some(r) = host.ordered_table_last_raw(id) else { return FAULT_HOST_CALL as u8; };
+                    r
+                }
+                (false, true) => {
+                    let Some(r) = host.ordered_table_prev_raw(id, key) else { return FAULT_HOST_CALL as u8; };
+                    r
+                }
             };
             raw_pair.map(|opt| opt.map(|(k, v)| {
                 let s = v.as_slice();

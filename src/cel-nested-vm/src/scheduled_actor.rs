@@ -1943,6 +1943,12 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  fn ordered_table_first_raw(&self,id:u64)->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{
   Some(self.actor.env.concurrent.ordered_table_first_raw(self.actor.id,id))
  }
+ fn ordered_table_last_raw(&self,id:u64)->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{
+  Some(self.actor.env.concurrent.ordered_table_last_raw(self.actor.id,id))
+ }
+ fn ordered_table_prev_raw(&self,id:u64,key:&[u8])->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{
+  Some(self.actor.env.concurrent.ordered_table_prev_raw(self.actor.id,id,key))
+ }
  fn ordered_table_next_raw(&self,id:u64,key:&[u8])->Option<Result<Option<(cel_table::SmallBytes,cel_table::SmallBytes)>,String>>{
   Some(self.actor.env.concurrent.ordered_table_next_raw(self.actor.id,id,key))
  }
