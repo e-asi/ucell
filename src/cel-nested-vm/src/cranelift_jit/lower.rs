@@ -113,6 +113,7 @@ pub(super) struct RuntimeHelperIds {
     cons_pack: Option<FuncId>,
     heap_rewind: Option<FuncId>,
     binary_mark: Option<FuncId>,
+    vec_map_mark: Option<FuncId>,
     binary_rewind: Option<FuncId>,
     host_heap: Option<FuncId>,
     host_call: Option<FuncId>,
@@ -226,6 +227,7 @@ impl RuntimeHelperIds {
             cons_pack: None,
             heap_rewind: None,
             binary_mark: None,
+            vec_map_mark: None,
             binary_rewind: None,
             host_heap: None,
             host_call: None,
@@ -554,9 +556,13 @@ impl RuntimeHelperIds {
         let ptr_ty = self.ptr_ty;
         *self.binary_mark.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_mark", &[ptr_ty], &[types::I64]))
     }
+    fn id_vec_map_mark(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_map_mark.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_map_mark", &[ptr_ty], &[types::I64]))
+    }
     fn id_binary_rewind(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
-        *self.binary_rewind.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_rewind", &[ptr_ty, types::I64], &[]))
+        *self.binary_rewind.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_rewind", &[ptr_ty, types::I64, types::I64, types::I64], &[]))
     }
     fn id_host_heap(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -766,6 +772,7 @@ pub(super) struct RuntimeHelperRefs<'a> {
     cons_pack: Option<FuncRef>,
     heap_rewind: Option<FuncRef>,
     binary_mark: Option<FuncRef>,
+    vec_map_mark: Option<FuncRef>,
     binary_rewind: Option<FuncRef>,
     host_heap: Option<FuncRef>,
     host_call: Option<FuncRef>,
@@ -879,6 +886,7 @@ impl<'a> RuntimeHelperRefs<'a> {
             cons_pack: None,
             heap_rewind: None,
             binary_mark: None,
+            vec_map_mark: None,
             binary_rewind: None,
             host_heap: None,
             host_call: None,
@@ -1703,6 +1711,17 @@ impl<'a> RuntimeHelperRefs<'a> {
     }
     #[inline] pub(super) fn call_binary_mark(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
         let fref = self.binary_mark(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_map_mark(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_map_mark { return r; }
+        let id = self.ids.id_vec_map_mark(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_map_mark = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_map_mark(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_map_mark(builder.func);
         builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn binary_rewind(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
@@ -4524,6 +4543,10 @@ fn can_rewind_binaries(
                     Op::BinaryNew { .. }
                     | Op::BinaryPush { .. }
                     | Op::BinaryConcat { .. }
+                    | Op::VecNew { .. }
+                    | Op::VecPush { .. }
+                    | Op::MapPut { .. }
+                    | Op::MapRemove { .. }
                     => {
                         allocates_binaries = true;
                     }
@@ -6587,13 +6610,24 @@ pub(super) fn compile_function(
         (v, v_cons)
     });
     let binary_rewind_var = can_rewind_binaries(func, functions, bridged_callees).then(|| {
-        let v = Variable::from_u32(next_inline_var);
+        let v_bin = Variable::from_u32(next_inline_var);
         next_inline_var += 1;
-        builder.declare_var(v, types::I64);
-        let call = helpers.call_binary_mark(&mut builder, &[ctx_ptr]);
-        let saved = builder.inst_results(call)[0];
-        builder.def_var(v, saved);
-        v
+        let v_vm = Variable::from_u32(next_inline_var);
+        next_inline_var += 1;
+        let v_heap = Variable::from_u32(next_inline_var);
+        next_inline_var += 1;
+        builder.declare_var(v_bin, types::I64);
+        builder.declare_var(v_vm, types::I64);
+        builder.declare_var(v_heap, types::I64);
+        let call_bin = helpers.call_binary_mark(&mut builder, &[ctx_ptr]);
+        let saved_bin = builder.inst_results(call_bin)[0];
+        builder.def_var(v_bin, saved_bin);
+        let call_vm = helpers.call_vec_map_mark(&mut builder, &[ctx_ptr]);
+        let saved_vm = builder.inst_results(call_vm)[0];
+        builder.def_var(v_vm, saved_vm);
+        let saved_heap = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_LIVE_BYTES);
+        builder.def_var(v_heap, saved_heap);
+        (v_bin, v_vm, v_heap)
     });
     let has_binary_param = func.parameters.iter().any(|r| func.kinds[r.0] == ValueShape::Binary);
     let readonly_binaries = has_binary_param && func.blocks.iter().enumerate().all(|(bi, b)| {
@@ -9702,10 +9736,6 @@ pub(super) fn compile_function(
                     let saved_cons = builder.use_var(saved_cons_var);
                     helpers.call_heap_rewind(&mut builder, &[ctx_ptr, saved, saved_cons]);
                 }
-                if let Some(saved_bin_var) = binary_rewind_var {
-                    let saved_bin = builder.use_var(saved_bin_var);
-                    helpers.call_binary_rewind(&mut builder, &[ctx_ptr, saved_bin]);
-                }
                 if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = &local_scratch_vec {
                     let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
                     let s = builder.ins().iconst(types::I32, i64::from(*elem_slots));
@@ -9724,6 +9754,12 @@ pub(super) fn compile_function(
                     builder.ins().store(MemFlags::trusted(), s, ctx_ptr, OFF_SCRATCH_VEC_SLOTS2);
                     builder.ins().jump(cont_blk, &[]);
                     builder.switch_to_block(cont_blk);
+                }
+                if let Some((saved_bin_var, saved_vm_var, saved_heap_var)) = binary_rewind_var {
+                    let saved_bin = builder.use_var(saved_bin_var);
+                    let saved_vm = builder.use_var(saved_vm_var);
+                    let saved_heap = builder.use_var(saved_heap_var);
+                    helpers.call_binary_rewind(&mut builder, &[ctx_ptr, saved_bin, saved_vm, saved_heap]);
                 }
                 fuel.write_abi(&mut builder, ctx_ptr);
                 if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }
@@ -9746,10 +9782,6 @@ pub(super) fn compile_function(
                     let saved_cons = builder.use_var(saved_cons_var);
                     helpers.call_heap_rewind(&mut builder, &[ctx_ptr, saved, saved_cons]);
                 }
-                if let Some(saved_bin_var) = binary_rewind_var {
-                    let saved_bin = builder.use_var(saved_bin_var);
-                    helpers.call_binary_rewind(&mut builder, &[ctx_ptr, saved_bin]);
-                }
                 if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = &local_scratch_vec {
                     let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
                     let s = builder.ins().iconst(types::I32, i64::from(*elem_slots));
@@ -9768,6 +9800,12 @@ pub(super) fn compile_function(
                     builder.ins().store(MemFlags::trusted(), s, ctx_ptr, OFF_SCRATCH_VEC_SLOTS2);
                     builder.ins().jump(cont_blk, &[]);
                     builder.switch_to_block(cont_blk);
+                }
+                if let Some((saved_bin_var, saved_vm_var, saved_heap_var)) = binary_rewind_var {
+                    let saved_bin = builder.use_var(saved_bin_var);
+                    let saved_vm = builder.use_var(saved_vm_var);
+                    let saved_heap = builder.use_var(saved_heap_var);
+                    helpers.call_binary_rewind(&mut builder, &[ctx_ptr, saved_bin, saved_vm, saved_heap]);
                 }
                 fuel.write_abi(&mut builder, ctx_ptr);
                 if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }

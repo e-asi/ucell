@@ -1969,6 +1969,7 @@ impl CompiledProgram {
                 "cel_jit_heap_pack" => Some(heap_cells::jit_heap_pack as *const u8),
                 "cel_jit_heap_rewind" => Some(heap_cells::jit_heap_rewind as *const u8),
                 "cel_jit_binary_mark" => Some(binary::jit_binary_mark as *const u8),
+                "cel_jit_vec_map_mark" => Some(binary::jit_vec_map_mark as *const u8),
                 "cel_jit_binary_rewind" => Some(binary::jit_binary_rewind as *const u8),
                 "cel_jit_host_heap" => Some(host_heap::jit_host_heap as *const u8),
                 "cel_jit_host_call" => Some(host_call::invoke as *const u8),

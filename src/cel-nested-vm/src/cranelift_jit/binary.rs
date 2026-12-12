@@ -613,48 +613,93 @@ pub(super) extern "C" fn jit_binary_mark(ctx: *mut JitContext) -> u64 {
     (bin_len << 20) | pinned_len
 }
 
-pub(super) extern "C" fn jit_binary_rewind(ctx: *mut JitContext, mark: u64) {
-    if mark == u64::MAX {
-        return;
+pub(super) extern "C" fn jit_vec_map_mark(ctx: *mut JitContext) -> u64 {
+    let ctx = unsafe { &*ctx };
+    let vec_len = ctx.vecs.len() as u64;
+    let map_len = ctx.maps.len() as u64;
+    if vec_len >= (1u64 << 32) || map_len >= (1u64 << 32) {
+        return u64::MAX;
     }
+    (vec_len << 32) | map_len
+}
+
+pub(super) extern "C" fn jit_binary_rewind(ctx: *mut JitContext, bin_mark: u64, vm_mark: u64, saved_heap: u64) {
     let ctx = unsafe { &mut *ctx };
-    let saved_bin_len = (mark >> 20) as usize;
-    let saved_pinned_len = (mark & 0xF_FFFF) as usize;
-    let cur_len = ctx.binaries.len();
-    if saved_bin_len >= cur_len {
-        return;
-    }
-    ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
-    let freed_count = cur_len - saved_bin_len;
-    let mut freed_bytes = freed_count.saturating_mul(size_of::<super::vec::VecHeader<u8>>());
-    for idx in saved_bin_len..cur_len {
-        if let Some(bin) = ctx.binaries.get(idx) {
-            match bin {
-                CowBinary::Shared { data, .. } if data.strong_count() == 1 => {
-                    let cap = unsafe { (&*data.get()).capacity() };
-                    freed_bytes = freed_bytes.saturating_add(cap);
+    let min_heap = (saved_heap as usize).min(ctx.heap_bytes);
+    if bin_mark != u64::MAX {
+        let saved_bin_len = (bin_mark >> 20) as usize;
+        let saved_pinned_len = (bin_mark & 0xF_FFFF) as usize;
+        let cur_len = ctx.binaries.len();
+        if saved_bin_len < cur_len {
+            ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+            let freed_count = cur_len - saved_bin_len;
+            let mut freed_bytes = freed_count.saturating_mul(size_of::<super::vec::VecHeader<u8>>());
+            for idx in saved_bin_len..cur_len {
+                if let Some(bin) = ctx.binaries.get(idx) {
+                    match bin {
+                        CowBinary::Shared { data, .. } if data.strong_count() == 1 => {
+                            let cap = unsafe { (&*data.get()).capacity() };
+                            freed_bytes = freed_bytes.saturating_add(cap);
+                        }
+                        CowBinary::ArcSlice { data, .. } => {
+                            freed_bytes = freed_bytes.saturating_add(data.len());
+                        }
+                        CowBinary::External { data, .. } => {
+                            freed_bytes = freed_bytes.saturating_add(data.len());
+                        }
+                        _ => {}
+                    }
                 }
-                CowBinary::ArcSlice { data, .. } => {
-                    freed_bytes = freed_bytes.saturating_add(data.len());
+            }
+            ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed_bytes);
+            ctx.binaries.truncate(saved_bin_len);
+            ctx.binary_headers.truncate(saved_bin_len);
+            ctx.binary_caps.truncate(saved_bin_len);
+            if saved_pinned_len < ctx.pinned_binary_buffers.len() {
+                ctx.pinned_binary_buffers.truncate(saved_pinned_len);
+            }
+            for slot in &mut ctx.scratch_bin_handles {
+                if *slot != u64::MAX && (*slot as usize) >= saved_bin_len {
+                    *slot = u64::MAX;
                 }
-                CowBinary::External { data, .. } => {
-                    freed_bytes = freed_bytes.saturating_add(data.len());
-                }
-                _ => {}
             }
         }
     }
-    ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed_bytes);
-    ctx.binaries.truncate(saved_bin_len);
-    ctx.binary_headers.truncate(saved_bin_len);
-    ctx.binary_caps.truncate(saved_bin_len);
-    if saved_pinned_len < ctx.pinned_binary_buffers.len() {
-        ctx.pinned_binary_buffers.truncate(saved_pinned_len);
-    }
-    for slot in &mut ctx.scratch_bin_handles {
-        if *slot != u64::MAX && (*slot as usize) >= saved_bin_len {
-            *slot = u64::MAX;
+    if vm_mark != u64::MAX {
+        let saved_vec_len = (vm_mark >> 32) as usize;
+        let saved_map_len = (vm_mark & 0xFFFF_FFFF) as usize;
+        if saved_vec_len < ctx.vecs.len() {
+            ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+            let mut freed_vec_bytes = 0usize;
+            for v in &ctx.vecs[saved_vec_len..] {
+                freed_vec_bytes = freed_vec_bytes
+                    .saturating_add(v.data.capacity().saturating_mul(size_of::<u64>()));
+            }
+            ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed_vec_bytes);
+            ctx.vecs.truncate(saved_vec_len);
+            ctx.vec_headers.truncate(saved_vec_len);
+            ctx.vec_caps.truncate(saved_vec_len);
+            if ctx.scratch_vec_handle != u64::MAX && (ctx.scratch_vec_handle as usize) >= saved_vec_len {
+                ctx.scratch_vec_handle = u64::MAX;
+            }
+            if ctx.scratch_vec_handle2 != u64::MAX && (ctx.scratch_vec_handle2 as usize) >= saved_vec_len {
+                ctx.scratch_vec_handle2 = u64::MAX;
+            }
         }
+        if saved_map_len < ctx.maps.len() {
+            ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+            while ctx.maps.len() > saved_map_len {
+                if let Some(m) = ctx.maps.pop() {
+                    if m.is_unique() {
+                        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(m.estimated_bytes());
+                    }
+                }
+            }
+            ctx.map_scalar_headers.truncate(saved_map_len);
+        }
+    }
+    if ctx.heap_bytes < min_heap {
+        ctx.heap_bytes = min_heap;
     }
 }
 
