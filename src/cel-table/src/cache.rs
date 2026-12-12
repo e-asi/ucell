@@ -27,7 +27,32 @@ use indexmap::IndexMap;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
 use std::time::Instant;
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[inline]
+fn monotonic_coarse_ms() -> u64 {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    const CLOCK_MONOTONIC_COARSE: i32 = 6;
+    extern "C" {
+        fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+    }
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid stack-allocated `timespec` for 64-bit Linux ABI.
+    let rc = unsafe { clock_gettime(CLOCK_MONOTONIC_COARSE, &mut ts) };
+    debug_assert_eq!(rc, 0);
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000)
+        .saturating_add((ts.tv_nsec as u64) / 1_000_000)
+}
 
 const SAMPLE_K: usize = 5;
 const MAX_POOLED_SHARDS: usize = 32;
@@ -174,6 +199,9 @@ pub struct CacheTable {
     shards: Box<[CachePadded<ShardSlot>]>,
     shard_mask: usize,
     hasher: FastBuildHasher,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    epoch_ms: u64,
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
     epoch: Instant,
     max_entries: usize,
     max_bytes: usize,
@@ -236,7 +264,16 @@ impl CacheTable {
                         shards: pooled.shards,
                         shard_mask: shard_count - 1,
                         hasher: pooled.hasher,
-                        epoch: Instant::now(),
+                        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+                epoch_ms: monotonic_coarse_ms(),
+                #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            epoch_ms: monotonic_coarse_ms(),
+            #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            epoch_ms: monotonic_coarse_ms(),
+            #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+            epoch: Instant::now(),
                         max_entries,
                         max_bytes,
                         row_quota: ChunkedQuota::new(max_entries, shard_count, ROW_LEASE_CHUNK),
@@ -264,6 +301,9 @@ impl CacheTable {
             shards: shard_vec.into_boxed_slice(),
             shard_mask: shard_count - 1,
             hasher,
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            epoch_ms: monotonic_coarse_ms(),
+            #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
             epoch: Instant::now(),
             max_entries,
             max_bytes,
@@ -275,9 +315,18 @@ impl CacheTable {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn now_ms(&self) -> u64 {
-        (self.epoch.elapsed().as_millis() as u64).saturating_add(1)
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            monotonic_coarse_ms()
+                .saturating_sub(self.epoch_ms)
+                .saturating_add(1)
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            (self.epoch.elapsed().as_millis() as u64).saturating_add(1)
+        }
     }
 
     #[inline(always)]
@@ -652,16 +701,16 @@ impl CacheTable {
     pub fn ttl(&self, key: &[u8]) -> Option<u64> {
         let (hash, idx) = self.hash_and_shard(key);
         let guard = self.shards[idx].0.lock.read().unwrap_or_else(|e| e.into_inner());
-        let now = self.now_ms();
         let (_, entry) = guard
             .entries
             .raw_entry_v1()
             .from_key_hashed_nocheck(hash, key)?;
-        if entry.is_expired(now) {
-            return None;
-        }
         if entry.expires_at_ms == 0 {
-            Some(0)
+            return Some(0);
+        }
+        let now = self.now_ms();
+        if now >= entry.expires_at_ms {
+            None
         } else {
             Some(entry.expires_at_ms.saturating_sub(now).max(1))
         }
