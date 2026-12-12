@@ -629,7 +629,7 @@ impl OrderedSetTable {
             if cache.table_id == self.table_id
                 && cache.epoch == epoch
                 && cache.pos + 1 < cache.entries.len()
-                && cache.entries[cache.pos].0.as_slice() == key
+                && cache.entries[cache.pos].0.eq_slice(key)
             {
                 cache.pos += 1;
                 let (ref k, ref v) = cache.entries[cache.pos];
@@ -654,7 +654,7 @@ impl OrderedSetTable {
             if cache.table_id == self.table_id
                 && cache.epoch == epoch
                 && cache.pos + 1 < cache.entries.len()
-                && cache.entries[cache.pos].0.as_slice() == key
+                && cache.entries[cache.pos].0.eq_slice(key)
             {
                 cache.pos += 1;
                 let (ref k, ref v) = cache.entries[cache.pos];
@@ -673,8 +673,13 @@ impl OrderedSetTable {
         if !self.walk_cache_used.load(Ordering::Relaxed) {
             self.walk_cache_used.store(true, Ordering::SeqCst);
         }
+        let inline_key = (key.len() <= crate::small_bytes::INLINE_CAP).then(|| SmallBytes::from_slice(key));
         let fill_from_tree = |tree: &Tree, epoch: u64| -> Option<(SmallBytes, SmallBytes)> {
-            let mut iter = tree.range::<[u8], _>((Bound::Excluded(key), Bound::Unbounded));
+            let mut iter = if let Some(ref k) = inline_key {
+                tree.range::<SmallBytes, _>((Bound::Excluded(k), Bound::Unbounded))
+            } else {
+                tree.range::<[u8], _>((Bound::Excluded(key), Bound::Unbounded))
+            };
             let first = iter.next()?;
             let result = (first.0.clone(), first.1.bytes.clone());
             if first.0.len() + first.1.bytes.len() <= WALK_MAX_CACHED_ROW_BYTES {
@@ -733,7 +738,7 @@ impl OrderedSetTable {
             if cache.table_id == self.table_id
                 && cache.epoch == epoch
                 && cache.pos + 1 < cache.entries.len()
-                && cache.entries[cache.pos].0.as_slice() == key
+                && cache.entries[cache.pos].0.eq_slice(key)
             {
                 cache.pos += 1;
                 let (ref k, ref v) = cache.entries[cache.pos];
@@ -759,7 +764,7 @@ impl OrderedSetTable {
             if cache.table_id == self.table_id
                 && cache.epoch == epoch
                 && cache.pos + 1 < cache.entries.len()
-                && cache.entries[cache.pos].0.as_slice() == key
+                && cache.entries[cache.pos].0.eq_slice(key)
             {
                 cache.pos += 1;
                 let (ref k, ref v) = cache.entries[cache.pos];
@@ -778,10 +783,14 @@ impl OrderedSetTable {
         if !self.walk_cache_used.load(Ordering::Relaxed) {
             self.walk_cache_used.store(true, Ordering::SeqCst);
         }
+        let inline_key = (key.len() <= crate::small_bytes::INLINE_CAP).then(|| SmallBytes::from_slice(key));
         let fill_from_tree = |tree: &Tree, epoch: u64| -> Option<(SmallBytes, SmallBytes)> {
-            let mut iter = tree
-                .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key)))
-                .rev();
+            let mut iter = (if let Some(ref k) = inline_key {
+                tree.range::<SmallBytes, _>((Bound::Unbounded, Bound::Excluded(k)))
+            } else {
+                tree.range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key)))
+            })
+            .rev();
             let first = iter.next()?;
             let result = (first.0.clone(), first.1.bytes.clone());
             if first.0.len() + first.1.bytes.len() <= WALK_MAX_CACHED_ROW_BYTES {
@@ -883,7 +892,7 @@ impl OrderedSetTable {
             if cache.table_id == self.table_id
                 && cache.epoch == epoch
                 && cache.pos + 1 < cache.entries.len()
-                && cache.entries[cache.pos].0.as_slice() == key
+                && cache.entries[cache.pos].0.eq_slice(key)
             {
                 cache.pos += 1;
                 let (ref k, ref v) = cache.entries[cache.pos];
@@ -950,7 +959,7 @@ impl OrderedSetTable {
             if cache.table_id == self.table_id
                 && cache.epoch == epoch
                 && cache.pos + 1 < cache.entries.len()
-                && cache.entries[cache.pos].0.as_slice() == key
+                && cache.entries[cache.pos].0.eq_slice(key)
             {
                 cache.pos += 1;
                 let (ref k, ref v) = cache.entries[cache.pos];
@@ -1140,10 +1149,17 @@ impl OrderedSetTable {
             return Ok(0);
         }
         let mut count = 0usize;
+        let inline_bounds = (start.len() <= crate::small_bytes::INLINE_CAP && end.len() <= crate::small_bytes::INLINE_CAP)
+            .then(|| (SmallBytes::from_slice(start), SmallBytes::from_slice(end)));
         if !self.has_split.load(Ordering::Acquire) {
             let pt = read(&self.root.state.0);
             if !self.has_split.load(Ordering::Acquire) {
-                for (k, v) in pt.tree.range::<[u8], _>((Bound::Included(start), Bound::Included(end))) {
+                let iter = if let Some((ref sb, ref eb)) = inline_bounds {
+                    pt.tree.range::<SmallBytes, _>((Bound::Included(sb), Bound::Included(eb)))
+                } else {
+                    pt.tree.range::<[u8], _>((Bound::Included(start), Bound::Included(end)))
+                };
+                for (k, v) in iter {
                     remaining = remaining
                         .checked_sub(k.len() + v.bytes.len())
                         .ok_or(Ok(Error::ByteLimit))?;
@@ -1162,7 +1178,12 @@ impl OrderedSetTable {
         let mut held = Vec::new();
         for p in &idx[begin..=last] {
             let pt = read(&p.state.0);
-            for (k, v) in pt.tree.range::<[u8], _>((Bound::Included(start), Bound::Included(end))) {
+            let iter = if let Some((ref sb, ref eb)) = inline_bounds {
+                pt.tree.range::<SmallBytes, _>((Bound::Included(sb), Bound::Included(eb)))
+            } else {
+                pt.tree.range::<[u8], _>((Bound::Included(start), Bound::Included(end)))
+            };
+            for (k, v) in iter {
                 remaining = remaining
                     .checked_sub(k.len() + v.bytes.len())
                     .ok_or(Ok(Error::ByteLimit))?;
@@ -1188,10 +1209,16 @@ impl OrderedSetTable {
             return Ok(0);
         }
         let mut count = 0usize;
+        let inline_prefix = (prefix.len() <= crate::small_bytes::INLINE_CAP).then(|| SmallBytes::from_slice(prefix));
         if !self.has_split.load(Ordering::Acquire) {
             let pt = read(&self.root.state.0);
             if !self.has_split.load(Ordering::Acquire) {
-                for (k, v) in pt.tree.range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded)) {
+                let iter = if let Some(ref pb) = inline_prefix {
+                    pt.tree.range::<SmallBytes, _>((Bound::Included(pb), Bound::Unbounded))
+                } else {
+                    pt.tree.range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
+                };
+                for (k, v) in iter {
                     if !k.starts_with(prefix) {
                         break;
                     }
@@ -1212,7 +1239,12 @@ impl OrderedSetTable {
         let mut held = Vec::new();
         for p in &idx[begin..] {
             let pt = read(&p.state.0);
-            for (k, v) in pt.tree.range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded)) {
+            let iter = if let Some(ref pb) = inline_prefix {
+                pt.tree.range::<SmallBytes, _>((Bound::Included(pb), Bound::Unbounded))
+            } else {
+                pt.tree.range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
+            };
+            for (k, v) in iter {
                 if !k.starts_with(prefix) {
                     return Ok(count);
                 }

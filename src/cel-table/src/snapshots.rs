@@ -9,7 +9,6 @@ use indexmap::map::raw_entry_v1::RawEntryMut;
 use indexmap::map::RawEntryApiV1;
 use indexmap::IndexMap;
 use std::borrow::Cow;
-use std::hash::BuildHasher;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Mutex, OnceLock,
@@ -141,8 +140,10 @@ impl SnapshotTable {
     }
 
     #[inline(always)]
+    #[allow(dead_code)]
     fn shard(&self, key: &[u8]) -> usize {
-        self.shard_hash.shard_index(key, self.shards.len())
+        let hash = self.shard_hash.hash_bytes(key);
+        self.shard_hash.shard_from_hash(hash, self.shards.len())
     }
 
     /// Return the configured maximum number of rows and total key/value bytes.
@@ -184,24 +185,24 @@ impl SnapshotTable {
 
     /// Only the Arc is copied under the read lock. The caller can copy or decode later.
     pub fn get(&self, key: &[u8]) -> Option<Row> {
-        let hash = self.shard_hash.hash_one(key);
+        let hash = self.shard_hash.hash_bytes(key);
         let shard = self.shard_hash.shard_from_hash(hash, self.shards.len());
         self.shards[shard].0.read()
             .entries
             .raw_entry_v1()
-            .from_key_hashed_nocheck(hash, key)
+            .from_hash(hash, |k| k.eq_slice(key))
             .map(|(_, row)| row.clone())
     }
 
     /// Zero-clone point lookup returning the value byte length directly under the shard read lock.
     #[inline]
     pub fn get_len(&self, key: &[u8]) -> Option<usize> {
-        let hash = self.shard_hash.hash_one(key);
+        let hash = self.shard_hash.hash_bytes(key);
         let shard = self.shard_hash.shard_from_hash(hash, self.shards.len());
         self.shards[shard].0.read()
             .entries
             .raw_entry_v1()
-            .from_key_hashed_nocheck(hash, key)
+            .from_hash(hash, |k| k.eq_slice(key))
             .map(|(_, row)| row.bytes.len())
     }
 
@@ -209,12 +210,12 @@ impl SnapshotTable {
     /// Returns `None` if key is missing, or `Some((byte_len, decoded_if_8))`.
     #[inline]
     pub fn get_u64(&self, key: &[u8], little: bool) -> Option<(usize, u64)> {
-        let hash = self.shard_hash.hash_one(key);
+        let hash = self.shard_hash.hash_bytes(key);
         let shard = self.shard_hash.shard_from_hash(hash, self.shards.len());
         self.shards[shard].0.read()
             .entries
             .raw_entry_v1()
-            .from_key_hashed_nocheck(hash, key)
+            .from_hash(hash, |k| k.eq_slice(key))
             .map(|(_, row)| {
                 let bytes = row.bytes.as_slice();
                 let val = if bytes.len() == 8 {
@@ -275,7 +276,7 @@ impl SnapshotTable {
         }
         let mut owned_key = Some(key);
         let key_ref = owned_key.as_deref().unwrap();
-        let hash = self.shard_hash.hash_one(key_ref);
+        let hash = self.shard_hash.hash_bytes(key_ref);
         let shard_idx = self.shard_hash.shard_from_hash(hash, self.shards.len());
         for attempt in 0..3 {
             let greedy = attempt == 0;
@@ -287,9 +288,10 @@ impl SnapshotTable {
                 byte_lease,
             } = &mut *guard;
             // Every shard uses the same FastBuildHasher seed as shard selection.
+            let key_slice = owned_key.as_deref().unwrap();
             let entry = entries
                 .raw_entry_mut_v1()
-                .from_key_hashed_nocheck(hash, owned_key.as_deref().unwrap());
+                .from_hash(hash, |k| k.eq_slice(key_slice));
             let mut retry = false;
             let mut deferred_err = None;
             let (version, retired) = match entry {
@@ -390,14 +392,14 @@ impl SnapshotTable {
 
     /// Delete a matching key. Supplying a revision also checks for intervening writes.
     pub fn remove(&self, key: &[u8], version: Option<u64>) -> bool {
-        let hash = self.shard_hash.hash_one(key);
+        let hash = self.shard_hash.hash_bytes(key);
         let shard_idx = self.shard_hash.shard_from_hash(hash, self.shards.len());
         let removed = {
             let mut shard = self.shards[shard_idx].0.write();
             let RawEntryMut::Occupied(slot) = shard
                 .entries
                 .raw_entry_mut_v1()
-                .from_key_hashed_nocheck(hash, key)
+                .from_hash(hash, |k| k.eq_slice(key))
             else {
                 return false;
             };
@@ -662,9 +664,17 @@ impl SnapshotTable {
 
     /// Add to an existing eight-byte big-endian i64 and return the new value.
     pub fn update_counter(&self, key: &[u8], delta: i64) -> Result<i64, Error> {
-        let shard_idx = self.shard(key);
+        let hash = self.shard_hash.hash_bytes(key);
+        let shard_idx = self.shard_hash.shard_from_hash(hash, self.shards.len());
         let mut shard = self.shards[shard_idx].0.write();
-        let slot = shard.entries.get_mut(key).ok_or(Error::InvalidCounter)?;
+        let RawEntryMut::Occupied(mut entry) = shard
+            .entries
+            .raw_entry_mut_v1()
+            .from_hash(hash, |k| k.eq_slice(key))
+        else {
+            return Err(Error::InvalidCounter);
+        };
+        let slot = entry.get_mut();
         let next = slot.counter()?.checked_add(delta).ok_or(Error::Overflow)?;
         slot.version = self.next_version(shard_idx)?;
         self.revisions[shard_idx]
