@@ -100,8 +100,8 @@ impl BagBucket {
     #[inline]
     fn contains(&self, value: &[u8]) -> bool {
         match &self.items {
-            BagItems::One(v) => v.as_slice() == value,
-            BagItems::List(items) => items.iter().any(|v| v.as_slice() == value),
+            BagItems::One(v) => v.eq_slice(value),
+            BagItems::List(items) => items.iter().any(|v| v.eq_slice(value)),
             BagItems::Indexed(set) => set.contains(value),
         }
     }
@@ -152,7 +152,7 @@ impl BagBucket {
         let start = evicted.len();
         match &mut self.items {
             BagItems::One(v) => {
-                if v.as_slice() == value {
+                if v.eq_slice(value) {
                     let BagItems::One(removed) =
                         std::mem::replace(&mut self.items, BagItems::List(Vec::new()))
                     else {
@@ -173,7 +173,7 @@ impl BagBucket {
             BagItems::List(items) => {
                 let mut i = 0;
                 while i < items.len() {
-                    if items[i].as_slice() == value {
+                    if items[i].eq_slice(value) {
                         evicted.push(items.swap_remove(i));
                     } else {
                         i += 1;
@@ -534,7 +534,7 @@ impl BagTable {
     ) -> Option<(Option<u64>, Vec<crate::snapshots::RowPreview>)> {
         let (hash, shard_idx) = self.hash_and_shard(key);
         let map = self.shards[shard_idx].0.try_read().ok()?;
-        let Some(entry) = map.buckets.find(hash, |e| e.key.as_slice() == key) else {
+        let Some(entry) = map.buckets.find(hash, |e| e.key.eq_slice(key)) else {
             return Some((None, Vec::new()));
         };
         let bucket = &entry.bucket;
@@ -569,7 +569,7 @@ impl BagTable {
             .0
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = map.buckets.find(hash, |e| e.key.as_slice() == key) else {
+        let Some(entry) = map.buckets.find(hash, |e| e.key.eq_slice(key)) else {
             return Ok(Vec::new());
         };
         let bucket = &entry.bucket;
@@ -598,7 +598,7 @@ impl BagTable {
             .0
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = map.buckets.find(hash, |e| e.key.as_slice() == key) else {
+        let Some(entry) = map.buckets.find(hash, |e| e.key.eq_slice(key)) else {
             return Ok(0);
         };
         let bucket = &entry.bucket;
@@ -645,7 +645,7 @@ impl BagTable {
             .0
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = map.buckets.find(hash, |e| e.key.as_slice() == key) else {
+        let Some(entry) = map.buckets.find(hash, |e| e.key.eq_slice(key)) else {
             return if cursor == 0 {
                 Ok((0, Vec::new()))
             } else {
@@ -712,7 +712,7 @@ impl BagTable {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         map.buckets
-            .find(hash, |e| e.key.as_slice() == key)
+            .find(hash, |e| e.key.eq_slice(key))
             .is_some_and(|entry| entry.bucket.contains(value))
     }
 
@@ -723,7 +723,7 @@ impl BagTable {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         map.buckets
-            .find(hash, |e| e.key.as_slice() == key)
+            .find(hash, |e| e.key.eq_slice(key))
             .map_or(0, |entry| entry.bucket.items.len())
     }
 
@@ -735,7 +735,7 @@ impl BagTable {
                 .0
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            let Ok(occ) = map.buckets.find_entry(hash, |e| e.key.as_slice() == key) else {
+            let Ok(occ) = map.buckets.find_entry(hash, |e| e.key.eq_slice(key)) else {
                 return 0;
             };
             let (entry, _) = occ.remove();
@@ -776,7 +776,7 @@ impl BagTable {
                 .0
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Ok(mut occ) = map.buckets.find_entry(hash, |e| e.key.as_slice() == key) {
+            if let Ok(mut occ) = map.buckets.find_entry(hash, |e| e.key.eq_slice(key)) {
                 retired_cache = occ
                     .get_mut()
                     .bucket

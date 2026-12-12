@@ -1008,10 +1008,10 @@ impl RowPayload {
                     == canonical_f64_bits(k)
             }
             (KeyKind::SingleBytes { slot }, KeyRef::Bytes(k)) => {
-                self.var_at(*slot as usize).as_slice() == k
+                self.var_at(*slot as usize).eq_slice(k)
             }
             (KeyKind::SingleTerm { slot }, KeyRef::Term(k)) => {
-                self.var_at(*slot as usize).as_slice() == k
+                self.var_at(*slot as usize).eq_slice(k)
             }
             (KeyKind::Tuple(descs), KeyRef::Tuple(atoms)) if descs.len() == atoms.len() => {
                 for (desc, &atom) in descs.iter().zip(atoms.iter()) {
@@ -1027,10 +1027,10 @@ impl RowPayload {
                             self.fixed_at(slot as usize) == v
                         }
                         (ColSlot::Var { slot, kind: VarKind::Term }, KeyAtom::Term(b)) => {
-                            self.var_at(slot as usize).as_slice() == b
+                            self.var_at(slot as usize).eq_slice(b)
                         }
                         (ColSlot::Var { slot, .. }, KeyAtom::Bytes(b)) => {
-                            self.var_at(slot as usize).as_slice() == b
+                            self.var_at(slot as usize).eq_slice(b)
                         }
                         _ => false,
                     };
@@ -1056,7 +1056,7 @@ impl RowPayload {
                     == canonical_f64_bits(f64::from_bits(other.fixed_at(*slot as usize)))
             }
             KeyKind::SingleBytes { slot } | KeyKind::SingleTerm { slot } => {
-                self.var_at(*slot as usize).as_slice() == other.var_at(*slot as usize).as_slice()
+                self.var_at(*slot as usize) == other.var_at(*slot as usize)
             }
             KeyKind::Tuple(descs) => {
                 for desc in descs.iter() {
@@ -1192,14 +1192,14 @@ impl RowPayload {
             (
                 Self::InlineMixed { fixed: fa, var0: va },
                 Self::InlineMixed { fixed: fb, var0: vb },
-            ) => fa[..schema.fixed_count] == fb[..schema.fixed_count] && va.as_slice() == vb.as_slice(),
+            ) => fa[..schema.fixed_count] == fb[..schema.fixed_count] && va == vb,
             (Self::Heap(a), Self::Heap(b)) => {
                 Arc::ptr_eq(a, b)
                     || (a.fixed == b.fixed
                         && a.vars
                             .iter()
                             .zip(b.vars.iter())
-                            .all(|(x, y)| x.as_slice() == y.as_slice()))
+                            .all(|(x, y)| x == y))
             }
             _ => false,
         }
@@ -1251,10 +1251,10 @@ pub(crate) fn row_key_eq_ref<R: RowView>(row: &R, schema: &RowSchema, key: KeyRe
                 == canonical_f64_bits(k)
         }
         (KeyKind::SingleBytes { slot }, KeyRef::Bytes(k)) => {
-            row.var_at(*slot as usize).as_slice() == k
+            row.var_at(*slot as usize).eq_slice(k)
         }
         (KeyKind::SingleTerm { slot }, KeyRef::Term(k)) => {
-            row.var_at(*slot as usize).as_slice() == k
+            row.var_at(*slot as usize).eq_slice(k)
         }
         (KeyKind::Tuple(descs), KeyRef::Tuple(atoms)) if descs.len() == atoms.len() => {
             for (desc, &atom) in descs.iter().zip(atoms.iter()) {
@@ -1270,10 +1270,10 @@ pub(crate) fn row_key_eq_ref<R: RowView>(row: &R, schema: &RowSchema, key: KeyRe
                         row.fixed_at(slot as usize) == v
                     }
                     (ColSlot::Var { slot, kind: VarKind::Term }, KeyAtom::Term(b)) => {
-                        row.var_at(slot as usize).as_slice() == b
+                        row.var_at(slot as usize).eq_slice(b)
                     }
                     (ColSlot::Var { slot, .. }, KeyAtom::Bytes(b)) => {
-                        row.var_at(slot as usize).as_slice() == b
+                        row.var_at(slot as usize).eq_slice(b)
                     }
                     _ => false,
                 };
@@ -1298,7 +1298,7 @@ pub(crate) fn row_key_eq_row<A: RowView, B: RowView>(a: &A, schema: &RowSchema, 
                 == canonical_f64_bits(f64::from_bits(b.fixed_at(*slot as usize)))
         }
         KeyKind::SingleBytes { slot } | KeyKind::SingleTerm { slot } => {
-            a.var_at(*slot as usize).as_slice() == b.var_at(*slot as usize).as_slice()
+            a.var_at(*slot as usize) == b.var_at(*slot as usize)
         }
         KeyKind::Tuple(descs) => {
             for desc in descs.iter() {

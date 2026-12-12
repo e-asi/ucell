@@ -821,10 +821,9 @@ impl Actor{
  }
  pub(crate) fn try_inline_scalar_wire_reply(&mut self,handler:u32,args:&[Value],opts:&owned_async::Options)
   ->Option<Invocation>{
-  self.plan.signature(handler)?.output.as_ref()?;
+  let out_shape=self.plan.signature(handler)?.output.clone()?;
   let (val,stats)=self.try_inline_scalar_reply(handler,args,opts)?;
-  let out_shape=self.plan.signature(handler)?.output.as_ref()?;
-  let wire=encode_typed(out_shape,&val).ok()?;
+  let wire=encode_typed(&out_shape,&val).ok()?;
   self.record_unreported_stats();
   let report=CallReport{
    stats,

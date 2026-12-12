@@ -24,7 +24,6 @@ use crate::{
 use indexmap::map::raw_entry_v1::RawEntryMut;
 use indexmap::map::RawEntryApiV1;
 use indexmap::IndexMap;
-use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
@@ -124,7 +123,7 @@ impl CacheShard {
         let RawEntryMut::Occupied(occ) = self
             .entries
             .raw_entry_mut_v1()
-            .from_key_hashed_nocheck(hash, key)
+            .from_hash(hash, |k| k.eq_slice(key))
         else {
             return None;
         };
@@ -265,15 +264,9 @@ impl CacheTable {
                         shard_mask: shard_count - 1,
                         hasher: pooled.hasher,
                         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-                epoch_ms: monotonic_coarse_ms(),
-                #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-            epoch_ms: monotonic_coarse_ms(),
-            #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-            epoch_ms: monotonic_coarse_ms(),
-            #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-            epoch: Instant::now(),
+                        epoch_ms: monotonic_coarse_ms(),
+                        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+                        epoch: Instant::now(),
                         max_entries,
                         max_bytes,
                         row_quota: ChunkedQuota::new(max_entries, shard_count, ROW_LEASE_CHUNK),
@@ -331,7 +324,7 @@ impl CacheTable {
 
     #[inline(always)]
     fn hash_and_shard(&self, key: &[u8]) -> (u64, usize) {
-        let hash = self.hasher.hash_one(key);
+        let hash = self.hasher.hash_bytes(key);
         let idx = self.hasher.shard_from_hash(hash, self.shards.len());
         (hash, idx)
     }
@@ -428,10 +421,10 @@ impl CacheTable {
     pub fn get_small(&self, key: &[u8]) -> Option<SmallBytes> {
         let (hash, idx) = self.hash_and_shard(key);
         let slot = &self.shards[idx].0;
+        let now = self.now_ms();
         let expired = {
             let guard = slot.lock.read().unwrap_or_else(|e| e.into_inner());
-            let now = self.now_ms();
-            match guard.entries.raw_entry_v1().from_key_hashed_nocheck(hash, key) {
+            match guard.entries.raw_entry_v1().from_hash(hash, |k| k.eq_slice(key)) {
                 None => {
                     slot.misses.fetch_add(1, Ordering::Relaxed);
                     return None;
@@ -459,10 +452,10 @@ impl CacheTable {
     pub fn get_u64(&self, key: &[u8], little: bool) -> Option<(usize, u64)> {
         let (hash, idx) = self.hash_and_shard(key);
         let slot = &self.shards[idx].0;
+        let now = self.now_ms();
         let expired = {
             let guard = slot.lock.read().unwrap_or_else(|e| e.into_inner());
-            let now = self.now_ms();
-            match guard.entries.raw_entry_v1().from_key_hashed_nocheck(hash, key) {
+            match guard.entries.raw_entry_v1().from_hash(hash, |k| k.eq_slice(key)) {
                 None => {
                     slot.misses.fetch_add(1, Ordering::Relaxed);
                     return None;
@@ -505,7 +498,7 @@ impl CacheTable {
             let still_expired = guard
                 .entries
                 .raw_entry_v1()
-                .from_key_hashed_nocheck(hash, key)
+                .from_hash(hash, |k| k.eq_slice(key))
                 .is_some_and(|(_, e)| e.is_expired(now));
             if still_expired {
                 if let Some((freed, val)) = guard.remove_key_hashed(hash, key) {
@@ -558,7 +551,7 @@ impl CacheTable {
                 } = &mut *guard;
                 let (position, fresh, needed) = match entries
                     .raw_entry_mut_v1()
-                    .from_key_hashed_nocheck(hash, key)
+                    .from_hash(hash, |k| k.eq_slice(key))
                 {
                     RawEntryMut::Occupied(mut occ) => {
                         let pos = occ.index();
@@ -704,7 +697,7 @@ impl CacheTable {
         let (_, entry) = guard
             .entries
             .raw_entry_v1()
-            .from_key_hashed_nocheck(hash, key)?;
+            .from_hash(hash, |k| k.eq_slice(key))?;
         if entry.expires_at_ms == 0 {
             return Some(0);
         }
@@ -726,7 +719,7 @@ impl CacheTable {
             let RawEntryMut::Occupied(mut occ) = guard
                 .entries
                 .raw_entry_mut_v1()
-                .from_key_hashed_nocheck(hash, key)
+                .from_hash(hash, |k| k.eq_slice(key))
             else {
                 return false;
             };
@@ -752,12 +745,12 @@ impl CacheTable {
     /// Refresh LRU timestamp for a live key without reading its payload.
     pub fn touch(&self, key: &[u8]) -> bool {
         let (hash, idx) = self.hash_and_shard(key);
-        let guard = self.shards[idx].0.lock.read().unwrap_or_else(|e| e.into_inner());
         let now = self.now_ms();
+        let guard = self.shards[idx].0.lock.read().unwrap_or_else(|e| e.into_inner());
         let Some((_, entry)) = guard
             .entries
             .raw_entry_v1()
-            .from_key_hashed_nocheck(hash, key)
+            .from_hash(hash, |k| k.eq_slice(key))
         else {
             return false;
         };

@@ -327,9 +327,16 @@ impl ActorStore{
     _=>return None,
    };
   }
-  let WireValue::Record(fields)=Arc::make_mut(state) else{return None;};
-  for (field,value) in contract.state.iter().zip(encoded){
-   if let Some(slot)=fields.get_mut(&field.id){*slot=value;}else{fields.insert(field.id,value);}
+  if let Some(WireValue::Record(fields))=Arc::get_mut(state){
+   for (field,value) in contract.state.iter().zip(encoded){
+    if let Some(slot)=fields.get_mut(&field.id){*slot=value;}else{fields.insert(field.id,value);}
+   }
+  }else{
+   let mut fields=std::collections::BTreeMap::new();
+   for (field,value) in contract.state.iter().zip(encoded){
+    fields.insert(field.id,value);
+   }
+   *state=Arc::new(WireValue::Record(fields));
   }
   Some(reply)
  }
